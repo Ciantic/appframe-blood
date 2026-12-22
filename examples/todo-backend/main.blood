@@ -1,9 +1,15 @@
 namespace example_web_server
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq, Show, appframe.Model)
+@appframe.Model(table: "todos")
 pub struct Todo {
+    @appframe.Model(primary_key: true, auto_increment: "by_default", pg_type: "bigint", sqlite_type: "integer", query_ops: "eq, any")
     id: i64,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text", query_ops: "eq, neq, like")
     title: str,
+
+    @appframe.Model(pg_type: "boolean", sqlite_type: "integer", pg_default: "false", sqlite_default: "0", query_ops: "eq")
     done: bool,
 }
 
@@ -71,12 +77,15 @@ pub service TodoService {
     fn delete_todo(id: i64) -> () fails { TodoError }
 }
 
+pub fn todo_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("todos").add_model(Todo.meta())
+}
+
 pub fn open_todo_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db: bsqlite.Database = bsqlite.Database.open_memory_rw()?
     errdefer bsqlite.Database.close(move db)
-    let _ = db.exec(
-        "CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);",
-    )?
+    let ddl: str = todo_schema().ddl(appframe.Dialect.Sqlite)
+    let _ = db.exec(ddl)?
     db
 }
 
