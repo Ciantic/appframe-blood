@@ -1,5 +1,5 @@
 Workspace {
-    members: ["example-todo-backend", "ws_api", "appframe"]
+    members: ["examples/todo-backend", "ws_api", "appframe", "examples/invoice-service"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

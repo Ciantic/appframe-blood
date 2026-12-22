@@ -1,0 +1,5 @@
+Package {
+    name: "invoice_service"
+    version: "0.1.0"
+    caps: []
+}

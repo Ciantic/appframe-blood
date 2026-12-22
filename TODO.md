@@ -3,7 +3,7 @@
 Adapted from `/home/jarppa/projects/rust/app-frame/`.
 
 ## Completed
-- [x] Workspace layout (`example-todo-backend`, `ws_api`, `appframe`)
+- [x] Workspace layout (`examples/todo-backend`, `examples/invoice-service`, `ws_api`, `appframe`)
 - [x] WebSocket JSON-RPC 2.0 deriver package (`ws_api`) with `@ws_op` defaulting to function name
 - [x] Empty `appframe` library package wired into workspace
 
