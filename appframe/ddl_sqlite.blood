@@ -1,0 +1,59 @@
+/// SQLite DDL generator for `appframe` schema metadata.
+namespace appframe
+
+/// Renders SQLite DDL (`CREATE TABLE` + `CREATE INDEX`, or `CREATE VIEW`) for `m`.
+/// Subqueries and fragments produce an empty string.
+pub fn ddl_sqlite_model(m: ModelMeta) -> str {
+    match m.kind {
+        ModelKind.Table { name } => {
+            let pk_cols: Vec<str> = ddl_pk_columns(m)
+            let single_pk: bool = pk_cols.len() == 1u64
+            let out: str = "CREATE TABLE \"${name}\" (\n"
+            let first: bool = true
+            let emitted_inline_pk: bool = false
+            for c in m.columns {
+                if !first { out.push(",\n") }
+                first = false
+                out.push("    \"${c.name}\" ${c.sqlite_type}")
+                let inline_pk: bool = single_pk && c.primary_key && c.auto_increment != AutoIncrement.None
+                if inline_pk {
+                    out.push(" PRIMARY KEY")
+                    emitted_inline_pk = true
+                }
+                if !c.nullable && !inline_pk {
+                    out.push(" NOT NULL")
+                }
+                if c.unique && !c.primary_key {
+                    out.push(" UNIQUE")
+                }
+                if !c.sqlite_default.is_empty() {
+                    out.push(" DEFAULT ${c.sqlite_default}")
+                }
+            }
+            if !pk_cols.is_empty() && !emitted_inline_pk {
+                out.push(",\n    PRIMARY KEY (${ddl_join_quoted(pk_cols.view_of())})")
+            }
+            ddl_append_uniques(mut out, m)
+            ddl_append_foreign_keys(mut out, m)
+            out.push("\n);")
+            ddl_append_indexes(mut out, name, m)
+            out
+        },
+        ModelKind.View { name, postgres: _, sqlite } => "CREATE VIEW \"${name}\" AS\n${sqlite};",
+        ModelKind.Subquery { .. } => "",
+        ModelKind.Fragment => "",
+    }
+}
+
+/// Renders SQLite DDL for all tables and views in `s`.
+pub fn ddl_sqlite_schema(s: ServiceSchema) -> str {
+    let out: str = ""
+    for m in s.models {
+        let part: str = ddl_sqlite_model(m)
+        if !part.is_empty() {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(part)
+        }
+    }
+    out
+}
