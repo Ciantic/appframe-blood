@@ -1,0 +1,28 @@
+namespace backend_example
+
+/// Renders the `invoice_service` schema DDL for `dialect`.
+pub fn schema_sql(dialect: appframe.Dialect) -> str {
+    let schema = invoice_service.invoice_schema()
+    schema.ddl(dialect)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, appframe.SchemaError } {
+    let schema = invoice_service.invoice_schema()
+    schema.validate(["tenant"])?
+
+    let sqlite_sql: str = appframe.ddl_sqlite_schema(schema)
+    let pg_sql: str = appframe.ddl_postgres_schema(schema)
+
+    std.sys.Stdio.write_out("-- SQLite schema\n${sqlite_sql}\n\n-- PostgreSQL schema\n${pg_sql}\n")?
+}
+
+test "backend_example emits invoice_service sql" {
+    let sqlite_sql = schema_sql(appframe.Dialect.Sqlite)
+    assert sqlite_sql.contains("CREATE TABLE \"customer\"")
+    assert sqlite_sql.contains("CREATE TABLE \"invoice\"")
+    assert sqlite_sql.contains("CREATE TABLE \"invoice_row\"")
+
+    let pg_sql = schema_sql(appframe.Dialect.Postgres)
+    assert pg_sql.contains("\"id\" uuid")
+    assert pg_sql.contains("timestamptz NOT NULL DEFAULT now()")
+}

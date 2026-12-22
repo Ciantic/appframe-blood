@@ -1,0 +1,10 @@
+Package {
+    name: "backend_example"
+    version: "0.1.0"
+    entry: "backend_example.main"
+    deps: [
+        Dep { name: "appframe", source: .Path { path: "../../appframe" } }
+        Dep { name: "invoice_service", source: .Path { path: "../invoice-service" } }
+    ]
+    caps: [.Stdio]
+}
