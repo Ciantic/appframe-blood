@@ -143,6 +143,8 @@ pub struct Invoice {
     table: "invoice_row",
     indexes: "invoice_row_invoice_id_idx: invoice_id",
     relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id",
+    pg_triggers: "CREATE TRIGGER \"invoice_row_totals\" AFTER INSERT OR UPDATE OR DELETE ON \"invoice_row\" FOR EACH ROW EXECUTE FUNCTION invoice_row_totals();",
+    sqlite_triggers: "CREATE TRIGGER \"invoice_row_totals_delete\" AFTER DELETE ON \"invoice_row\" BEGIN UPDATE \"invoice\" SET \"updated_at\" = CURRENT_TIMESTAMP, \"version\" = \"version\" + 1 WHERE \"id\" = OLD.\"invoice_id\" AND \"tenant_id\" = OLD.\"tenant_id\"; END;",
 )
 pub struct InvoiceRow {
     @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -382,11 +384,13 @@ test "invoice schema validates and emits sqlite/postgres ddl" {
     assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"invoice_sent_id\") REFERENCES \"invoice_sent\" (\"tenant_id\", \"id\") ON DELETE CASCADE")
     assert sqlite_ddl.contains("CREATE INDEX \"invoice_customer_id_idx\" ON \"invoice\" (\"customer_id\");")
     assert sqlite_ddl.contains("CREATE INDEX \"invoice_row_sent_invoice_sent_id_idx\" ON \"invoice_row_sent\" (\"invoice_sent_id\");")
+    assert sqlite_ddl.contains("CREATE TRIGGER \"invoice_row_totals_delete\"")
 
     let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
     assert pg_ddl.contains("\"id\" uuid")
     assert pg_ddl.contains("timestamptz NOT NULL DEFAULT now()")
     assert pg_ddl.contains("numeric(16,2)")
+    assert pg_ddl.contains("CREATE TRIGGER \"invoice_row_totals\"")
 }
 
 test "invoice schema validation catches missing external fk table" {

@@ -118,6 +118,8 @@ pub struct ModelMeta {
     pub uniques: Vec<UniqueMeta> = [],
     pub indexes: Vec<IndexMeta> = [],
     pub relations: Vec<RelationMeta> = [],
+    pub pg_triggers: str = "",
+    pub sqlite_triggers: str = "",
 }
 
 /// Errors reported by [[ServiceSchema.validate]].
@@ -484,6 +486,8 @@ pub fn make_model(
     move uniques: Vec<UniqueMeta>,
     move indexes: Vec<IndexMeta>,
     move relations: Vec<RelationMeta>,
+    pg_triggers: str = "",
+    sqlite_triggers: str = "",
 ) -> ModelMeta {
     ModelMeta {
         model_name: model_name.clone(),
@@ -493,6 +497,8 @@ pub fn make_model(
         uniques,
         indexes,
         relations,
+        pg_triggers: pg_triggers.clone(),
+        sqlite_triggers: sqlite_triggers.clone(),
     }
 }
 

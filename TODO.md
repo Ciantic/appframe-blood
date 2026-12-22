@@ -10,7 +10,7 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [ ] Reusable value types (`DbType`) carrying SQL column types and optional defaults (explicit opt-in to inherit defaults so FK columns don't accidentally inherit PK defaults)
 - [x] Multi-dialect declarations with paired per-backend SQL types, defaults, and subquery/view SQL (generated expressions and triggers still to do)
 - [x] Column roles: `primary_key` (single or composite), `version` (optimistic locking), `created_at`, `updated_at`, `tenant` (multi-tenant scoping), and `auto_increment` (`by_default` / `always`)
-- [x] Constraints and DDL metadata: `unique` (field or composite), non-unique `index` (`generated` columns and triggers still to do)
+- [x] Constraints and DDL metadata: `unique` (field or composite), non-unique `index`, and triggers (`pg_triggers` / `sqlite_triggers` in `@appframe.Model`; `generated` columns still to do)
 
 ## Foreign keys, relations, and navigation
 - [x] Define type-safe foreign keys on models (with optional `scope` for tenant-scoped composite FKs and `on_delete` / `on_update` actions)

@@ -37,6 +37,10 @@ pub fn ddl_sqlite_model(m: ModelMeta) -> str {
             ddl_append_foreign_keys(mut out, m)
             out.push("\n);")
             ddl_append_indexes(mut out, name, m)
+            if !m.sqlite_triggers.is_empty() {
+                out.push("\n")
+                out.push(m.sqlite_triggers)
+            }
             out
         },
         ModelKind.View { name, postgres: _, sqlite } => "CREATE VIEW \"${name}\" AS\n${sqlite};",

@@ -26,6 +26,10 @@ pub struct ModelAttrs {
     /// Semicolon-separated navigation relations:
     /// `"invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; ..."`.
     pub relations: str = "",
+    /// Raw PostgreSQL trigger DDL emitted after `CREATE TABLE` / `CREATE INDEX`.
+    pub pg_triggers: str = "",
+    /// Raw SQLite trigger DDL emitted after `CREATE TABLE` / `CREATE INDEX`.
+    pub sqlite_triggers: str = "",
 
     // ── Field-level column metadata ─────────────────────────────────────────────────────────
     pub primary_key: bool = false,
@@ -346,6 +350,8 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let uniques_raw: str = ""
     let indexes_raw: str = ""
     let relations_raw: str = ""
+    let pg_triggers: str = ""
+    let sqlite_triggers: str = ""
 
     let header_attrs = std.meta.def_attrs(s, s.target)
     for arg in header_attrs {
@@ -359,6 +365,8 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         else if arg.key == "uniques" { uniques_raw = dm_expect_str("", arg)? }
         else if arg.key == "indexes" { indexes_raw = dm_expect_str("", arg)? }
         else if arg.key == "relations" { relations_raw = dm_expect_str("", arg)? }
+        else if arg.key == "pg_triggers" { pg_triggers = dm_expect_str("", arg)? }
+        else if arg.key == "sqlite_triggers" { sqlite_triggers = dm_expect_str("", arg)? }
         else { fail dm_refuse("", "unexpected struct-level `@appframe.Model` key `${arg.key}`") }
     }
 
@@ -523,6 +531,8 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         dm_move(std.meta.local(mut b, "_dm_uniques")),
         dm_move(std.meta.local(mut b, "_dm_indexes")),
         dm_move(std.meta.local(mut b, "_dm_rels")),
+        dm_read(dm_str(mut b, pg_triggers)),
+        dm_read(dm_str(mut b, sqlite_triggers)),
     ])
 
     let ri: u64 = rels.len()
