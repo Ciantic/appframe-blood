@@ -2,6 +2,43 @@ namespace invoice_service
 
 @derive(appframe.Model)
 @appframe.Model(
+    table: "seller",
+    uniques: "tenant_id, id",
+)
+pub struct Seller {
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    id: str,
+
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    tenant_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    name: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    business_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    e_invoice_address: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    e_invoice_operator: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    language: Option<str> = .None,
+
+    @appframe.Model(created_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+    created_at: str,
+
+    @appframe.Model(updated_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+    updated_at: str,
+
+    @appframe.Model(version: true, pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
+    version: i64,
+}
+
+@derive(appframe.Model)
+@appframe.Model(
     table: "customer",
     uniques: "tenant_id, id",
     relations: "invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; invoice_summary: CustomerInvoiceSummary | OptionalOne | tenant_id, id -> tenant_id, customer_id",
@@ -19,6 +56,21 @@ pub struct Customer {
     @appframe.Model(pg_type: "text", sqlite_type: "text")
     email: str,
 
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    address: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    business_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    e_invoice_address: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    e_invoice_operator: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    language: Option<str> = .None,
+
     @appframe.Model(created_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
     created_at: str,
 
@@ -34,7 +86,7 @@ pub struct Customer {
     table: "invoice",
     uniques: "tenant_id, id",
     indexes: "invoice_customer_id_idx: customer_id",
-    relations: "customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; rows: InvoiceRow | Many | tenant_id, id -> tenant_id, invoice_id",
+    relations: "customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRow | Many | tenant_id, id -> tenant_id, invoice_id",
 )
 pub struct Invoice {
     @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -49,14 +101,38 @@ pub struct Invoice {
     @appframe.Model(fk_table: "customer", fk_column: "id", fk_scope: "tenant_id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
     customer_id: Option<str> = .None,
 
-    @appframe.Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
-    net_amount_cents: i64 = 0i64,
+    @appframe.Model(fk_table: "seller", fk_column: "id", fk_scope: "tenant_id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    seller_id: Option<str> = .None,
 
-    @appframe.Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
-    tax_amount_cents: i64 = 0i64,
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    language: Option<str> = .None,
+
+    @appframe.Model(pg_type: "date", sqlite_type: "text", query_ops: "gte, lte")
+    issue_date: Option<str> = .None,
+
+    @appframe.Model(pg_type: "date", sqlite_type: "text")
+    due_date: Option<str> = .None,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    net_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    tax_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    total_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    notes: Option<str> = .None,
 
     @appframe.Model(created_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP", orderable: true)
     created_at: str,
+
+    @appframe.Model(updated_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP", orderable: true)
+    updated_at: str,
+
+    @appframe.Model(pg_type: "timestamptz", sqlite_type: "text", query_ops: "eq, neq")
+    deleted_at: Option<str> = .None,
 
     @appframe.Model(version: true, pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
     version: i64,
@@ -69,20 +145,167 @@ pub struct Invoice {
     relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id",
 )
 pub struct InvoiceRow {
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    id: str,
+
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    tenant_id: str,
+
+    @appframe.Model(fk_table: "invoice", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: "cascade", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    invoice_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    description: Option<str> = .None,
+
+    @appframe.Model(pg_type: "numeric(14,3)", sqlite_type: "text")
+    quantity: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    unit: Option<str> = .None,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    unit_price: Option<str> = .None,
+
+    @appframe.Model(pg_type: "numeric(7,4)", sqlite_type: "text")
+    tax_rate: Option<str> = .None,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    net_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    tax_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'", orderable: true)
+    total_amount: str = "0.00",
+
+    @appframe.Model(created_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+    created_at: str,
+
+    @appframe.Model(updated_at: true, pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+    updated_at: str,
+
+    @appframe.Model(version: true, pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
+    version: i64,
+}
+
+@derive(appframe.Model)
+@appframe.Model(
+    table: "invoice_sent",
+    uniques: "tenant_id, id",
+    relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id; customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRowSent | Many | tenant_id, id -> tenant_id, invoice_sent_id",
+)
+pub struct InvoiceSent {
     @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text")
     tenant_id: str,
 
-    @appframe.Model(fk_table: "invoice", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: "cascade", pg_type: "uuid", sqlite_type: "text")
+    @appframe.Model(fk_table: "invoice", fk_column: "id", fk_scope: "tenant_id", pg_type: "uuid", sqlite_type: "text")
     invoice_id: str,
+
+    @appframe.Model(pg_type: "timestamptz", sqlite_type: "text")
+    sent_at: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    number: str,
+
+    @appframe.Model(fk_table: "customer", fk_column: "id", fk_scope: "tenant_id", pg_type: "uuid", sqlite_type: "text")
+    customer_id: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_name: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_email: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_address: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_business_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_e_invoice_address: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    customer_e_invoice_operator: Option<str> = .None,
+
+    @appframe.Model(fk_table: "seller", fk_column: "id", fk_scope: "tenant_id", pg_type: "uuid", sqlite_type: "text")
+    seller_id: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    seller_name: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    seller_business_id: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    seller_e_invoice_address: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    seller_e_invoice_operator: Option<str> = .None,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    language: str,
+
+    @appframe.Model(pg_type: "timestamptz", sqlite_type: "text")
+    issue_date: str,
+
+    @appframe.Model(pg_type: "timestamptz", sqlite_type: "text")
+    due_date: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    notes: str,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    net_amount: str,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    tax_amount: str,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    total_amount: str,
+}
+
+@derive(appframe.Model)
+@appframe.Model(
+    table: "invoice_row_sent",
+    indexes: "invoice_row_sent_invoice_sent_id_idx: invoice_sent_id",
+)
+pub struct InvoiceRowSent {
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text")
+    id: str,
+
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text")
+    tenant_id: str,
+
+    @appframe.Model(fk_table: "invoice_sent", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: "cascade", pg_type: "uuid", sqlite_type: "text")
+    invoice_sent_id: str,
 
     @appframe.Model(pg_type: "text", sqlite_type: "text")
     description: str,
 
-    @appframe.Model(pg_type: "bigint", sqlite_type: "integer")
-    amount_cents: i64,
+    @appframe.Model(pg_type: "numeric(14,3)", sqlite_type: "text")
+    quantity: str,
+
+    @appframe.Model(pg_type: "text", sqlite_type: "text")
+    unit: str,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    unit_price: str,
+
+    @appframe.Model(pg_type: "numeric(7,4)", sqlite_type: "text")
+    tax_rate: str,
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    net_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    tax_amount: str = "0.00",
+
+    @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+    total_amount: str = "0.00",
 }
 
 @derive(appframe.Model)
@@ -105,26 +328,38 @@ pub struct CustomerInvoiceSummary {
 pub fn invoice_schema() -> appframe.ServiceSchema {
     appframe.ServiceSchema.new("invoice")
         .add_dependency("user_service")
+        .add_model(Seller.meta())
         .add_model(Customer.meta())
         .add_model(Invoice.meta())
         .add_model(InvoiceRow.meta())
+        .add_model(InvoiceSent.meta())
+        .add_model(InvoiceRowSent.meta())
         .add_model(CustomerInvoiceSummary.meta())
         .add_subquery_dep("CustomerInvoiceSummary", "invoice")
 }
 
 test "invoice schema metadata and relations" {
+    let seller = Seller.meta()
+    assert seller.model_name == "Seller"
+    assert seller.columns.len() == 10u64
+
     let cust = Customer.meta()
     assert cust.model_name == "Customer"
-    assert cust.columns.len() == 7u64
+    assert cust.columns.len() == 12u64
     assert cust.relations.len() == 2u64
     assert cust.relations[0].name == "invoices"
     assert cust.relations[0].cardinality == appframe.Cardinality.Many
 
     let inv = Invoice.meta()
-    assert inv.foreign_keys.len() == 2u64
+    assert inv.foreign_keys.len() == 3u64
     assert inv.foreign_keys[1].scope == "tenant_id"
+    assert inv.foreign_keys[2].target_table == "seller"
     assert inv.indexes.len() == 1u64
-    assert inv.relations.len() == 2u64
+    assert inv.relations.len() == 3u64
+
+    let sent = InvoiceSent.meta()
+    assert sent.foreign_keys.len() == 4u64
+    assert sent.relations.len() == 4u64
 
     let summary = CustomerInvoiceSummary.meta()
     assert summary.kind is appframe.ModelKind.Subquery { .. }
@@ -136,16 +371,22 @@ test "invoice schema validates and emits sqlite/postgres ddl" {
     schema.validate(["tenant"])?
 
     let sqlite_ddl = schema.ddl(appframe.Dialect.Sqlite)
+    assert sqlite_ddl.contains("CREATE TABLE \"seller\"")
     assert sqlite_ddl.contains("CREATE TABLE \"customer\"")
     assert sqlite_ddl.contains("CREATE TABLE \"invoice\"")
     assert sqlite_ddl.contains("CREATE TABLE \"invoice_row\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice_sent\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice_row_sent\"")
     assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"customer_id\") REFERENCES \"customer\" (\"tenant_id\", \"id\")")
-    assert sqlite_ddl.contains("ON DELETE CASCADE")
+    assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"seller_id\") REFERENCES \"seller\" (\"tenant_id\", \"id\")")
+    assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"invoice_sent_id\") REFERENCES \"invoice_sent\" (\"tenant_id\", \"id\") ON DELETE CASCADE")
     assert sqlite_ddl.contains("CREATE INDEX \"invoice_customer_id_idx\" ON \"invoice\" (\"customer_id\");")
+    assert sqlite_ddl.contains("CREATE INDEX \"invoice_row_sent_invoice_sent_id_idx\" ON \"invoice_row_sent\" (\"invoice_sent_id\");")
 
     let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
     assert pg_ddl.contains("\"id\" uuid")
     assert pg_ddl.contains("timestamptz NOT NULL DEFAULT now()")
+    assert pg_ddl.contains("numeric(16,2)")
 }
 
 test "invoice schema validation catches missing external fk table" {
