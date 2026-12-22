@@ -1,0 +1,563 @@
+/// Pure-data schema metadata, validation, and DDL generation for `appframe`.
+namespace appframe
+
+/// Target SQL dialect for DDL generation.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+/// Referential action for foreign key `ON DELETE` / `ON UPDATE`.
+@derive(Copy, Eq, Show)
+pub enum OnAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+pub fn OnAction.to_sql(a: OnAction) -> str {
+    match a {
+        OnAction.NoAction => "NO ACTION",
+        OnAction.Restrict => "RESTRICT",
+        OnAction.Cascade => "CASCADE",
+        OnAction.SetNull => "SET NULL",
+        OnAction.SetDefault => "SET DEFAULT",
+    }
+}
+
+/// Cardinality of a relation / navigation property.
+@derive(Copy, Eq, Show)
+pub enum Cardinality {
+    One,
+    OptionalOne,
+    Many,
+}
+
+/// Auto-increment identity generation mode.
+@derive(Copy, Eq, Show)
+pub enum AutoIncrement {
+    None,
+    ByDefault,
+    Always,
+}
+
+/// Shape of a schema model.
+@derive(Eq, Show)
+pub enum ModelKind {
+    Table { name: str },
+    Subquery { postgres: str, sqlite: str },
+    View { name: str, postgres: str, sqlite: str },
+    Fragment,
+}
+
+/// Metadata for a single database column.
+@derive(Eq, Show)
+pub struct ColumnMeta {
+    pub name: str,
+    pub pg_type: str,
+    pub sqlite_type: str,
+    pub nullable: bool = false,
+    pub primary_key: bool = false,
+    pub version: bool = false,
+    pub created_at: bool = false,
+    pub updated_at: bool = false,
+    pub tenant: bool = false,
+    pub unique: bool = false,
+    pub auto_increment: AutoIncrement = AutoIncrement.None,
+    pub pg_default: str = "",
+    pub sqlite_default: str = "",
+    pub orderable: bool = false,
+    pub query_ops: Vec<str> = [],
+}
+
+/// Metadata for a foreign key constraint on a table model.
+@derive(Eq, Show)
+pub struct ForeignKeyMeta {
+    pub column: str,
+    pub scope: str = "",
+    pub target_table: str,
+    pub target_column: str,
+    pub on_delete: OnAction = OnAction.NoAction,
+    pub on_update: OnAction = OnAction.NoAction,
+}
+
+/// Metadata for a composite unique constraint on a table model.
+@derive(Eq, Show)
+pub struct UniqueMeta {
+    pub columns: Vec<str>,
+}
+
+/// Metadata for a non-unique index on a table model.
+@derive(Eq, Show)
+pub struct IndexMeta {
+    pub name: str = "",
+    pub columns: Vec<str>,
+}
+
+/// Metadata for a named relation / navigation property.
+@derive(Eq, Show)
+pub struct RelationMeta {
+    pub name: str,
+    pub target: str,
+    pub cardinality: Cardinality,
+    pub local_keys: Vec<str>,
+    pub target_keys: Vec<str>,
+    pub includable: bool = true,
+}
+
+/// Metadata describing one schema model (table, subquery, view, or fragment).
+@derive(Eq, Show)
+pub struct ModelMeta {
+    pub model_name: str,
+    pub kind: ModelKind,
+    pub columns: Vec<ColumnMeta> = [],
+    pub foreign_keys: Vec<ForeignKeyMeta> = [],
+    pub uniques: Vec<UniqueMeta> = [],
+    pub indexes: Vec<IndexMeta> = [],
+    pub relations: Vec<RelationMeta> = [],
+}
+
+/// Errors reported by [[ServiceSchema.validate]].
+@derive(Eq, Show)
+pub enum SchemaError {
+    DuplicateTable { name: str },
+    DuplicateColumn { model: str, column: str },
+    MissingLocalColumn { model: str, column: str },
+    MissingFkTable { model: str, column: str, target_table: str },
+    MissingFkColumn { model: str, column: str, target_table: str, target_column: str },
+    MissingRelationTarget { model: str, relation: str, target: str },
+    MissingSubqueryDep { subquery: str, table: str },
+}
+
+/// Collection of schema models belonging to one service.
+@derive(Eq, Show)
+pub struct ServiceSchema {
+    pub name: str,
+    pub models: Vec<ModelMeta> = [],
+    pub dependencies: Vec<str> = [],
+    pub subquery_deps: Vec<(str, str)> = [],
+}
+
+pub fn ServiceSchema.new(name: str) -> ServiceSchema {
+    ServiceSchema {
+        name: name.clone(),
+        models: [],
+        dependencies: [],
+        subquery_deps: [],
+    }
+}
+
+pub fn ServiceSchema.add_model(move s: ServiceSchema, move model: ModelMeta) -> ServiceSchema {
+    let models = move s.models
+    models.push(move model)
+    ServiceSchema {
+        name: move s.name,
+        models,
+        dependencies: move s.dependencies,
+        subquery_deps: move s.subquery_deps,
+    }
+}
+
+pub fn ServiceSchema.add_dependency(move s: ServiceSchema, dep: str) -> ServiceSchema {
+    let dependencies = move s.dependencies
+    dependencies.push(dep.clone())
+    ServiceSchema {
+        name: move s.name,
+        models: move s.models,
+        dependencies,
+        subquery_deps: move s.subquery_deps,
+    }
+}
+
+pub fn ServiceSchema.add_subquery_dep(move s: ServiceSchema, subquery: str, table: str) -> ServiceSchema {
+    let subquery_deps = move s.subquery_deps
+    subquery_deps.push((subquery.clone(), table.clone()))
+    ServiceSchema {
+        name: move s.name,
+        models: move s.models,
+        dependencies: move s.dependencies,
+        subquery_deps,
+    }
+}
+
+/// Splits a comma-separated identifier list (`"a, b"`) into trimmed non-empty names.
+pub fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw.byte(i) == 44u8 {
+            let part: str = raw[start..i].trim().clone()
+            if !part.is_empty() {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn join_quoted(cols: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"${cols[i]}\"")
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn model_has_column(m: ModelMeta, col: str) -> bool {
+    for c in m.columns {
+        if c.name == col { return true }
+    }
+    false
+}
+
+priv fn find_table_index(models: [ModelMeta], table: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].kind is ModelKind.Table { name } {
+            if name == table { return .Some(i) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_model_named(models: [ModelMeta], name: str) -> bool {
+    for m in models {
+        if m.model_name == name { return true }
+    }
+    false
+}
+
+/// Validates table/column uniqueness, foreign key targets, relation targets, and subquery deps.
+///
+/// Foreign keys targeting tables declared in external service dependencies (`external_tables`)
+/// are accepted without error.
+pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fails { SchemaError } {
+    let seen_tables: Vec<str> = []
+    for m in s.models {
+        if m.kind is ModelKind.Table { name } {
+            for t in seen_tables {
+                if t == name {
+                    fail SchemaError.DuplicateTable { name: name.clone() }
+                }
+            }
+            seen_tables.push(name.clone())
+        }
+        let seen_cols: Vec<str> = []
+        for c in m.columns {
+            for prev in seen_cols {
+                if prev == c.name {
+                    fail SchemaError.DuplicateColumn { model: m.model_name.clone(), column: c.name.clone() }
+                }
+            }
+            seen_cols.push(c.name.clone())
+        }
+    }
+
+    for m in s.models {
+        for fk in m.foreign_keys {
+            if !model_has_column(m, fk.column) {
+                fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: fk.column.clone() }
+            }
+            if !fk.scope.is_empty() && !model_has_column(m, fk.scope) {
+                fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: fk.scope.clone() }
+            }
+            let is_external: bool = false
+            for ext in external_tables {
+                if ext == fk.target_table { is_external = true }
+            }
+            if !is_external {
+                let .Some(ti) = find_table_index(s.models.view_of(), fk.target_table) else {
+                    fail SchemaError.MissingFkTable {
+                        model: m.model_name.clone(),
+                        column: fk.column.clone(),
+                        target_table: fk.target_table.clone(),
+                    }
+                }
+                if !model_has_column(s.models[ti], fk.target_column) {
+                    fail SchemaError.MissingFkColumn {
+                        model: m.model_name.clone(),
+                        column: fk.column.clone(),
+                        target_table: fk.target_table.clone(),
+                        target_column: fk.target_column.clone(),
+                    }
+                }
+                if !fk.scope.is_empty() && !model_has_column(s.models[ti], fk.scope) {
+                    fail SchemaError.MissingFkColumn {
+                        model: m.model_name.clone(),
+                        column: fk.scope.clone(),
+                        target_table: fk.target_table.clone(),
+                        target_column: fk.scope.clone(),
+                    }
+                }
+            }
+        }
+        for rel in m.relations {
+            if !has_model_named(s.models.view_of(), rel.target) {
+                fail SchemaError.MissingRelationTarget {
+                    model: m.model_name.clone(),
+                    relation: rel.name.clone(),
+                    target: rel.target.clone(),
+                }
+            }
+        }
+    }
+
+    for (sq, tbl) in s.subquery_deps {
+        if find_table_index(s.models.view_of(), tbl) is .None {
+            fail SchemaError.MissingSubqueryDep { subquery: sq.clone(), table: tbl.clone() }
+        }
+    }
+}
+
+/// Renders DDL for a single model (`CREATE TABLE` + `CREATE INDEX` for tables, `CREATE VIEW` for views).
+/// Subqueries and fragments produce an empty string.
+pub fn ModelMeta.ddl(m: ModelMeta, dialect: Dialect) -> str {
+    match m.kind {
+        ModelKind.Table { name } => {
+            let pk_cols: Vec<str> = []
+            for c in m.columns {
+                if c.primary_key { pk_cols.push(c.name.clone()) }
+            }
+            let single_sqlite_int_pk: bool = dialect == Dialect.Sqlite
+                && pk_cols.len() == 1u64
+                && m.columns.len() > 0u64
+            let out: str = "CREATE TABLE \"${name}\" (\n"
+            let first: bool = true
+            for c in m.columns {
+                if !first { out.push(",\n") }
+                first = false
+                let ty: str = match dialect {
+                    Dialect.Sqlite => c.sqlite_type,
+                    Dialect.Postgres => c.pg_type,
+                }
+                let def_val: str = match dialect {
+                    Dialect.Sqlite => c.sqlite_default,
+                    Dialect.Postgres => c.pg_default,
+                }
+                out.push("    \"${c.name}\" ${ty}")
+                if single_sqlite_int_pk && c.primary_key && c.auto_increment != AutoIncrement.None {
+                    out.push(" PRIMARY KEY")
+                } else {
+                    match c.auto_increment {
+                        AutoIncrement.None => (),
+                        AutoIncrement.ByDefault => {
+                            if dialect == Dialect.Postgres { out.push(" GENERATED BY DEFAULT AS IDENTITY") }
+                        },
+                        AutoIncrement.Always => {
+                            if dialect == Dialect.Postgres { out.push(" GENERATED ALWAYS AS IDENTITY") }
+                        },
+                    }
+                }
+                if !c.nullable && !c.primary_key {
+                    out.push(" NOT NULL")
+                } else if !c.nullable && c.primary_key && pk_cols.len() > 1u64 {
+                    out.push(" NOT NULL")
+                } else if !c.nullable && c.primary_key && !(single_sqlite_int_pk && c.auto_increment != AutoIncrement.None) {
+                    out.push(" NOT NULL")
+                }
+                if c.unique && !c.primary_key {
+                    out.push(" UNIQUE")
+                }
+                if !def_val.is_empty() {
+                    out.push(" DEFAULT ${def_val}")
+                }
+            }
+            let emitted_inline_pk: bool = false
+            for c in m.columns {
+                if single_sqlite_int_pk && c.primary_key && c.auto_increment != AutoIncrement.None {
+                    emitted_inline_pk = true
+                }
+            }
+            if !pk_cols.is_empty() && !emitted_inline_pk {
+                out.push(",\n    PRIMARY KEY (${join_quoted(pk_cols.view_of())})")
+            }
+            for u in m.uniques {
+                out.push(",\n    UNIQUE (${join_quoted(u.columns.view_of())})")
+            }
+            for fk in m.foreign_keys {
+                let local_cols: str = if fk.scope.is_empty() {
+                    "\"${fk.column}\""
+                } else {
+                    "\"${fk.scope}\", \"${fk.column}\""
+                }
+                let target_cols: str = if fk.scope.is_empty() {
+                    "\"${fk.target_column}\""
+                } else {
+                    "\"${fk.scope}\", \"${fk.target_column}\""
+                }
+                out.push(",\n    FOREIGN KEY (${local_cols}) REFERENCES \"${fk.target_table}\" (${target_cols})")
+                if fk.on_delete != OnAction.NoAction {
+                    out.push(" ON DELETE ${OnAction.to_sql(fk.on_delete)}")
+                }
+                if fk.on_update != OnAction.NoAction {
+                    out.push(" ON UPDATE ${OnAction.to_sql(fk.on_update)}")
+                }
+            }
+            out.push("\n);")
+            for idx in m.indexes {
+                let idx_name: str = if !idx.name.is_empty() {
+                    idx.name.clone()
+                } else {
+                    let built: str = name.clone()
+                    for col in idx.columns {
+                        built.push("_${col}")
+                    }
+                    built.push("_idx")
+                    built
+                }
+                out.push("\nCREATE INDEX \"${idx_name}\" ON \"${name}\" (${join_quoted(idx.columns.view_of())});")
+            }
+            out
+        },
+        ModelKind.View { name, postgres, sqlite } => {
+            let sql: str = match dialect {
+                Dialect.Sqlite => sqlite,
+                Dialect.Postgres => postgres,
+            }
+            "CREATE VIEW \"${name}\" AS\n${sql};"
+        },
+        ModelKind.Subquery { .. } => "",
+        ModelKind.Fragment => "",
+    }
+}
+
+/// Renders DDL for all tables and views in `s`.
+pub fn ServiceSchema.ddl(s: ServiceSchema, dialect: Dialect) -> str {
+    let out: str = ""
+    for m in s.models {
+        let part: str = ModelMeta.ddl(m, dialect)
+        if !part.is_empty() {
+            if !out.is_empty() {
+                out.push("\n\n")
+            }
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// Helper for constructing `ColumnMeta` inside generated `@derive(appframe.Model)` code.
+pub fn make_column(
+    name: str,
+    pg_type: str,
+    sqlite_type: str,
+    nullable: bool,
+    primary_key: bool,
+    version: bool,
+    created_at: bool,
+    updated_at: bool,
+    tenant: bool,
+    unique: bool,
+    auto_increment: AutoIncrement,
+    pg_default: str,
+    sqlite_default: str,
+    orderable: bool,
+    move query_ops: Vec<str>,
+) -> ColumnMeta {
+    ColumnMeta {
+        name: name.clone(),
+        pg_type: pg_type.clone(),
+        sqlite_type: sqlite_type.clone(),
+        nullable,
+        primary_key,
+        version,
+        created_at,
+        updated_at,
+        tenant,
+        unique,
+        auto_increment,
+        pg_default: pg_default.clone(),
+        sqlite_default: sqlite_default.clone(),
+        orderable,
+        query_ops,
+    }
+}
+
+pub fn make_fk(
+    column: str,
+    scope: str,
+    target_table: str,
+    target_column: str,
+    on_delete: OnAction,
+    on_update: OnAction,
+) -> ForeignKeyMeta {
+    ForeignKeyMeta {
+        column: column.clone(),
+        scope: scope.clone(),
+        target_table: target_table.clone(),
+        target_column: target_column.clone(),
+        on_delete,
+        on_update,
+    }
+}
+
+pub fn make_unique(columns_csv: str) -> UniqueMeta {
+    UniqueMeta { columns: split_csv(columns_csv) }
+}
+
+pub fn make_index(name: str, columns_csv: str) -> IndexMeta {
+    IndexMeta { name: name.clone(), columns: split_csv(columns_csv) }
+}
+
+pub fn make_relation(
+    name: str,
+    target: str,
+    cardinality: Cardinality,
+    local_keys_csv: str,
+    target_keys_csv: str,
+    includable: bool,
+) -> RelationMeta {
+    RelationMeta {
+        name: name.clone(),
+        target: target.clone(),
+        cardinality,
+        local_keys: split_csv(local_keys_csv),
+        target_keys: split_csv(target_keys_csv),
+        includable,
+    }
+}
+
+pub fn make_model(
+    model_name: str,
+    move kind: ModelKind,
+    move columns: Vec<ColumnMeta>,
+    move foreign_keys: Vec<ForeignKeyMeta>,
+    move uniques: Vec<UniqueMeta>,
+    move indexes: Vec<IndexMeta>,
+    move relations: Vec<RelationMeta>,
+) -> ModelMeta {
+    ModelMeta {
+        model_name: model_name.clone(),
+        kind,
+        columns,
+        foreign_keys,
+        uniques,
+        indexes,
+        relations,
+    }
+}
+
+pub fn push_col(mut v: Vec<ColumnMeta>, move c: ColumnMeta) { v.push(move c) }
+pub fn push_fk(mut v: Vec<ForeignKeyMeta>, move fk: ForeignKeyMeta) { v.push(move fk) }
+pub fn push_unique(mut v: Vec<UniqueMeta>, move u: UniqueMeta) { v.push(move u) }
+pub fn push_index(mut v: Vec<IndexMeta>, move idx: IndexMeta) { v.push(move idx) }
+pub fn push_relation(mut v: Vec<RelationMeta>, move r: RelationMeta) { v.push(move r) }
+pub fn push_str(mut v: Vec<str>, s: str) { v.push(s.clone()) }
+pub fn new_cols() -> Vec<ColumnMeta> { [] }
+pub fn new_fks() -> Vec<ForeignKeyMeta> { [] }
+pub fn new_uniques() -> Vec<UniqueMeta> { [] }
+pub fn new_indexes() -> Vec<IndexMeta> { [] }
+pub fn new_relations() -> Vec<RelationMeta> { [] }
+pub fn new_strs() -> Vec<str> { [] }

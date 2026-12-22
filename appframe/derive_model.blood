@@ -1,0 +1,647 @@
+/// Comptime `@derive(appframe.Model)` deriver generating `fn {T}.meta() -> appframe.ModelMeta`.
+///
+/// Blood's `std.meta` exposes a struct's header attributes for the derived trait via
+/// `std.meta.def_attrs(s, s.target)` and field attributes via `f.attrs`, validated against
+/// [[ModelAttrs]].
+namespace appframe
+
+/// Attribute keys accepted inside `@appframe.Model(...)` on structs and fields.
+pub struct ModelAttrs {
+    // ── Struct-level shape ──────────────────────────────────────────────────────────────────
+    /// Table name for a table model.
+    pub table: str = "",
+    /// Read-only subquery SQL for PostgreSQL and SQLite.
+    pub subquery_pg: str = "",
+    pub subquery_sqlite: str = "",
+    /// Database view name and SQL for PostgreSQL and SQLite.
+    pub view: str = "",
+    pub view_pg: str = "",
+    pub view_sqlite: str = "",
+    /// Marks a reusable column fragment.
+    pub fragment: bool = false,
+    /// Semicolon-separated composite unique constraints: `"tenant_id, id; ..."`.
+    pub uniques: str = "",
+    /// Semicolon-separated indexes: `"idx_name: col1, col2; ..."`.
+    pub indexes: str = "",
+    /// Semicolon-separated navigation relations:
+    /// `"invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; ..."`.
+    pub relations: str = "",
+
+    // ── Field-level column metadata ─────────────────────────────────────────────────────────
+    pub primary_key: bool = false,
+    pub version: bool = false,
+    pub created_at: bool = false,
+    pub updated_at: bool = false,
+    pub tenant: bool = false,
+    pub unique: bool = false,
+    pub orderable: bool = false,
+    /// Auto-increment mode: `"by_default"` or `"always"`.
+    pub auto_increment: str = "",
+    pub pg_type: str = "",
+    pub sqlite_type: str = "",
+    pub pg_default: str = "",
+    pub sqlite_default: str = "",
+    /// Comma-separated allowed query operators: `"eq, any, gte"`.
+    pub query_ops: str = "",
+    /// Foreign key target.
+    pub fk_table: str = "",
+    pub fk_column: str = "",
+    pub fk_scope: str = "",
+    /// `"no_action"`, `"restrict"`, `"cascade"`, `"set_null"`, or `"set_default"`.
+    pub fk_on_delete: str = "",
+    pub fk_on_update: str = "",
+}
+
+/// Transparent single-derive schema model descriptor generator.
+@deriver(
+    derive_model,
+    attrs: ModelAttrs,
+    outputs: ["fn {T}.meta"],
+    uses: [
+        ModelMeta, ModelKind, AutoIncrement, OnAction, Cardinality,
+        ColumnMeta, ForeignKeyMeta, UniqueMeta, IndexMeta, RelationMeta,
+        make_model, make_column, make_fk, make_unique, make_index, make_relation,
+        new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
+        push_col, push_fk, push_unique, push_index, push_relation, push_str,
+        std.Vec,
+    ],
+)
+pub trait Model {}
+
+priv fn dm_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn dm_short_name(full: str) -> str {
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < full.len {
+        if full.byte(i) == 46u8 { last_dot = .Some(i) }
+        i = i + 1u64
+    }
+    match last_dot {
+        .Some(idx) => full[idx + 1u64..full.len].clone(),
+        .None => full.clone(),
+    }
+}
+
+priv fn dm_split_sep(raw: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw.byte(i) == sep {
+            let part: str = raw[start..i].trim().clone()
+            if !part.is_empty() {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dm_find_byte(s: str, ch: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == ch { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dm_expect_str(owner: str, arg: std.meta.AttrArg) -> str fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Str { value } => value.clone(),
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be a string literal"),
+    }
+}
+
+priv fn dm_expect_bool(owner: str, arg: std.meta.AttrArg) -> bool fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Bool { value } => value,
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be a boolean literal"),
+    }
+}
+
+priv fn dm_is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, args: _ } => {
+            let info = std.meta.def_info(s, def)
+            info.name == "std.Option" || info.name == "Option"
+        },
+        _ => false,
+    }
+}
+
+priv fn dm_str(mut b: std.meta.Builder, value: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } })
+}
+
+priv fn dm_bool(mut b: std.meta.Builder, value: bool) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } })
+}
+
+priv fn dm_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [], has_member: false, member: "", args })
+}
+
+priv fn dm_enum(mut b: std.meta.Builder, ty: std.meta.Def, variant: str, move fields: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty, type_args: [], variant: variant.clone(), fields })
+}
+
+priv fn dm_read(v: std.meta.Expr) -> std.meta.CallArg { std.meta.read_arg(v) }
+priv fn dm_move(v: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value: v } }
+priv fn dm_inout(v: std.meta.Expr) -> std.meta.CallArg { std.meta.inout_arg(v) }
+
+priv fn dm_let(mut b: std.meta.Builder, name: str, ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty, value, name: name.clone(), body })
+}
+
+priv fn dm_seq(mut b: std.meta.Builder, first: std.meta.Expr, next: std.meta.Expr) -> std.meta.Expr {
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    dm_let(mut b, "_dm_stmt", unit_ty, first, next)
+}
+
+priv struct ParsedVariant {
+    priv variant: str,
+}
+
+priv fn dm_parse_on_action(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw.is_empty() || raw == "no_action" { ParsedVariant { variant: "NoAction" } }
+    else if raw == "restrict" { ParsedVariant { variant: "Restrict" } }
+    else if raw == "cascade" { ParsedVariant { variant: "Cascade" } }
+    else if raw == "set_null" { ParsedVariant { variant: "SetNull" } }
+    else if raw == "set_default" { ParsedVariant { variant: "SetDefault" } }
+    else {
+        fail dm_refuse(owner, "unknown foreign key action `${raw}`; expected `no_action`, `restrict`, `cascade`, `set_null`, or `set_default`")
+    }
+}
+
+priv fn dm_parse_cardinality(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw == "One" || raw == "one" { ParsedVariant { variant: "One" } }
+    else if raw == "OptionalOne" || raw == "optional_one" { ParsedVariant { variant: "OptionalOne" } }
+    else if raw == "Many" || raw == "many" { ParsedVariant { variant: "Many" } }
+    else {
+        fail dm_refuse(owner, "unknown cardinality `${raw}`; expected `One`, `OptionalOne`, or `Many`")
+    }
+}
+
+priv fn dm_parse_autoinc(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw.is_empty() { ParsedVariant { variant: "None" } }
+    else if raw == "by_default" { ParsedVariant { variant: "ByDefault" } }
+    else if raw == "always" { ParsedVariant { variant: "Always" } }
+    else {
+        fail dm_refuse(owner, "unknown `auto_increment` mode `${raw}`; expected `by_default` or `always`")
+    }
+}
+
+priv struct ParsedIndex {
+    priv name: str,
+    priv columns_csv: str,
+}
+
+priv struct ParsedRelation {
+    priv name: str,
+    priv target: str,
+    priv cardinality: str,
+    priv local_keys_csv: str,
+    priv target_keys_csv: str,
+    priv includable: bool,
+}
+
+priv struct ParsedFk {
+    priv column: str,
+    priv scope: str,
+    priv target_table: str,
+    priv target_column: str,
+    priv on_delete: str,
+    priv on_update: str,
+}
+
+priv struct ParsedCol {
+    priv name: str,
+    priv pg_type: str,
+    priv sqlite_type: str,
+    priv nullable: bool,
+    priv primary_key: bool,
+    priv version: bool,
+    priv created_at: bool,
+    priv updated_at: bool,
+    priv tenant: bool,
+    priv unique: bool,
+    priv auto_increment: str,
+    priv pg_default: str,
+    priv sqlite_default: str,
+    priv orderable: bool,
+    priv query_ops: Vec<str>,
+}
+
+priv fn dm_parse_relation_entry(entry: str) -> ParsedRelation fails { std.meta.Refused } {
+    // Format: "name: Target | Cardinality | local_k1, local_k2 -> target_k1, target_k2"
+    let .Some(colon) = dm_find_byte(entry, 58u8) else {
+        fail dm_refuse("", "relation entry `${entry}` must start with `name: ...`")
+    }
+    let rel_name: str = entry[0u64..colon].trim().clone()
+    let spec: str = entry[colon + 1u64..entry.len].trim().clone()
+    let bar1: Option<u64> = .None
+    let bar2: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < spec.len {
+        if spec.byte(i) == 124u8 {
+            if bar1 is .None { bar1 = .Some(i) }
+            else if bar2 is .None { bar2 = .Some(i) }
+        }
+        i = i + 1u64
+    }
+    let .Some(b1) = bar1 else {
+        fail dm_refuse("", "relation `${rel_name}` must be `Target | Cardinality | local_keys -> target_keys`")
+    }
+    let .Some(b2) = bar2 else {
+        fail dm_refuse("", "relation `${rel_name}` must be `Target | Cardinality | local_keys -> target_keys`")
+    }
+    let target: str = spec[0u64..b1].trim().clone()
+    let card_raw: str = spec[b1 + 1u64..b2].trim().clone()
+    let keys_raw: str = spec[b2 + 1u64..spec.len].trim().clone()
+    let card = dm_parse_cardinality("", card_raw)?
+
+    let arrow: Option<u64> = .None
+    let j: u64 = 0u64
+    while j + 1u64 < keys_raw.len {
+        if keys_raw.byte(j) == 45u8 && keys_raw.byte(j + 1u64) == 62u8 {
+            arrow = .Some(j)
+            break
+        }
+        j = j + 1u64
+    }
+    let .Some(ar) = arrow else {
+        fail dm_refuse("", "relation `${rel_name}` keys must contain `->`: `local_keys -> target_keys`")
+    }
+    let lkeys: str = keys_raw[0u64..ar].trim().clone()
+    let tkeys: str = keys_raw[ar + 2u64..keys_raw.len].trim().clone()
+    if rel_name.is_empty() || target.is_empty() || lkeys.is_empty() || tkeys.is_empty() {
+        fail dm_refuse("", "relation `${rel_name}` has empty name, target, or keys")
+    }
+    ParsedRelation {
+        name: rel_name,
+        target,
+        cardinality: move card.variant,
+        local_keys_csv: lkeys,
+        target_keys_csv: tkeys,
+        includable: true,
+    }
+}
+
+priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let ty_model_meta = std.meta.declared_use(s, "appframe.ModelMeta")?
+    let ty_model_kind = std.meta.declared_use(s, "appframe.ModelKind")?
+    let ty_autoinc = std.meta.declared_use(s, "appframe.AutoIncrement")?
+    let ty_on_action = std.meta.declared_use(s, "appframe.OnAction")?
+    let ty_card = std.meta.declared_use(s, "appframe.Cardinality")?
+    let ty_vec = std.meta.declared_use(s, "std.Vec")?
+    let ty_col = std.meta.declared_use(s, "appframe.ColumnMeta")?
+    let ty_fk = std.meta.declared_use(s, "appframe.ForeignKeyMeta")?
+    let ty_unique = std.meta.declared_use(s, "appframe.UniqueMeta")?
+    let ty_index = std.meta.declared_use(s, "appframe.IndexMeta")?
+    let ty_rel = std.meta.declared_use(s, "appframe.RelationMeta")?
+
+    let fn_make_model = std.meta.declared_use(s, "appframe.make_model")?
+    let fn_make_col = std.meta.declared_use(s, "appframe.make_column")?
+    let fn_make_fk = std.meta.declared_use(s, "appframe.make_fk")?
+    let fn_make_unique = std.meta.declared_use(s, "appframe.make_unique")?
+    let fn_make_index = std.meta.declared_use(s, "appframe.make_index")?
+    let fn_make_rel = std.meta.declared_use(s, "appframe.make_relation")?
+    let fn_new_cols = std.meta.declared_use(s, "appframe.new_cols")?
+    let fn_new_fks = std.meta.declared_use(s, "appframe.new_fks")?
+    let fn_new_uniques = std.meta.declared_use(s, "appframe.new_uniques")?
+    let fn_new_indexes = std.meta.declared_use(s, "appframe.new_indexes")?
+    let fn_new_rels = std.meta.declared_use(s, "appframe.new_relations")?
+    let fn_new_strs = std.meta.declared_use(s, "appframe.new_strs")?
+    let fn_push_col = std.meta.declared_use(s, "appframe.push_col")?
+    let fn_push_fk = std.meta.declared_use(s, "appframe.push_fk")?
+    let fn_push_unique = std.meta.declared_use(s, "appframe.push_unique")?
+    let fn_push_index = std.meta.declared_use(s, "appframe.push_index")?
+    let fn_push_rel = std.meta.declared_use(s, "appframe.push_relation")?
+    let fn_push_str = std.meta.declared_use(s, "appframe.push_str")?
+
+    let std.meta.DefInfo { name: full_name, shape, .. } = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = shape else {
+        fail dm_refuse("", "`@derive(appframe.Model)` can only be applied to a `struct`")
+    }
+    let short: str = dm_short_name(full_name)
+
+    // Parse struct-level @appframe.Model(...) attributes
+    let table_name: str = ""
+    let subquery_pg: str = ""
+    let subquery_sq: str = ""
+    let view_name: str = ""
+    let view_pg: str = ""
+    let view_sq: str = ""
+    let is_fragment: bool = false
+    let uniques_raw: str = ""
+    let indexes_raw: str = ""
+    let relations_raw: str = ""
+
+    let header_attrs = std.meta.def_attrs(s, s.target)
+    for arg in header_attrs {
+        if arg.key == "table" { table_name = dm_expect_str("", arg)? }
+        else if arg.key == "subquery_pg" { subquery_pg = dm_expect_str("", arg)? }
+        else if arg.key == "subquery_sqlite" { subquery_sq = dm_expect_str("", arg)? }
+        else if arg.key == "view" { view_name = dm_expect_str("", arg)? }
+        else if arg.key == "view_pg" { view_pg = dm_expect_str("", arg)? }
+        else if arg.key == "view_sqlite" { view_sq = dm_expect_str("", arg)? }
+        else if arg.key == "fragment" { is_fragment = dm_expect_bool("", arg)? }
+        else if arg.key == "uniques" { uniques_raw = dm_expect_str("", arg)? }
+        else if arg.key == "indexes" { indexes_raw = dm_expect_str("", arg)? }
+        else if arg.key == "relations" { relations_raw = dm_expect_str("", arg)? }
+        else { fail dm_refuse("", "unexpected struct-level `@appframe.Model` key `${arg.key}`") }
+    }
+
+    let is_table: bool = !table_name.is_empty()
+    let is_subquery: bool = !subquery_pg.is_empty() || !subquery_sq.is_empty()
+    let is_view: bool = !view_name.is_empty() || !view_pg.is_empty() || !view_sq.is_empty()
+    let kind_count: u64 = (if is_table { 1u64 } else { 0u64 })
+        + (if is_subquery { 1u64 } else { 0u64 })
+        + (if is_view { 1u64 } else { 0u64 })
+        + (if is_fragment { 1u64 } else { 0u64 })
+    if kind_count != 1u64 {
+        fail dm_refuse("", "`@appframe.Model` on `${short}` requires exactly one of `table`, `subquery_pg`/`subquery_sqlite`, `view`/`view_pg`/`view_sqlite`, or `fragment: true`")
+    }
+    if is_subquery && (subquery_pg.is_empty() || subquery_sq.is_empty()) {
+        fail dm_refuse("", "subquery model `${short}` requires both `subquery_pg` and `subquery_sqlite`")
+    }
+    if is_view && (view_name.is_empty() || view_pg.is_empty() || view_sq.is_empty()) {
+        fail dm_refuse("", "view model `${short}` requires `view`, `view_pg`, and `view_sqlite`")
+    }
+
+    let uniques: Vec<str> = dm_split_sep(uniques_raw, 59u8)
+    let indexes: Vec<ParsedIndex> = []
+    for entry in dm_split_sep(indexes_raw, 59u8) {
+        match dm_find_byte(entry, 58u8) {
+            .Some(colon) => {
+                let iname: str = entry[0u64..colon].trim().clone()
+                let cols_csv: str = entry[colon + 1u64..entry.len].trim().clone()
+                indexes.push(ParsedIndex { name: iname, columns_csv: cols_csv })
+            },
+            .None => indexes.push(ParsedIndex { name: "", columns_csv: entry.clone() }),
+        }
+    }
+    let rels: Vec<ParsedRelation> = []
+    for entry in dm_split_sep(relations_raw, 59u8) {
+        rels.push(dm_parse_relation_entry(entry)?)
+    }
+
+    // Parse fields
+    let cols: Vec<ParsedCol> = []
+    let fks: Vec<ParsedFk> = []
+    let pk_count: u64 = 0u64
+
+    for f in fields {
+        let fname: str = f.name
+        let col = ParsedCol {
+            name: fname.clone(),
+            pg_type: "",
+            sqlite_type: "",
+            nullable: dm_is_option(s, f.ty),
+            primary_key: false,
+            version: false,
+            created_at: false,
+            updated_at: false,
+            tenant: false,
+            unique: false,
+            auto_increment: "None",
+            pg_default: "",
+            sqlite_default: "",
+            orderable: false,
+            query_ops: [],
+        }
+        let fk_table: str = ""
+        let fk_col: str = ""
+        let fk_scope: str = ""
+        let fk_on_del: str = "NoAction"
+        let fk_on_upd: str = "NoAction"
+
+        for arg in f.attrs {
+            if arg.key == "primary_key" {
+                let v = dm_expect_bool(fname, arg)?
+                if v {
+                    if col.nullable { fail dm_refuse(fname, "`primary_key` field cannot be `Option`") }
+                    col.primary_key = true
+                    pk_count = pk_count + 1u64
+                }
+            } else if arg.key == "version" { col.version = dm_expect_bool(fname, arg)? }
+            else if arg.key == "created_at" { col.created_at = dm_expect_bool(fname, arg)? }
+            else if arg.key == "updated_at" { col.updated_at = dm_expect_bool(fname, arg)? }
+            else if arg.key == "tenant" { col.tenant = dm_expect_bool(fname, arg)? }
+            else if arg.key == "unique" { col.unique = dm_expect_bool(fname, arg)? }
+            else if arg.key == "orderable" { col.orderable = dm_expect_bool(fname, arg)? }
+            else if arg.key == "auto_increment" {
+                let pa = dm_parse_autoinc(fname, dm_expect_str(fname, arg)?)?
+                col.auto_increment = move pa.variant
+            } else if arg.key == "pg_type" { col.pg_type = dm_expect_str(fname, arg)? }
+            else if arg.key == "sqlite_type" { col.sqlite_type = dm_expect_str(fname, arg)? }
+            else if arg.key == "pg_default" { col.pg_default = dm_expect_str(fname, arg)? }
+            else if arg.key == "sqlite_default" { col.sqlite_default = dm_expect_str(fname, arg)? }
+            else if arg.key == "query_ops" {
+                let raw = dm_expect_str(fname, arg)?
+                for op in dm_split_sep(raw, 44u8) {
+                    col.query_ops.push(op.clone())
+                }
+            } else if arg.key == "fk_table" { fk_table = dm_expect_str(fname, arg)? }
+            else if arg.key == "fk_column" { fk_col = dm_expect_str(fname, arg)? }
+            else if arg.key == "fk_scope" { fk_scope = dm_expect_str(fname, arg)? }
+            else if arg.key == "fk_on_delete" {
+                let pa = dm_parse_on_action(fname, dm_expect_str(fname, arg)?)?
+                fk_on_del = move pa.variant
+            } else if arg.key == "fk_on_update" {
+                let pa = dm_parse_on_action(fname, dm_expect_str(fname, arg)?)?
+                fk_on_upd = move pa.variant
+            } else {
+                fail dm_refuse(fname, "unexpected field-level `@appframe.Model` key `${arg.key}`")
+            }
+        }
+        if !fk_table.is_empty() || !fk_col.is_empty() {
+            if fk_table.is_empty() || fk_col.is_empty() {
+                fail dm_refuse(fname, "foreign key requires both `fk_table` and `fk_column`")
+            }
+            fks.push(ParsedFk {
+                column: fname.clone(),
+                scope: fk_scope,
+                target_table: fk_table,
+                target_column: fk_col,
+                on_delete: fk_on_del,
+                on_update: fk_on_upd,
+            })
+        }
+        if col.pg_type.is_empty() || col.sqlite_type.is_empty() {
+            fail dm_refuse(fname, "field `${fname}` requires both `pg_type` and `sqlite_type`")
+        }
+        cols.push(move col)
+    }
+
+    if is_table && pk_count == 0u64 {
+        fail dm_refuse("", "table model `${short}` requires at least one `primary_key: true` field")
+    }
+
+    // Build AST for `fn {short}.meta() -> appframe.ModelMeta`
+    let b: std.meta.Builder = std.meta.builder(s)
+    let ret_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_model_meta, args: [] })
+
+    let kind_expr: std.meta.Expr = if is_table {
+        let n_e = dm_str(mut b, table_name)
+        dm_enum(mut b, ty_model_kind, "Table", [std.meta.FieldInit { name: "name", value: n_e }])
+    } else if is_subquery {
+        let pg_e = dm_str(mut b, subquery_pg)
+        let sq_e = dm_str(mut b, subquery_sq)
+        dm_enum(mut b, ty_model_kind, "Subquery", [
+            std.meta.FieldInit { name: "postgres", value: pg_e },
+            std.meta.FieldInit { name: "sqlite", value: sq_e },
+        ])
+    } else if is_view {
+        let n_e = dm_str(mut b, view_name)
+        let pg_e = dm_str(mut b, view_pg)
+        let sq_e = dm_str(mut b, view_sq)
+        dm_enum(mut b, ty_model_kind, "View", [
+            std.meta.FieldInit { name: "name", value: n_e },
+            std.meta.FieldInit { name: "postgres", value: pg_e },
+            std.meta.FieldInit { name: "sqlite", value: sq_e },
+        ])
+    } else {
+        dm_enum(mut b, ty_model_kind, "Fragment", [])
+    }
+
+    let body: std.meta.Expr = dm_call(mut b, fn_make_model, [
+        dm_read(dm_str(mut b, short)),
+        dm_move(kind_expr),
+        dm_move(std.meta.local(mut b, "_dm_cols")),
+        dm_move(std.meta.local(mut b, "_dm_fks")),
+        dm_move(std.meta.local(mut b, "_dm_uniques")),
+        dm_move(std.meta.local(mut b, "_dm_indexes")),
+        dm_move(std.meta.local(mut b, "_dm_rels")),
+    ])
+
+    let ri: u64 = rels.len()
+    while ri > 0u64 {
+        let r = rels[ri - 1u64]
+        let rv = dm_call(mut b, fn_make_rel, [
+            dm_read(dm_str(mut b, r.name)),
+            dm_read(dm_str(mut b, r.target)),
+            dm_read(dm_enum(mut b, ty_card, r.cardinality, [])),
+            dm_read(dm_str(mut b, r.local_keys_csv)),
+            dm_read(dm_str(mut b, r.target_keys_csv)),
+            dm_read(dm_bool(mut b, r.includable)),
+        ])
+        body = dm_seq(mut b, dm_call(mut b, fn_push_rel, [dm_inout(std.meta.local(mut b, "_dm_rels")), dm_move(rv)]), body)
+        ri = ri - 1u64
+    }
+
+    let ii: u64 = indexes.len()
+    while ii > 0u64 {
+        let idx = indexes[ii - 1u64]
+        let iv = dm_call(mut b, fn_make_index, [
+            dm_read(dm_str(mut b, idx.name)),
+            dm_read(dm_str(mut b, idx.columns_csv)),
+        ])
+        body = dm_seq(mut b, dm_call(mut b, fn_push_index, [dm_inout(std.meta.local(mut b, "_dm_indexes")), dm_move(iv)]), body)
+        ii = ii - 1u64
+    }
+
+    let ui: u64 = uniques.len()
+    while ui > 0u64 {
+        let u_csv = uniques[ui - 1u64]
+        let uv = dm_call(mut b, fn_make_unique, [dm_read(dm_str(mut b, u_csv))])
+        body = dm_seq(mut b, dm_call(mut b, fn_push_unique, [dm_inout(std.meta.local(mut b, "_dm_uniques")), dm_move(uv)]), body)
+        ui = ui - 1u64
+    }
+
+    let fi: u64 = fks.len()
+    while fi > 0u64 {
+        let fk = fks[fi - 1u64]
+        let fv = dm_call(mut b, fn_make_fk, [
+            dm_read(dm_str(mut b, fk.column)),
+            dm_read(dm_str(mut b, fk.scope)),
+            dm_read(dm_str(mut b, fk.target_table)),
+            dm_read(dm_str(mut b, fk.target_column)),
+            dm_read(dm_enum(mut b, ty_on_action, fk.on_delete, [])),
+            dm_read(dm_enum(mut b, ty_on_action, fk.on_update, [])),
+        ])
+        body = dm_seq(mut b, dm_call(mut b, fn_push_fk, [dm_inout(std.meta.local(mut b, "_dm_fks")), dm_move(fv)]), body)
+        fi = fi - 1u64
+    }
+
+    let ci: u64 = cols.len()
+    while ci > 0u64 {
+        let c = cols[ci - 1u64]
+        let ops_var: str = "_dm_ops_${ci - 1u64}"
+        let cv = dm_call(mut b, fn_make_col, [
+            dm_read(dm_str(mut b, c.name)),
+            dm_read(dm_str(mut b, c.pg_type)),
+            dm_read(dm_str(mut b, c.sqlite_type)),
+            dm_read(dm_bool(mut b, c.nullable)),
+            dm_read(dm_bool(mut b, c.primary_key)),
+            dm_read(dm_bool(mut b, c.version)),
+            dm_read(dm_bool(mut b, c.created_at)),
+            dm_read(dm_bool(mut b, c.updated_at)),
+            dm_read(dm_bool(mut b, c.tenant)),
+            dm_read(dm_bool(mut b, c.unique)),
+            dm_read(dm_enum(mut b, ty_autoinc, c.auto_increment, [])),
+            dm_read(dm_str(mut b, c.pg_default)),
+            dm_read(dm_str(mut b, c.sqlite_default)),
+            dm_read(dm_bool(mut b, c.orderable)),
+            dm_move(std.meta.local(mut b, ops_var)),
+        ])
+        let col_block = dm_seq(mut b, dm_call(mut b, fn_push_col, [dm_inout(std.meta.local(mut b, "_dm_cols")), dm_move(cv)]), body)
+        let oi: u64 = c.query_ops.len()
+        while oi > 0u64 {
+            let op_name = c.query_ops[oi - 1u64]
+            col_block = dm_seq(mut b, dm_call(mut b, fn_push_str, [dm_inout(std.meta.local(mut b, ops_var)), dm_read(dm_str(mut b, op_name))]), col_block)
+            oi = oi - 1u64
+        }
+        let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        let vec_str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [str_ty] })
+        body = dm_let(mut b, ops_var, vec_str_ty, dm_call(mut b, fn_new_strs, []), col_block)
+        ci = ci - 1u64
+    }
+
+    let rel_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_rel, args: [] })
+    body = dm_let(mut b, "_dm_rels", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [rel_t] }), dm_call(mut b, fn_new_rels, []), body)
+    let idx_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_index, args: [] })
+    body = dm_let(mut b, "_dm_indexes", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [idx_t] }), dm_call(mut b, fn_new_indexes, []), body)
+    let uniq_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_unique, args: [] })
+    body = dm_let(mut b, "_dm_uniques", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [uniq_t] }), dm_call(mut b, fn_new_uniques, []), body)
+    let fk_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_fk, args: [] })
+    body = dm_let(mut b, "_dm_fks", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [fk_t] }), dm_call(mut b, fn_new_fks, []), body)
+    let col_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_col, args: [] })
+    body = dm_let(mut b, "_dm_cols", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [col_t] }), dm_call(mut b, fn_new_cols, []), body)
+
+    let item_fn = std.meta.Item.Fn {
+        name: "${short}.meta",
+        params: [],
+        return_type: ret_ty,
+        needs: [],
+        overflow: .Default,
+        body,
+    }
+
+    std.meta.DerivePlan.Items {
+        types: b.types,
+        pats: b.pats,
+        exprs: b.exprs,
+        items: [item_fn],
+    }
+}
+
+/// Deriver entry point referenced by `@deriver(derive_model, ...)` on [[Model]].
+@budget(max_steps: 6000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        dm_build_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

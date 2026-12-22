@@ -1,5 +1,8 @@
 Package {
     name: "invoice_service"
     version: "0.1.0"
+    deps: [
+        Dep { name: "appframe", source: .Path { path: "../../appframe" } }
+    ]
     caps: []
 }
