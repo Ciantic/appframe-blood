@@ -3,9 +3,7 @@
 Adapted from `/home/jarppa/projects/rust/app-frame/`.
 
 ## Completed
-- [x] Workspace layout (`examples/todo-backend`, `examples/invoice-service`, `ws_api`, `appframe`)
-- [x] WebSocket JSON-RPC 2.0 deriver package (`ws_api`) with `@ws_op` defaulting to function name
-- [x] Empty `appframe` library package wired into workspace
+- [ ] ...
 
 ## Models, types, and metadata
 - [ ] Define schema models in Blood structs representing `table`, read-only `subquery`, `view`, or reusable `fragment` (spliced in with `flatten`)
