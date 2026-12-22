@@ -1,0 +1,496 @@
+/// Comptime `@derive(WsApi)` deriver and JSON-RPC 2.0 helpers for exposing
+/// `@ws_op`-annotated service methods over WebSockets.
+namespace ws_api
+
+/// Marks a service operation as exposed over WebSocket JSON-RPC 2.0.
+///
+/// Use bare `@ws_op` to expose the operation under its own function name, or
+/// `@ws_op(name: "todos.list")` to specify an explicit JSON-RPC method name.
+pub trait ws_op {}
+
+/// Error returned when decoding a JSON-RPC 2.0 request parameter.
+@derive(Eq, Show)
+pub enum WsParamError {
+    InvalidParams { detail: str },
+}
+
+/// Returns `true` when `a == b` (helper for generated `WsApi` dispatchers).
+pub fn ws_str_eq(a: str, b: str) -> bool {
+    a == b
+}
+
+/// Escapes a string as a JSON string literal (including surrounding quotes).
+priv fn ws_json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Builds a JSON-RPC 2.0 success response object.
+pub fn ws_jsonrpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+/// Builds a JSON-RPC 2.0 error response object.
+pub fn ws_jsonrpc_error(id_json: str, code: i64, message: str) -> str {
+    let qmsg: str = ws_json_quote(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${qmsg}}}"
+}
+
+pub fn ws_jsonrpc_parse_error() -> str {
+    ws_jsonrpc_error("null", -32700i64, "Parse error")
+}
+
+pub fn ws_jsonrpc_invalid_request(id_json: str) -> str {
+    ws_jsonrpc_error(id_json, -32600i64, "Invalid Request")
+}
+
+pub fn ws_jsonrpc_method_not_found(id_json: str, method: str) -> str {
+    ws_jsonrpc_error(id_json, -32601i64, "Method not found: ${method}")
+}
+
+pub fn ws_jsonrpc_invalid_params(id_json: str, detail: str) -> str {
+    ws_jsonrpc_error(id_json, -32602i64, detail)
+}
+
+pub fn ws_jsonrpc_internal_error(id_json: str, detail: str) -> str {
+    ws_jsonrpc_error(id_json, -32603i64, detail)
+}
+
+/// Encodes a typed operation result as JSON.
+pub fn ws_encode_result<T: std.Json>(value: T) -> str {
+    std.json.encode<T>(value)
+}
+
+/// Encodes a `()` operation result as JSON `null`.
+pub fn ws_encode_unit() -> str {
+    "null"
+}
+
+/// Encodes a service failure as a JSON-RPC 2.0 application error response.
+pub fn ws_encode_error<E: std.Show>(id_json: str, err: E) -> str {
+    let msg: str = "${err}"
+    ws_jsonrpc_error(id_json, -32000i64, msg)
+}
+
+/// Extracts and decodes named parameter `field` from a JSON-RPC 2.0 `params` JSON object string.
+pub fn ws_decode_param<T: std.Json>(params_json: str, field: str) -> T fails { WsParamError } {
+    let root: std.json.Value = try {
+        std.json.decode<std.json.Value>(params_json)?
+    } catch {
+        e => fail WsParamError.InvalidParams { detail: "invalid params JSON: ${e}" },
+    }
+    let val: view std.json.Value = match root.get_view(field) {
+        .Some(v) => v,
+        .None => fail WsParamError.InvalidParams { detail: "missing parameter '${field}'" },
+    }
+    let field_json: str = std.json.encode<std.json.Value>(val)
+    try {
+        std.json.decode<T>(field_json)?
+    } catch {
+        e => fail WsParamError.InvalidParams { detail: "invalid parameter '${field}': ${e}" },
+    }
+}
+
+/// Decoded JSON-RPC 2.0 request envelope.
+pub struct JsonRpcRequest {
+    pub id_json: str,
+    pub is_notification: bool,
+    pub method: str,
+    pub params_json: str,
+}
+
+/// Parses a single JSON-RPC 2.0 request object from UTF-8 text.
+/// Returns `Ok(req)` or `Err(error_response_json)`.
+pub fn ws_parse_jsonrpc(raw: str) -> Result<JsonRpcRequest, str> {
+    let doc: std.json.Value = try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        _ => return .Err(ws_jsonrpc_parse_error()),
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        return .Err(ws_jsonrpc_invalid_request("null"))
+    }
+    let id_json: str = match doc.get_view("id") {
+        .Some(v) => std.json.encode<std.json.Value>(v),
+        .None => "null",
+    }
+    let is_notification: bool = doc.get_view("id") is .None
+    let version: str = match doc.get_view("jsonrpc") {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => value.clone(),
+            _ => return .Err(ws_jsonrpc_invalid_request(id_json)),
+        },
+        .None => return .Err(ws_jsonrpc_invalid_request(id_json)),
+    }
+    if version != "2.0" {
+        return .Err(ws_jsonrpc_invalid_request(id_json))
+    }
+    let method: str = match doc.get_view("method") {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => value.clone(),
+            _ => return .Err(ws_jsonrpc_invalid_request(id_json)),
+        },
+        .None => return .Err(ws_jsonrpc_invalid_request(id_json)),
+    }
+    let params_json: str = match doc.get_view("params") {
+        .Some(v) => {
+            if !(v is std.json.Value.Object { .. }) && !(v is std.json.Value.Null) {
+                return .Err(ws_jsonrpc_invalid_params(id_json, "params must be a JSON object"))
+            }
+            if v is std.json.Value.Null {
+                "{}"
+            } else {
+                std.json.encode<std.json.Value>(v)
+            }
+        },
+        .None => "{}",
+    }
+    .Ok(JsonRpcRequest {
+        id_json,
+        is_notification,
+        method,
+        params_json,
+    })
+}
+
+/// Comptime `@derive(WsApi)` deriver: generates `fn {T}.ws_dispatch(method: str, params_json: str, id_json: str) -> str needs { {T} }`
+/// for every `@ws_op`-annotated operation on service `{T}`.
+@deriver(
+    derive_ws_api,
+    outputs: ["fn {T}.ws_dispatch"],
+    uses: [
+        ws_op,
+        ws_str_eq,
+        ws_decode_param,
+        ws_encode_result,
+        ws_encode_unit,
+        ws_encode_error,
+        ws_jsonrpc_ok,
+        ws_jsonrpc_method_not_found,
+        ws_jsonrpc_invalid_params,
+        WsParamError,
+    ],
+)
+pub trait WsApi {}
+
+priv fn wa_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn wa_named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args })
+}
+
+priv fn wa_str(mut b: std.meta.Builder, value: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } })
+}
+
+priv fn wa_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    move type_args: Vec<std.meta.Ty>,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
+}
+
+priv fn wa_member_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    member: str,
+    move type_args: Vec<std.meta.Ty>,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: true, member: member.clone(), args })
+}
+
+priv fn wa_read(v: std.meta.Expr) -> std.meta.CallArg { std.meta.read_arg(v) }
+priv fn wa_move(v: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value: v } }
+
+priv fn wa_prop(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value })
+}
+
+priv fn wa_is_unit(ty: std.meta.Ty, s: std.meta.Schema) -> bool {
+    let node = s.types[ty.id]
+    match node {
+        std.meta.TyNode.Unit => true,
+        std.meta.TyNode.Tuple { items } => items.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn wa_clone_ty(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty {
+    let node = s.types[ty.id]
+    match node {
+        std.meta.TyNode.Unit => std.meta.push_ty(mut b, std.meta.TyNode.Unit),
+        std.meta.TyNode.Bool => std.meta.push_ty(mut b, std.meta.TyNode.Bool),
+        std.meta.TyNode.Str => std.meta.push_ty(mut b, std.meta.TyNode.Str),
+        std.meta.TyNode.Scalar { kind } => std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind }),
+        std.meta.TyNode.Named { def, args } => {
+            let new_args: Vec<std.meta.Ty> = []
+            for a in args {
+                new_args.push(wa_clone_ty(mut b, s, a))
+            }
+            std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: new_args })
+        },
+        std.meta.TyNode.Tuple { items } => {
+            let new_items: Vec<std.meta.Ty> = []
+            for it in items {
+                new_items.push(wa_clone_ty(mut b, s, it))
+            }
+            std.meta.push_ty(mut b, std.meta.TyNode.Tuple { items: new_items })
+        },
+        std.meta.TyNode.Array { elem, len } => {
+            let ne = wa_clone_ty(mut b, s, elem)
+            std.meta.push_ty(mut b, std.meta.TyNode.Array { elem: ne, len })
+        },
+        std.meta.TyNode.Slice { elem } => {
+            let ne = wa_clone_ty(mut b, s, elem)
+            std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: ne })
+        },
+        _ => std.meta.push_ty(mut b, std.meta.TyNode.Unit),
+    }
+}
+
+priv fn wa_op_ws_name(op: std.meta.OpSig, attr_ws_op: std.meta.Def) -> Option<str> fails { std.meta.Refused } {
+    let found: Option<str> = .None
+    let op_name: str = op.sig.name
+    for a in op.attrs {
+        if a.by.id == attr_ws_op.id {
+            if found is .Some(_) {
+                fail wa_refuse(op_name, "duplicate `@ws_op` attribute on `${op_name}`")
+            }
+            if a.args.is_empty() {
+                found = .Some(op_name.clone())
+            } else {
+                let name: str = op_name.clone()
+                for arg in a.args {
+                    if arg.key == "name" {
+                        match arg.value {
+                            std.meta.AttrValue.Str { value } => {
+                                if value.is_empty() {
+                                    fail wa_refuse(op_name, "`@ws_op(name: ...)` cannot be empty")
+                                }
+                                name = value.clone()
+                            },
+                            _ => fail wa_refuse(op_name, "`@ws_op(name: ...)` must be a string literal"),
+                        }
+                    } else {
+                        fail wa_refuse(op_name, "unknown `@ws_op` argument `${arg.key}`")
+                    }
+                }
+                found = .Some(name)
+            }
+        }
+    }
+    found
+}
+
+priv fn wa_short_name(full: str) -> str {
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < full.len {
+        if full.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_dot {
+        .Some(idx) => full[idx + 1u64..full.len].clone(),
+        .None => full.clone(),
+    }
+}
+
+priv fn wa_build_op_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    op: std.meta.OpSig,
+    u_decode_param: std.meta.Def,
+    u_encode_result: std.meta.Def,
+    u_encode_unit: std.meta.Def,
+    u_encode_error: std.meta.Def,
+    u_ok: std.meta.Def,
+    u_invalid_params: std.meta.Def,
+    u_param_err: std.meta.Def,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    // Inner call: `Target.<op>(p0, p1, ...)` then encode as JSON-RPC ok response.
+    let call_args: Vec<std.meta.CallArg> = []
+    let p_idx: u64 = 0u64
+    while p_idx < op.sig.params.len() {
+        let p = op.sig.params[p_idx]
+        let loc = std.meta.local(mut b, "ws_p_${p_idx}")
+        let conv = match p.convention {
+            .Move => da_conv_move(),
+            .Read => da_conv_read(),
+            .Inout => da_conv_read(),
+        }
+        call_args.push(std.meta.CallArg { convention: conv, value: loc })
+        p_idx = p_idx + 1u64
+    }
+    let raw_call = wa_member_call(mut b, s.target, op.sig.name, [], move call_args)
+    let has_fails: bool = !op.sig.fails.is_empty()
+    let call_val = if has_fails {
+        wa_prop(mut b, raw_call)
+    } else {
+        raw_call
+    }
+    let res_json = if wa_is_unit(op.sig.return_type, s) {
+        let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+        let enc_u = wa_call(mut b, u_encode_unit, [], [])
+        std.meta.push_expr(mut b, std.meta.ExprNode.Let {
+            ty: unit_ty,
+            value: call_val,
+            name: "_ws_unit",
+            body: enc_u,
+        })
+    } else {
+        let ret_ty = wa_clone_ty(mut b, s, op.sig.return_type)
+        wa_call(mut b, u_encode_result, [ret_ty], [wa_read(call_val)])
+    }
+    let id_p = std.meta.param(mut b, 2u32)
+    let ok_expr = wa_call(mut b, u_ok, [], [wa_read(id_p), wa_read(res_json)])
+
+    // Wrap service call in try/catch if op has `fails { E }`
+    let inner_expr = if has_fails {
+        let arms: Vec<std.meta.MatchArm> = []
+        for fdef in op.sig.fails {
+            let ety = wa_named(mut b, fdef, [])
+            let bind_name: str = "ws_err"
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: bind_name.clone() })
+            let err_loc = std.meta.local(mut b, bind_name)
+            let id_e = std.meta.param(mut b, 2u32)
+            let err_call = wa_call(mut b, u_encode_error, [ety], [wa_read(id_e), wa_read(err_loc)])
+            arms.push(std.meta.arm(mut b, pat, err_call))
+        }
+        std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: ok_expr, arms, pass_on: false })
+    } else {
+        ok_expr
+    }
+
+    // Wrap with param decoders from last to first inside a try/catch for WsParamError.
+    let body_with_params = inner_expr
+    let i: u64 = op.sig.params.len()
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        let p = op.sig.params[idx]
+        let pty = wa_clone_ty(mut b, s, p.ty)
+        let pty_arg = wa_clone_ty(mut b, s, p.ty)
+        let params_p = std.meta.param(mut b, 1u32)
+        let field_lit = wa_str(mut b, p.name)
+        let dec = wa_call(mut b, u_decode_param, [pty_arg], [wa_read(params_p), wa_read(field_lit)])
+        let dec_prop = wa_prop(mut b, dec)
+        body_with_params = std.meta.push_expr(mut b, std.meta.ExprNode.Let {
+            ty: pty,
+            value: dec_prop,
+            name: "ws_p_${idx}",
+            body: body_with_params,
+        })
+        i = idx
+    }
+
+    if !op.sig.params.is_empty() {
+        let d_pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: "ws_d" })
+        let p_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+            ty: u_param_err,
+            variant: "InvalidParams",
+            fields: [std.meta.PatField { name: "detail", pat: d_pat }],
+        })
+        let id_pe = std.meta.param(mut b, 2u32)
+        let d_loc = std.meta.local(mut b, "ws_d")
+        let ip_call = wa_call(mut b, u_invalid_params, [], [wa_read(id_pe), wa_read(d_loc)])
+        let arm = std.meta.arm(mut b, p_pat, ip_call)
+        std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: body_with_params, arms: [arm], pass_on: false })
+    } else {
+        body_with_params
+    }
+}
+
+priv fn da_conv_move() -> std.meta.Convention { .Move }
+priv fn da_conv_read() -> std.meta.Convention { .Read }
+
+priv fn wa_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let attr_ws_op = std.meta.declared_use(s, "ws_api.ws_op")?
+    let u_str_eq = std.meta.declared_use(s, "ws_api.ws_str_eq")?
+    let u_decode_param = std.meta.declared_use(s, "ws_api.ws_decode_param")?
+    let u_encode_result = std.meta.declared_use(s, "ws_api.ws_encode_result")?
+    let u_encode_unit = std.meta.declared_use(s, "ws_api.ws_encode_unit")?
+    let u_encode_error = std.meta.declared_use(s, "ws_api.ws_encode_error")?
+    let u_ok = std.meta.declared_use(s, "ws_api.ws_jsonrpc_ok")?
+    let u_not_found = std.meta.declared_use(s, "ws_api.ws_jsonrpc_method_not_found")?
+    let u_invalid_params = std.meta.declared_use(s, "ws_api.ws_jsonrpc_invalid_params")?
+    let u_param_err = std.meta.declared_use(s, "ws_api.WsParamError")?
+
+    let std.meta.DefInfo { name: target_name, shape, .. } = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = shape else {
+        fail wa_refuse("", "`@derive(WsApi)` can only be used on a `service`")
+    }
+
+    let b: std.meta.Builder = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let target_ty = wa_named(mut b, s.target, [])
+
+    // Default branch: method not found
+    let id_nf = std.meta.param(mut b, 2u32)
+    let meth_nf = std.meta.param(mut b, 0u32)
+    let chain: std.meta.Expr = wa_call(mut b, u_not_found, [], [wa_read(id_nf), wa_read(meth_nf)])
+
+    let k: u64 = ops.len()
+    while k > 0u64 {
+        let idx: u64 = k - 1u64
+        let op = ops[idx]
+        if wa_op_ws_name(op, attr_ws_op)? is .Some(ws_name) {
+            let then_branch = wa_build_op_body(
+                mut b,
+                s,
+                op,
+                u_decode_param,
+                u_encode_result,
+                u_encode_unit,
+                u_encode_error,
+                u_ok,
+                u_invalid_params,
+                u_param_err,
+            )?
+            let m_p = std.meta.param(mut b, 0u32)
+            let name_lit = wa_str(mut b, ws_name)
+            let cond = wa_call(mut b, u_str_eq, [], [wa_read(m_p), wa_read(name_lit)])
+            chain = std.meta.push_expr(mut b, std.meta.ExprNode.If {
+                cond,
+                then_branch,
+                else_branch: chain,
+            })
+        }
+        k = idx
+    }
+
+    let short: str = wa_short_name(target_name)
+    let item_fn = std.meta.Item.Fn {
+        name: "${short}.ws_dispatch",
+        params: [
+            std.meta.ParamSig { name: "method", ty: str_ty, convention: .Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "params_json", ty: str_ty, convention: .Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "id_json", ty: str_ty, convention: .Read, attrs: [], refined: .None },
+        ],
+        return_type: str_ty,
+        needs: [target_ty],
+        overflow: .Default,
+        body: chain,
+    }
+
+    std.meta.DerivePlan.Items {
+        types: b.types,
+        pats: b.pats,
+        exprs: b.exprs,
+        items: [item_fn],
+    }
+}
+
+/// Deriver entry point referenced by `@deriver(derive_ws_api, ...)` on [[WsApi]].
+@budget(max_steps: 4000000)
+pub fn derive_ws_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        wa_build_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

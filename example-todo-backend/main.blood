@@ -1,0 +1,581 @@
+namespace example_web_server
+
+@derive(std.Json, Eq, Show)
+pub struct Todo {
+    id: i64,
+    title: str,
+    done: bool,
+}
+
+@derive(std.Json)
+pub struct CreateTodo {
+    title: str,
+}
+
+@derive(std.Json)
+pub struct UpdateTodo {
+    title: Option<str> = .None,
+    done: Option<bool> = .None,
+}
+
+@derive(Eq, Show)
+pub enum TodoError {
+    NotFound,
+    InvalidTitle,
+    Db { message: str },
+}
+
+impl http.Status for TodoError {
+    fn status(e: Self) -> u16 {
+        match e {
+            TodoError.NotFound => 404u16,
+            TodoError.InvalidTitle => 400u16,
+            TodoError.Db { .. } => 500u16,
+        }
+    }
+}
+
+/// Transport-agnostic service contract.
+/// `@derive(http.Api, ws_api.WsApi)` generates `TodoService.App`, `TodoService.Client`,
+/// `TodoService.Url`, `TodoService.Route`, and `TodoService.ws_dispatch`,
+/// keeping the layer itself pure Blood that backs both HTTP REST and WebSocket JSON-RPC 2.0.
+@derive(http.Api, ws_api.WsApi)
+@http.api(summary: "Echo and Todos API")
+pub service TodoService {
+    @http.get(path: "/")
+    @ws_api.ws_op
+    fn root() -> str
+
+    @http.get(path: "/echo/{msg}")
+    @ws_api.ws_op
+    fn echo_get(msg: str) -> str
+
+    @http.get(path: "/todos")
+    @ws_api.ws_op
+    fn list_todos() -> Vec<Todo> fails { TodoError }
+
+    @http.post(path: "/todos", status: 201)
+    @ws_api.ws_op
+    fn create_todo(body: CreateTodo) -> Todo fails { TodoError }
+
+    @http.get(path: "/todos/{id}")
+    @ws_api.ws_op
+    fn get_todo(id: i64) -> Todo fails { TodoError }
+
+    @http.patch(path: "/todos/{id}")
+    @ws_api.ws_op
+    fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError }
+
+    @http.delete(path: "/todos/{id}", status: 204)
+    @ws_api.ws_op
+    fn delete_todo(id: i64) -> () fails { TodoError }
+}
+
+pub fn open_todo_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);",
+    )?
+    db
+}
+
+priv fn map_db_err(err: bsqlite.Error) -> TodoError {
+    TodoError.Db { message: bsqlite.error_text(err) }
+}
+
+priv fn todo_from_row(rows: bsqlite.RowSet, row: u64) -> Option<Todo> {
+    let id_v: view bsqlite.OwnedVal = rows.cell(row, 0u64)?
+    let title_v: view bsqlite.OwnedVal = rows.cell(row, 1u64)?
+    let done_v: view bsqlite.OwnedVal = rows.cell(row, 2u64)?
+    let id: i64 = id_v.as_i64()?
+    let title: str = title_v.as_str()?
+    let done_i: i64 = done_v.as_i64()?
+    .Some(Todo { id, title, done: done_i != 0i64 })
+}
+
+priv fn db_list_todos(mut db: bsqlite.Database) -> Vec<Todo> needs { std.sys.Fs } fails { TodoError } {
+    let rows: bsqlite.RowSet = try {
+        db.query("SELECT id, title, done FROM todos ORDER BY id;")?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    let todos: Vec<Todo> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if todo_from_row(rows, i) is .Some(t) {
+            todos.push(move t)
+        }
+        i = i + 1u64
+    }
+    todos
+}
+
+priv fn db_get_todo(mut db: bsqlite.Database, id: i64) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT id, title, done FROM todos WHERE id = ?;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.NotFound
+    }
+}
+
+priv fn db_create_todo(mut db: bsqlite.Database, body: CreateTodo) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    if body.title.trim().is_empty() {
+        fail TodoError.InvalidTitle
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(body.title)]
+    let rows: bsqlite.RowSet = try {
+        db.returning_params(
+            "INSERT INTO todos (title, done) VALUES (?, 0) RETURNING id, title, done;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.Db { message: "insert returned no row" }
+    }
+}
+
+priv fn db_update_todo(mut db: bsqlite.Database, id: i64, body: UpdateTodo) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    let current: Todo = db_get_todo(mut db, id)?
+    let new_title: str = match body.title {
+        .Some(t) => {
+            if t.trim().is_empty() {
+                fail TodoError.InvalidTitle
+            }
+            t.clone()
+        },
+        .None => move current.title,
+    }
+    let new_done: bool = body.done ?? current.done
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(new_title),
+        bsqlite.OwnedVal.bool(new_done),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let rows: bsqlite.RowSet = try {
+        db.returning_params(
+            "UPDATE todos SET title = ?, done = ? WHERE id = ? RETURNING id, title, done;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.NotFound
+    }
+}
+
+priv fn db_delete_todo(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { TodoError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let changed: i64 = try {
+        db.exec_params(
+            "DELETE FROM todos WHERE id = ?;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if changed == 0i64 {
+        fail TodoError.NotFound
+    }
+}
+
+pub layer TodoServiceLive(store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): TodoService needs { std.sys.Fs } {
+    fn root() -> str {
+        "hello from example_web_server\n"
+    }
+
+    fn echo_get(msg: str) -> str {
+        msg.clone()
+    }
+
+    fn list_todos() -> Vec<Todo> fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_list_todos(mut db)?
+        }
+    }
+
+    fn create_todo(body: CreateTodo) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_create_todo(mut db, body)?
+        }
+    }
+
+    fn get_todo(id: i64) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_get_todo(mut db, id)?
+        }
+    }
+
+    fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_update_todo(mut db, id, body)?
+        }
+    }
+
+    fn delete_todo(id: i64) -> () fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_delete_todo(mut db, id)?
+        }
+    }
+}
+
+priv const WS_ROUTE_ID: u32 = 9000u32
+priv const WS_MAX_PAYLOAD: u64 = 1_048_576u64
+
+/// Dispatches a single JSON-RPC 2.0 text frame against `TodoService`.
+/// Returns `Option.None` for notifications (requests without an `id`).
+pub fn handle_ws_text(raw: str) -> Option<str> needs { TodoService } {
+    let req: ws_api.JsonRpcRequest = match ws_api.ws_parse_jsonrpc(raw) {
+        .Ok(r) => r,
+        .Err(err_json) => return .Some(err_json),
+    }
+    let resp: str = TodoService.ws_dispatch(req.method, req.params_json, req.id_json)
+    if req.is_notification {
+        .None
+    } else {
+        .Some(resp)
+    }
+}
+
+priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let (nd, flow) = http.Duplex.write(move d, data[off..data.len()])
+        d = move nd
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0u64 { return (move d, false) }
+                off = off + n
+            },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => return (move d, false),
+            http.DuplexFlow.Failed { error: _ } => return (move d, false),
+        }
+    }
+    (move d, true)
+}
+
+priv fn run_ws_conn(move detached: http.DetachedConn) needs { TodoService, std.sys.Net } {
+    let d: http.Duplex = http.Duplex.from_detached(move detached)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buffered = d.buffered_view()
+    if buffered.len() > 0u64 {
+        rx.push_bytes(buffered)
+    }
+    let open: bool = true
+    while open {
+        let (nd, flow) = http.Duplex.read(move d, mut rx, 4096u64)
+        d = move nd
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0u64 {
+                    open = false
+                }
+            },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => { open = false },
+            http.DuplexFlow.Failed { error: _ } => { open = false },
+        }
+        while open {
+            match http.ws_decode_frame(rx.view_of(), WS_MAX_PAYLOAD) {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.TooLarge { len: _, max: _ } => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Malformed => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Frame { frame, consumed } => {
+                    let rem = rx.len() - consumed
+                    let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+                    if rem > 0u64 {
+                        next_rx.push_bytes(rx.view_of()[consumed..rx.len()])
+                    }
+                    rx = move next_rx
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                        let (nd2, _) = duplex_write_all(move d, reply.view_of())
+                        d = move nd2
+                        open = false
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        let (nd2, ok) = duplex_write_all(move d, pong.view_of())
+                        d = move nd2
+                        if !ok { open = false }
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text: str = try {
+                            std.bytes.to_str(frame.payload.view_of())?
+                        } catch {
+                            _ => {
+                                open = false
+                                continue
+                            },
+                        }
+                        if handle_ws_text(text) is .Some(resp_json) {
+                            let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(resp_json).view_of(), .None)
+                            let (nd2, ok) = duplex_write_all(move d, out.view_of())
+                            d = move nd2
+                            if !ok { open = false }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    http.Duplex.close(move d)
+}
+
+pub layer TodoExchange: http.Exchange needs { TodoService, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = TodoService.Routes.register(mut b, 0u32)?
+        b.add(http.Method.Get, "/ws", WS_ROUTE_ID, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == WS_ROUTE_ID {
+            let key: str = match req.header("Sec-WebSocket-Key") {
+                .Some(k) => k,
+                .None => return http.Outcome.Reply(http.Response.text(400u16, "missing Sec-WebSocket-Key")),
+            }
+            let accept: str = http.websocket_accept_key(key)
+            if accept.is_empty() {
+                return http.Outcome.Reply(http.Response.text(400u16, "invalid Sec-WebSocket-Key"))
+            }
+            let h: http.ResponseHead = http.ResponseHead.new(101u16)
+            let _ = try h.headers.set("Upgrade", "websocket")
+            let _ = try h.headers.set("Connection", "Upgrade")
+            let _ = try h.headers.set("Sec-WebSocket-Accept", accept)
+            return http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(meta.route_id.to_u64()) }
+        }
+        let routes_tbl = TodoService.Routes {}
+        let at_req = http.At.new(move req, routes_tbl)
+        let res: http.Response = TodoService.handle(mut at_req)
+        req = http.At.into_request(move at_req)
+        http.Outcome.Reply(move res)
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        run_ws_conn(move detached)
+        .None
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, bsqlite.Error } {
+    let port: u16 = 8080u16
+    let db: bsqlite.Database = open_todo_db()?
+    let store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = std.sync.Shared.new_mutex(move db)
+    defer {
+        std.sync.Shared.release_mutex_with(move store) { move db2 =>
+            bsqlite.Database.close(move db2)
+        }
+    }
+    std.sys.Stdio.write_out("listening on http://127.0.0.1:${port} (ws://127.0.0.1:${port}/ws)\n")?
+    provide { TodoServiceLive(store), TodoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(port)?
+    }
+}
+
+priv fn test_store() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = open_todo_db()?
+    std.sync.Shared.new_mutex(move db)
+}
+
+priv fn close_test_store(move store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move store) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "root greeting" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.App } {
+            http.call(http.Method.Get, "/")
+        }
+        assert res.status == 200u16
+        assert std.bytes.to_str(res.body.as_bytes())? == "hello from example_web_server\n"
+    }
+}
+
+test "get echo" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.App } {
+            http.call(http.Method.Get, "/echo/hello")
+        }
+        assert res.status == 200u16
+        assert std.bytes.to_str(res.body.as_bytes())? == "hello"
+    }
+}
+
+test "todos crud lifecycle via generated http.App" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store), TodoService.App } {
+            let empty_res = http.call(http.Method.Get, "/todos")
+            assert empty_res.status == 200u16
+            assert std.bytes.to_str(empty_res.body.as_bytes())? == "[]"
+
+            let created = http.call(
+                http.Method.Post,
+                "/todos",
+                "Content-Type: application/json\r\n",
+                "{\"title\":\"Try Blood\"}",
+            )
+            assert created.status == 201u16
+            let c: Todo = std.json.decode<Todo>(std.bytes.to_str(created.body.as_bytes())?)?
+            assert c.id == 1i64
+            assert c.title == "Try Blood"
+            assert !c.done
+
+            let fetched = http.call(http.Method.Get, "/todos/1")
+            assert fetched.status == 200u16
+            let f: Todo = std.json.decode<Todo>(std.bytes.to_str(fetched.body.as_bytes())?)?
+            assert f == c
+
+            let patched = http.call(
+                http.Method.Patch,
+                "/todos/1",
+                "Content-Type: application/json\r\n",
+                "{\"done\":true}",
+            )
+            assert patched.status == 200u16
+            let p: Todo = std.json.decode<Todo>(std.bytes.to_str(patched.body.as_bytes())?)?
+            assert p.id == 1i64
+            assert p.title == "Try Blood"
+            assert p.done
+
+            let deleted = http.call(http.Method.Delete, "/todos/1")
+            assert deleted.status == 204u16
+
+            let missing = http.call(http.Method.Get, "/todos/1")
+            assert missing.status == 404u16
+        }
+    }
+}
+
+test "todos crud via direct service call (no http)" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            let c = TodoService.create_todo(CreateTodo { title: "Transport agnostic" })?
+            assert c.id == 1i64 && !c.done
+            let u = TodoService.update_todo(c.id, UpdateTodo { done: .Some(true) })?
+            assert u.title == "Transport agnostic" && u.done
+            let list = TodoService.list_todos()?
+            assert list.len() == 1u64
+            TodoService.delete_todo(c.id)?
+            assert TodoService.list_todos()?.is_empty()
+        }
+    }
+}
+
+test "websocket json-rpc 2.0 lifecycle via @ws_op" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            // @ws_op derives method names from the service fn names by default
+            let root_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"root\"}")
+            assert root_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"hello from example_web_server\\n\"}")
+
+            let echo_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":\"e1\",\"method\":\"echo_get\",\"params\":{\"msg\":\"hi ws\"}}")
+            assert echo_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":\"e1\",\"result\":\"hi ws\"}")
+
+            // CRUD via JSON-RPC 2.0
+            let empty_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"list_todos\"}")
+            assert empty_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[]}")
+
+            let created_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"create_todo\",\"params\":{\"body\":{\"title\":\"WS Todo\"}}}")
+            assert created_res is .Some(_)
+            let created_doc = std.json.decode<std.json.Value>(created_res ?? "")?
+            let created_todo_v = created_doc.get_view("result") ?? fail std.Malformed { at: 0u64 }
+            let created_todo = std.json.decode<Todo>(std.json.encode<std.json.Value>(created_todo_v))?
+            assert created_todo.id == 1i64 && created_todo.title == "WS Todo" && !created_todo.done
+
+            let updated_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"update_todo\",\"params\":{\"id\":1,\"body\":{\"done\":true}}}")
+            let updated_doc = std.json.decode<std.json.Value>(updated_res ?? "")?
+            let updated_todo_v = updated_doc.get_view("result") ?? fail std.Malformed { at: 0u64 }
+            let updated_todo = std.json.decode<Todo>(std.json.encode<std.json.Value>(updated_todo_v))?
+            assert updated_todo.done
+
+            let del_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"delete_todo\",\"params\":{\"id\":1}}")
+            assert del_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}")
+
+            // Missing todo returns JSON-RPC error
+            let missing_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"get_todo\",\"params\":{\"id\":99}}")
+            assert missing_res is .Some(_)
+            let missing_doc = std.json.decode<std.json.Value>(missing_res ?? "")?
+            assert missing_doc.get_view("error") is .Some(_)
+
+            // Notification (no id) returns None
+            let notif_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"method\":\"create_todo\",\"params\":{\"body\":{\"title\":\"Notify\"}}}")
+            assert notif_res is .None
+            assert TodoService.list_todos()?.len() == 1u64
+        }
+    }
+}
+
+test "websocket json-rpc 2.0 error codes and frame round-trip" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            let parse_err = std.json.decode<std.json.Value>(handle_ws_text("{bad json") ?? "")?
+            let parse_code = (parse_err.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(parse_code) == "-32700"
+
+            let inv_req = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"root\"}") ?? "")?
+            let inv_code = (inv_req.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(inv_code) == "-32600"
+
+            let nf = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"no.such\"}") ?? "")?
+            let nf_code = (nf.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(nf_code) == "-32601"
+
+            let ip = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_todo\",\"params\":{}}") ?? "")?
+            let ip_code = (ip.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(ip_code) == "-32602"
+
+            // Frame encode/decode round-trip (masked client frame -> handle_ws_text -> unmasked server frame)
+            let req_text: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"echo_get\",\"params\":{\"msg\":\"framed\"}}"
+            let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+            let wire = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(req_text).view_of(), .Some(mask))
+            match http.ws_decode_frame(wire.view_of(), WS_MAX_PAYLOAD) {
+                http.WsDecoded.Frame { frame, consumed: _ } => {
+                    assert frame.masked && frame.opcode == http.WS_OPCODE_TEXT
+                    let text = std.bytes.to_str(frame.payload.view_of())?
+                    let reply = handle_ws_text(text) ?? ""
+                    assert reply == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"framed\"}"
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
