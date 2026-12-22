@@ -69,8 +69,22 @@ pub struct ColumnMeta {
     pub auto_increment: AutoIncrement = AutoIncrement.None,
     pub pg_default: str = "",
     pub sqlite_default: str = "",
+    /// Optional Blood-side default generator name (e.g. `"uuidv7"`) used when a dialect omits a SQL default.
+    pub default_fn: str = "",
     pub orderable: bool = false,
     pub query_ops: Vec<str> = [],
+}
+
+/// Returns `true` when an insert input may omit `c` for `dialect` (nullable, auto-increment,
+/// dialect SQL default, or Blood-side `default_fn`).
+pub fn ColumnMeta.is_insert_optional(c: ColumnMeta, dialect: Dialect) -> bool {
+    if c.nullable || c.auto_increment != AutoIncrement.None || !c.default_fn.is_empty() {
+        return true
+    }
+    match dialect {
+        Dialect.Sqlite => !c.sqlite_default.is_empty(),
+        Dialect.Postgres => !c.pg_default.is_empty(),
+    }
 }
 
 /// Metadata for a foreign key constraint on a table model.
@@ -412,6 +426,7 @@ pub fn make_column(
     auto_increment: AutoIncrement,
     pg_default: str,
     sqlite_default: str,
+    default_fn: str,
     orderable: bool,
     move query_ops: Vec<str>,
 ) -> ColumnMeta {
@@ -429,6 +444,7 @@ pub fn make_column(
         auto_increment,
         pg_default: pg_default.clone(),
         sqlite_default: sqlite_default.clone(),
+        default_fn: default_fn.clone(),
         orderable,
         query_ops,
     }

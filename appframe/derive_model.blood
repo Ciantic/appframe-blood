@@ -45,6 +45,8 @@ pub struct ModelAttrs {
     pub sqlite_type: str = "",
     pub pg_default: str = "",
     pub sqlite_default: str = "",
+    /// Blood-side default generator name (e.g. `"uuidv7"`) applied on insert when no SQL default is used.
+    pub default_fn: str = "",
     /// Comma-separated allowed query operators: `"eq, any, gte"`.
     pub query_ops: str = "",
     /// Foreign key target.
@@ -242,6 +244,7 @@ priv struct ParsedCol {
     priv auto_increment: str,
     priv pg_default: str,
     priv sqlite_default: str,
+    priv default_fn: str,
     priv orderable: bool,
     priv query_ops: Vec<str>,
 }
@@ -425,6 +428,7 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
             auto_increment: "None",
             pg_default: "",
             sqlite_default: "",
+            default_fn: "",
             orderable: false,
             query_ops: [],
         }
@@ -455,6 +459,7 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
             else if arg.key == "sqlite_type" { col.sqlite_type = dm_expect_str(fname, arg)? }
             else if arg.key == "pg_default" { col.pg_default = dm_expect_str(fname, arg)? }
             else if arg.key == "sqlite_default" { col.sqlite_default = dm_expect_str(fname, arg)? }
+            else if arg.key == "default_fn" { col.default_fn = dm_expect_str(fname, arg)? }
             else if arg.key == "query_ops" {
                 let raw = dm_expect_str(fname, arg)?
                 for op in dm_split_sep(raw, 44u8) {
@@ -602,6 +607,7 @@ priv fn dm_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
             dm_read(dm_enum(mut b, ty_autoinc, c.auto_increment, [])),
             dm_read(dm_str(mut b, c.pg_default)),
             dm_read(dm_str(mut b, c.sqlite_default)),
+            dm_read(dm_str(mut b, c.default_fn)),
             dm_read(dm_bool(mut b, c.orderable)),
             dm_move(std.meta.local(mut b, ops_var)),
         ])

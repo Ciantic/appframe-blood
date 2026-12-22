@@ -6,7 +6,7 @@ namespace invoice_service
     uniques: "tenant_id, id",
 )
 pub struct Seller {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7", query_ops: "eq, any")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -44,7 +44,7 @@ pub struct Seller {
     relations: "invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; invoice_summary: CustomerInvoiceSummary | OptionalOne | tenant_id, id -> tenant_id, customer_id",
 )
 pub struct Customer {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7", query_ops: "eq, any")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -89,7 +89,7 @@ pub struct Customer {
     relations: "customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRow | Many | tenant_id, id -> tenant_id, invoice_id",
 )
 pub struct Invoice {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7", query_ops: "eq, any")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -147,7 +147,7 @@ pub struct Invoice {
     sqlite_triggers: "CREATE TRIGGER \"invoice_row_totals_delete\" AFTER DELETE ON \"invoice_row\" BEGIN UPDATE \"invoice\" SET \"updated_at\" = CURRENT_TIMESTAMP, \"version\" = \"version\" + 1 WHERE \"id\" = OLD.\"invoice_id\" AND \"tenant_id\" = OLD.\"tenant_id\"; END;",
 )
 pub struct InvoiceRow {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7", query_ops: "eq, any")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text", query_ops: "eq, any")
@@ -197,7 +197,7 @@ pub struct InvoiceRow {
     relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id; customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRowSent | Many | tenant_id, id -> tenant_id, invoice_sent_id",
 )
 pub struct InvoiceSent {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text")
@@ -276,7 +276,7 @@ pub struct InvoiceSent {
     indexes: "invoice_row_sent_invoice_sent_id_idx: invoice_sent_id",
 )
 pub struct InvoiceRowSent {
-    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text")
+    @appframe.Model(primary_key: true, pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
     id: str,
 
     @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", pg_type: "uuid", sqlite_type: "text")
@@ -344,6 +344,11 @@ test "invoice schema metadata and relations" {
     let seller = Seller.meta()
     assert seller.model_name == "Seller"
     assert seller.columns.len() == 10u64
+    assert seller.columns[0].default_fn == "uuidv7"
+    assert seller.columns[0].pg_default == "uuidv7()"
+    assert seller.columns[0].sqlite_default == ""
+    assert seller.columns[0].is_insert_optional(appframe.Dialect.Sqlite)
+    assert seller.columns[0].is_insert_optional(appframe.Dialect.Postgres)
 
     let cust = Customer.meta()
     assert cust.model_name == "Customer"
@@ -385,9 +390,10 @@ test "invoice schema validates and emits sqlite/postgres ddl" {
     assert sqlite_ddl.contains("CREATE INDEX \"invoice_customer_id_idx\" ON \"invoice\" (\"customer_id\");")
     assert sqlite_ddl.contains("CREATE INDEX \"invoice_row_sent_invoice_sent_id_idx\" ON \"invoice_row_sent\" (\"invoice_sent_id\");")
     assert sqlite_ddl.contains("CREATE TRIGGER \"invoice_row_totals_delete\"")
+    assert !sqlite_ddl.contains("DEFAULT uuidv7()")
 
     let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
-    assert pg_ddl.contains("\"id\" uuid")
+    assert pg_ddl.contains("\"id\" uuid NOT NULL DEFAULT uuidv7()")
     assert pg_ddl.contains("timestamptz NOT NULL DEFAULT now()")
     assert pg_ddl.contains("numeric(16,2)")
     assert pg_ddl.contains("CREATE TRIGGER \"invoice_row_totals\"")
