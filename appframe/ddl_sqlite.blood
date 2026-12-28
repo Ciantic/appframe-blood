@@ -15,8 +15,11 @@ pub fn ddl_sqlite_model(m: ModelMeta) -> str {
                 if !first { out.push(",\n") }
                 first = false
                 out.push("    \"${c.name}\" ${c.sqlite_type}")
+                let is_virt: bool = !c.virtual_sqlite.is_empty()
                 let inline_pk: bool = single_pk && c.primary_key && c.auto_increment != AutoIncrement.None
-                if inline_pk {
+                if is_virt {
+                    out.push(" GENERATED ALWAYS AS (${c.virtual_sqlite}) VIRTUAL")
+                } else if inline_pk {
                     out.push(" PRIMARY KEY")
                     emitted_inline_pk = true
                 }
@@ -26,7 +29,7 @@ pub fn ddl_sqlite_model(m: ModelMeta) -> str {
                 if c.unique && !c.primary_key {
                     out.push(" UNIQUE")
                 }
-                if !c.sqlite_default.is_empty() {
+                if !is_virt && !c.sqlite_default.is_empty() {
                     out.push(" DEFAULT ${c.sqlite_default}")
                 }
             }

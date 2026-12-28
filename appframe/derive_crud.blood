@@ -1,0 +1,425 @@
+/// Comptime CRUD companion-type derivers sharing `@appframe.Model(...)` metadata.
+///
+/// Granular derives:
+/// - `appframe.Query`  -> `{T}.Column` (+ `sql_name`, `from_name`, `all`, `Eq`, `Show`) & `{T}.Select`
+/// - `appframe.Insert` -> `{T}.Insert`
+/// - `appframe.Patch`  -> `{T}.Patch`
+/// - `appframe.Delete` -> `{T}.Key` & `{T}.Delete`
+///
+/// All-in-one convenience derive for table models:
+/// - `appframe.Table`  -> `{T}.meta` + `Query` + `Insert` + `Patch` + `Delete`
+namespace appframe
+
+@deriver(
+    derive_query,
+    attr_owner: appframe.Model,
+    outputs: [
+        "enum {T}.Column",
+        "fn {T}.Column.sql_name",
+        "fn {T}.Column.from_name",
+        "fn {T}.Column.all",
+        "impl std.Eq for {T}.Column",
+        "impl std.Show for {T}.Column",
+        "struct {T}.Select",
+    ],
+    forward_derives: ["{T}.Select"],
+    uses: [
+        Selected, str_eq, str_push,
+        std.Option, std.Vec, std.Vec.new, std.Vec.push,
+        std.Eq, std.Show,
+    ],
+)
+pub trait Query {}
+
+@deriver(
+    derive_insert,
+    attr_owner: appframe.Model,
+    outputs: ["struct {T}.Insert"],
+    forward_derives: ["{T}.Insert"],
+    uses: [std.Option],
+)
+pub trait Insert {}
+
+@deriver(
+    derive_patch,
+    attr_owner: appframe.Model,
+    outputs: ["struct {T}.Patch"],
+    forward_derives: ["{T}.Patch"],
+    uses: [std.FieldPatch],
+)
+pub trait Patch {}
+
+@deriver(
+    derive_delete,
+    attr_owner: appframe.Model,
+    outputs: ["struct {T}.Key", "struct {T}.Delete"],
+    forward_derives: ["{T}.Key", "{T}.Delete"],
+)
+pub trait Delete {}
+
+@deriver(
+    derive_table,
+    attr_owner: appframe.Model,
+    outputs: [
+        "fn {T}.meta",
+        "enum {T}.Column",
+        "fn {T}.Column.sql_name",
+        "fn {T}.Column.from_name",
+        "fn {T}.Column.all",
+        "impl std.Eq for {T}.Column",
+        "impl std.Show for {T}.Column",
+        "struct {T}.Select",
+        "struct {T}.Insert",
+        "struct {T}.Patch",
+        "struct {T}.Key",
+        "struct {T}.Delete",
+    ],
+    forward_derives: ["{T}.Select", "{T}.Insert", "{T}.Patch", "{T}.Key", "{T}.Delete"],
+    uses: [
+        ModelMeta, ModelKind, AutoIncrement, OnAction, Cardinality,
+        ColumnMeta, ForeignKeyMeta, UniqueMeta, IndexMeta, RelationMeta,
+        make_model, make_column, make_fk, make_unique, make_index, make_relation,
+        new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
+        push_col, push_fk, push_unique, push_index, push_relation, push_str,
+        Selected, str_eq, str_push,
+        std.Option, std.FieldPatch, std.Vec, std.Vec.new, std.Vec.push,
+        std.Eq, std.Show,
+    ],
+)
+pub trait Table {}
+
+priv fn dm_emit_query_items(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    plan: PlannedModel,
+    base_idx: u64,
+) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    let u_selected = std.meta.declared_use(s, "appframe.Selected")?
+    let u_str_eq = std.meta.declared_use(s, "appframe.str_eq")?
+    let u_str_push = std.meta.declared_use(s, "appframe.str_push")?
+    let u_option = std.meta.declared_use(s, "std.Option")?
+    let u_vec = std.meta.declared_use(s, "std.Vec")?
+    let u_vec_new = std.meta.declared_use(s, "std.Vec.new")?
+    let u_vec_push = std.meta.declared_use(s, "std.Vec.push")?
+    let u_eq = std.meta.declared_use(s, "std.Eq")?
+    let u_show = std.meta.declared_use(s, "std.Show")?
+
+    let col_def = std.meta.emitted_def(base_idx)
+    let sql_name_def = std.meta.emitted_def(base_idx + 1u64)
+    let col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: base_idx })
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let opt_col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_option, args: [col_ty] })
+    let vec_col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_vec, args: [col_ty] })
+
+    // 0: enum {T}.Column
+    let variants: Vec<std.meta.Variant> = []
+    for c in plan.columns {
+        variants.push(std.meta.Variant {
+            name: dm_snake_to_pascal(c.name),
+            fields: [],
+            attrs: [],
+        })
+    }
+    let item_col_enum = std.meta.Item.Type {
+        name: "${plan.short_name}.Column",
+        linear: false,
+        variants,
+    }
+
+    // 1: fn {T}.Column.sql_name(c: {T}.Column) -> str
+    let sn_arms: Vec<std.meta.MatchArm> = []
+    for c in plan.columns {
+        let vname = dm_snake_to_pascal(c.name)
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: col_def, variant: vname, fields: [] })
+        let val = dm_str(mut b, c.name)
+        sn_arms.push(std.meta.arm(mut b, pat, val))
+    }
+    let sn_body = std.meta.push_expr(mut b, std.meta.ExprNode.Match {
+        scrutinee: std.meta.param(mut b, 0u32),
+        arms: sn_arms,
+    })
+    let item_sql_name = std.meta.Item.Fn {
+        name: "${plan.short_name}.Column.sql_name",
+        params: [std.meta.ParamSig { name: "c", ty: col_ty, convention: .Read, attrs: [], refined: .None }],
+        return_type: str_ty,
+        needs: [],
+        overflow: .Default,
+        body: sn_body,
+    }
+
+    // 2: fn {T}.Column.from_name(name: str) -> Option<{T}.Column>
+    let fn_chain: std.meta.Expr = dm_enum_typed(mut b, u_option, [col_ty], "None", [])
+    let k: u64 = plan.columns.len()
+    while k > 0u64 {
+        let c = plan.columns[k - 1u64]
+        let vname = dm_snake_to_pascal(c.name)
+        let col_val = dm_enum(mut b, col_def, vname, [])
+        let some_val = dm_enum_typed(mut b, u_option, [col_ty], "Some", [
+            std.meta.FieldInit { name: "value", value: col_val },
+        ])
+        let cond = dm_call(mut b, u_str_eq, [
+            dm_read(std.meta.param(mut b, 0u32)),
+            dm_read(dm_str(mut b, c.name)),
+        ])
+        fn_chain = std.meta.push_expr(mut b, std.meta.ExprNode.If {
+            cond,
+            then_branch: some_val,
+            else_branch: fn_chain,
+        })
+        k = k - 1u64
+    }
+    let item_from_name = std.meta.Item.Fn {
+        name: "${plan.short_name}.Column.from_name",
+        params: [std.meta.ParamSig { name: "name", ty: str_ty, convention: .Read, attrs: [], refined: .None }],
+        return_type: opt_col_ty,
+        needs: [],
+        overflow: .Default,
+        body: fn_chain,
+    }
+
+    // 3: fn {T}.Column.all() -> Vec<{T}.Column>
+    let all_body: std.meta.Expr = std.meta.local(mut b, "_dm_all")
+    let ai: u64 = plan.columns.len()
+    while ai > 0u64 {
+        let c = plan.columns[ai - 1u64]
+        let vname = dm_snake_to_pascal(c.name)
+        let col_val = dm_enum(mut b, col_def, vname, [])
+        let push_call = dm_call_typed(mut b, u_vec_push, [col_ty], [
+            dm_inout(std.meta.local(mut b, "_dm_all")),
+            dm_move(col_val),
+        ])
+        all_body = dm_seq(mut b, push_call, all_body)
+        ai = ai - 1u64
+    }
+    all_body = dm_let(mut b, "_dm_all", vec_col_ty, dm_call_typed(mut b, u_vec_new, [col_ty], []), all_body)
+    let item_all = std.meta.Item.Fn {
+        name: "${plan.short_name}.Column.all",
+        params: [],
+        return_type: vec_col_ty,
+        needs: [],
+        overflow: .Default,
+        body: all_body,
+    }
+
+    // 4: impl std.Eq for {T}.Column
+    let eq_a = dm_call(mut b, sql_name_def, [dm_read(std.meta.param(mut b, 0u32))])
+    let eq_b = dm_call(mut b, sql_name_def, [dm_read(std.meta.param(mut b, 1u32))])
+    let eq_body = dm_call(mut b, u_str_eq, [dm_read(eq_a), dm_read(eq_b)])
+    let item_eq = std.meta.Item.Impl {
+        trait_def: u_eq,
+        self_type: col_ty,
+        fns: [std.meta.ImplFn { name: "eq", overflow: .Default, body: eq_body }],
+    }
+
+    // 5: impl std.Show for {T}.Column
+    let sh_arms: Vec<std.meta.MatchArm> = []
+    for c in plan.columns {
+        let vname = dm_snake_to_pascal(c.name)
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: col_def, variant: vname.clone(), fields: [] })
+        let label = dm_str(mut b, "${plan.short_name}.Column.${vname}")
+        let push = dm_call(mut b, u_str_push, [dm_inout(std.meta.param(mut b, 1u32)), dm_read(label)])
+        sh_arms.push(std.meta.arm(mut b, pat, push))
+    }
+    let sh_body = std.meta.push_expr(mut b, std.meta.ExprNode.Match {
+        scrutinee: std.meta.param(mut b, 0u32),
+        arms: sh_arms,
+    })
+    let item_show = std.meta.Item.Impl {
+        trait_def: u_show,
+        self_type: col_ty,
+        fns: [std.meta.ImplFn { name: "show", overflow: .Default, body: sh_body }],
+    }
+
+    // 6: struct {T}.Select
+    let sel_fields: Vec<std.meta.StructField> = []
+    for c in plan.columns {
+        let sel_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_selected, args: [c.field_ty] })
+        let dflt = dm_enum_typed(mut b, u_selected, [c.field_ty], "Absent", [])
+        sel_fields.push(std.meta.StructField {
+            name: c.name.clone(),
+            ty: sel_ty,
+            default: .Some(dflt),
+        })
+    }
+    let item_select = std.meta.Item.Struct {
+        name: "${plan.short_name}.Select",
+        fields: sel_fields,
+    }
+
+    [item_col_enum, item_sql_name, item_from_name, item_all, item_eq, item_show, item_select]
+}
+
+priv fn dm_emit_insert_item(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    plan: PlannedModel,
+) -> std.meta.Item fails { std.meta.Refused } {
+    if plan.kind is PlannedKind.Subquery { .. } {
+        fail dm_refuse("", "`@derive(appframe.Insert)` cannot be applied to a read-only subquery `${plan.short_name}`")
+    }
+    if plan.kind is PlannedKind.View { .. } {
+        fail dm_refuse("", "`@derive(appframe.Insert)` cannot be applied to a read-only view `${plan.short_name}`")
+    }
+    let u_option = std.meta.declared_use(s, "std.Option")?
+    let fields: Vec<std.meta.StructField> = []
+    for c in plan.columns {
+        if !dm_col_is_writable(c) {
+            continue
+        }
+        let is_opt = c.nullable || c.auto_increment != "None" || dm_has_col_default(c)
+        if is_opt {
+            let opt_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_option, args: [c.inner_ty] })
+            let dflt = dm_enum_typed(mut b, u_option, [c.inner_ty], "None", [])
+            fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: opt_ty,
+                default: .Some(dflt),
+            })
+        } else {
+            fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: c.inner_ty,
+            })
+        }
+    }
+    std.meta.Item.Struct {
+        name: "${plan.short_name}.Insert",
+        fields,
+    }
+}
+
+priv fn dm_emit_patch_item(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    plan: PlannedModel,
+) -> std.meta.Item fails { std.meta.Refused } {
+    if plan.kind is PlannedKind.Subquery { .. } {
+        fail dm_refuse("", "`@derive(appframe.Patch)` cannot be applied to a read-only subquery `${plan.short_name}`")
+    }
+    if plan.kind is PlannedKind.View { .. } {
+        fail dm_refuse("", "`@derive(appframe.Patch)` cannot be applied to a read-only view `${plan.short_name}`")
+    }
+    let u_field_patch = std.meta.declared_use(s, "std.FieldPatch")?
+    let fields: Vec<std.meta.StructField> = []
+    for c in plan.columns {
+        if !dm_col_is_writable(c) {
+            continue
+        }
+        if c.primary_key || c.tenant || c.version {
+            fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: c.field_ty,
+            })
+        } else if !c.created_at && !c.updated_at {
+            let fp_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_field_patch, args: [c.inner_ty] })
+            let dflt = dm_enum_typed(mut b, u_field_patch, [c.inner_ty], "Unchanged", [])
+            fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: fp_ty,
+                default: .Some(dflt),
+            })
+        }
+    }
+    std.meta.Item.Struct {
+        name: "${plan.short_name}.Patch",
+        fields,
+    }
+}
+
+priv fn dm_emit_delete_items(plan: PlannedModel) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    if !(plan.kind is PlannedKind.Table { .. }) {
+        fail dm_refuse("", "`@derive(appframe.Delete)` can only be applied to a table model (`${plan.short_name}`)")
+    }
+    let key_fields: Vec<std.meta.StructField> = []
+    let del_fields: Vec<std.meta.StructField> = []
+    for c in plan.columns {
+        if c.primary_key {
+            key_fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: c.field_ty,
+            })
+        }
+        if c.primary_key || c.tenant || c.version {
+            del_fields.push(std.meta.StructField {
+                name: c.name.clone(),
+                ty: c.field_ty,
+            })
+        }
+    }
+    [
+        std.meta.Item.Struct { name: "${plan.short_name}.Key", fields: key_fields },
+        std.meta.Item.Struct { name: "${plan.short_name}.Delete", fields: del_fields },
+    ]
+}
+
+priv fn dq_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let plan = dm_plan_model(mut b, s)?
+    let items = dm_emit_query_items(mut b, s, plan, 0u64)?
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn di_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let plan = dm_plan_model(mut b, s)?
+    let item = dm_emit_insert_item(mut b, s, plan)?
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [item] }
+}
+
+priv fn dp_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let plan = dm_plan_model(mut b, s)?
+    let item = dm_emit_patch_item(mut b, s, plan)?
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [item] }
+}
+
+priv fn dd_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let plan = dm_plan_model(mut b, s)?
+    let items = dm_emit_delete_items(plan)?
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let plan = dm_plan_model(mut b, s)?
+    if !(plan.kind is PlannedKind.Table { .. }) {
+        fail dm_refuse("", "`@derive(appframe.Table)` can only be applied to a table model (`${plan.short_name}`)")
+    }
+    let items: Vec<std.meta.Item> = []
+    items.push(dm_emit_meta_fn(mut b, s, plan)?)
+    for it in move dm_emit_query_items(mut b, s, plan, 1u64)? {
+        items.push(move it)
+    }
+    items.push(dm_emit_insert_item(mut b, s, plan)?)
+    items.push(dm_emit_patch_item(mut b, s, plan)?)
+    for it in move dm_emit_delete_items(plan)? {
+        items.push(move it)
+    }
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_query(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { dq_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_insert(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { di_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_patch(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { dp_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_delete(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { dd_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_table(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { dtbl_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}

@@ -1,0 +1,418 @@
+namespace appframe
+
+// ── Reusable DbType newtypes ────────────────────────────────────────────────────────────────
+
+@derive(Eq, Hash, Show, std.Json, DbType)
+@std.Json(transparent)
+@Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct TestItemId { pub value: str }
+
+@derive(Copy, Eq, Hash, Show, std.Json, DbType)
+@std.Json(transparent)
+@Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
+pub struct TestAmount { pub value: i64 }
+
+@derive(Eq, Show, std.Json, DbType)
+@std.Json(transparent)
+@Model(pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+pub struct TestTimestamp { pub value: str }
+
+@derive(Copy, Eq, Show, std.Json, DbType)
+@std.Json(transparent)
+@Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
+pub struct TestVersion { pub value: i64 }
+
+// ── Reusable fragment ───────────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json, Model)
+@Model(fragment: true)
+pub struct TestAudit {
+    @Model(inherit_default: true)
+    pub created_at: TestTimestamp,
+    @Model(inherit_default: true)
+    pub updated_at: TestTimestamp,
+    @Model(inherit_default: true)
+    pub version: TestVersion,
+}
+
+// ── Full Table model using DbType, flatten, spec, virtual, readonly, typed enum attrs ──────
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "test_category",
+    spec: """
+        primary_key: id
+        write_guards: tenant_id
+        unique: [(tenant_id, id)]
+        filters: {
+            id: [eq, any],
+            tenant_id: [eq, any],
+        }
+    """,
+)
+pub struct TestCategory {
+    @Model(inherit_default: true)
+    pub id: TestItemId,
+    pub tenant_id: TestItemId,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "test_order",
+    spec: """
+        // Comment inside spec block
+        primary_key: id
+        tenant: tenant_id
+        foreign_keys: {
+            tenant_id -> tenant(id),
+            category_id -> test_category(id) [scope = tenant_id, on_delete = set_null, on_update = cascade],
+        }
+        unique: [
+            (code),
+            (tenant_id, id),
+        ]
+        indexes: [
+            (category_id),
+            test_order_tenant_name_idx: (tenant_id, name),
+        ]
+        relations: {
+            category: Option<TestCategory> on (tenant_id, category_id) = (tenant_id, id),
+            category_hidden: Option<TestCategory> on (tenant_id, category_id) = (tenant_id, id) [includable = false],
+        }
+        filters: {
+            id: [eq, any],
+            net: [gte, lte],
+        }
+        order: [created_at, updated_at]
+    """,
+)
+pub struct TestOrder {
+    @Model(inherit_default: true)
+    pub id: TestItemId,
+    pub tenant_id: TestItemId,
+    pub category_id: Option<TestItemId> = .None,
+    pub code: Option<str> = .None,
+    pub name: str,
+    pub active: bool = true,
+    @Model(readonly: true, inherit_default: true)
+    pub net: TestAmount,
+    @Model(inherit_default: true)
+    pub tax: TestAmount,
+    @Model(virtual_pg: "\"net\" + \"tax\"", virtual_sqlite: "\"net\" + \"tax\"")
+    pub total: TestAmount,
+    @Model(flatten: true)
+    pub audit: TestAudit,
+}
+
+// ── Role override, opt-out, and typed enum attr models ──────────────────────────────────────
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "test_translation",
+    spec: """
+        primary_key: (lang, key)
+        version: rev
+    """,
+)
+pub struct TestTranslation {
+    pub lang: str,
+    pub key: str,
+    pub value: str,
+    @Model(inherit_default: true)
+    pub rev: TestVersion,
+    pub version: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "test_opt_out",
+    spec: """
+        primary_key: id
+        version: none
+    """,
+)
+pub struct TestOptOut {
+    @Model(auto_increment: .ByDefault)
+    pub id: i64,
+    pub version: str,
+    @Model(fk_table: "test_category", fk_column: "id", fk_on_delete: .Cascade)
+    pub category_id: Option<TestItemId> = .None,
+}
+
+// ── Granular derives: append-only table & read-only subquery ────────────────────────────────
+
+@derive(Eq, Show, std.Json, Model, Query, Insert)
+@Model(
+    table: "test_event",
+    spec: """
+        primary_key: id
+        filters: { id: [eq, any] }
+    """,
+)
+pub struct TestEvent {
+    @Model(auto_increment: .Always)
+    pub id: i64,
+    pub payload: str,
+}
+
+@derive(Eq, Show, std.Json, Model, Query)
+@Model(
+    subquery_pg: "SELECT tenant_id, COUNT(*) AS order_count FROM test_order GROUP BY tenant_id",
+    subquery_sqlite: "SELECT tenant_id, COUNT(*) AS order_count FROM test_order GROUP BY tenant_id",
+    spec: """
+        write_guards: tenant_id
+        tiebreaker: (tenant_id)
+        permissions: ["order:read", "tenant:read"]
+        relations: {
+            category: TestCategory on tenant_id = tenant_id,
+        }
+        filters: { order_count: [gte] }
+        order: [order_count]
+    """,
+)
+pub struct TestOrderSummary {
+    pub tenant_id: TestItemId,
+    pub order_count: i64,
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+test "dm_parse_spec parses all sections and comments" {
+    let sp = dm_parse_spec("""
+        // leading comment
+        primary_key: (tenant_id, id)
+        write_guards: tenant_id
+        created_at: created_at
+        updated_at: none
+        version: rev
+        tiebreaker: (tenant_id, id)
+        permissions: ["a:read", "b:write"]
+        foreign_keys: {
+            tenant_id -> tenant(id),
+            cat_id -> "category"(id) [scope = tenant_id, on_delete = set_null, on_update = cascade],
+        }
+        unique: [(code), (tenant_id, id)]
+        indexes: [(cat_id), idx_t_c: (tenant_id, cat_id)]
+        relations: {
+            owner: Owner on tenant_id = id,
+            cat: Option<Category> on (tenant_id, cat_id) = (tenant_id, id) [includable = false],
+            items: Vec<mod.Item> on (tenant_id, id) = (tenant_id, order_id),
+        }
+        filters: {
+            id: [eq, any],
+            total: [gte, lte],
+        }
+        order: [created_at, total]
+    """)?
+
+    assert sp.has_primary_key && sp.primary_key.len() == 2u64
+    assert sp.has_write_guards && sp.write_guards[0] == "tenant_id"
+    assert sp.created_at is SpecRole.Column { .. }
+    assert sp.updated_at is SpecRole.None
+    assert sp.version is SpecRole.Column { .. }
+    assert sp.has_tiebreaker && sp.tiebreaker.len() == 2u64
+    assert sp.permissions.len() == 2u64 && sp.permissions[1] == "b:write"
+    assert sp.foreign_keys.len() == 2u64
+    assert sp.foreign_keys[1].scope == "tenant_id"
+    assert sp.foreign_keys[1].on_delete == "SetNull"
+    assert sp.foreign_keys[1].on_update == "Cascade"
+    assert sp.uniques.len() == 2u64
+    assert sp.indexes.len() == 2u64 && sp.indexes[1].name == "idx_t_c"
+    assert sp.relations.len() == 3u64
+    assert sp.relations[0].cardinality == "One"
+    assert sp.relations[1].cardinality == "OptionalOne" && !sp.relations[1].includable
+    assert sp.relations[2].cardinality == "Many" && sp.relations[2].target == "Item"
+    assert sp.filters.len() == 2u64
+    assert sp.order.len() == 2u64
+}
+
+test "dm_parse_spec rejects invalid input" {
+    let bad_section: bool = false
+    try { let _ = dm_parse_spec("bogus: id")? } catch { std.meta.Refused { .. } => { bad_section = true } }
+    assert bad_section
+
+    let bad_op: bool = false
+    try { let _ = dm_parse_spec("filters: { id: [nope] }")? } catch { std.meta.Refused { .. } => { bad_op = true } }
+    assert bad_op
+
+    let bad_arity: bool = false
+    try { let _ = dm_parse_spec("relations: { x: Foo on (a, b) = c }")? } catch { std.meta.Refused { .. } => { bad_arity = true } }
+    assert bad_arity
+
+    let dup_guard: bool = false
+    try { let _ = dm_parse_spec("write_guards: a tenant: b")? } catch { std.meta.Refused { .. } => { dup_guard = true } }
+    assert dup_guard
+
+    let dup_sec: bool = false
+    try { let _ = dm_parse_spec("order: [a] order: [b]")? } catch { std.meta.Refused { .. } => { dup_sec = true } }
+    assert dup_sec
+}
+
+test "DbType metadata and non-inheriting FK defaults" {
+    let id_dt = TestItemId.db_type()
+    assert id_dt.type_name == "TestItemId"
+    assert id_dt.pg_type == "uuid"
+    assert id_dt.sqlite_type == "text"
+    assert id_dt.pg_default == "uuidv7()"
+    assert id_dt.default_fn == "uuidv7"
+
+    let meta = TestOrder.meta()
+    assert meta.columns[0].name == "id"
+    assert meta.columns[0].pg_default == "uuidv7()"
+    assert meta.columns[0].default_fn == "uuidv7"
+    assert meta.columns[0].is_insert_optional(Dialect.Sqlite)
+
+    // tenant_id and category_id do NOT have inherit_default: true
+    assert meta.columns[1].name == "tenant_id"
+    assert meta.columns[1].pg_type == "uuid"
+    assert meta.columns[1].pg_default == ""
+    assert meta.columns[1].default_fn == ""
+    assert !meta.columns[1].is_insert_optional(Dialect.Postgres)
+
+    assert meta.columns[2].name == "category_id"
+    assert meta.columns[2].pg_type == "uuid"
+    assert meta.columns[2].nullable
+    assert meta.columns[2].pg_default == ""
+}
+
+test "flatten fragment, virtual generated, readonly, and role overrides" {
+    let meta = TestOrder.meta()
+    // 9 direct + 3 flattened (created_at, updated_at, version) = 12 columns
+    assert meta.columns.len() == 12u64
+    assert meta.columns[6].name == "net" && meta.columns[6].readonly && !meta.columns[6].is_writable()
+    assert meta.columns[8].name == "total" && meta.columns[8].is_generated() && meta.columns[8].readonly
+    assert meta.columns[9].name == "created_at" && meta.columns[9].created_at
+    assert meta.columns[10].name == "updated_at" && meta.columns[10].updated_at
+    assert meta.columns[11].name == "version" && meta.columns[11].version
+    assert meta.foreign_keys[1].on_delete == OnAction.SetNull
+    assert meta.foreign_keys[1].on_update == OnAction.Cascade
+    assert meta.relations.len() == 2u64
+    assert meta.relations[0].cardinality == Cardinality.OptionalOne
+    assert meta.relations[0].includable
+    assert !meta.relations[1].includable
+
+    let pg_ddl = meta.ddl(Dialect.Postgres)
+    assert pg_ddl.contains("\"total\" bigint GENERATED ALWAYS AS (\"net\" + \"tax\") VIRTUAL NOT NULL")
+    assert !pg_ddl.contains("\"total\" bigint DEFAULT")
+
+    let sq_ddl = meta.ddl(Dialect.Sqlite)
+    assert sq_ddl.contains("\"total\" integer GENERATED ALWAYS AS (\"net\" + \"tax\") VIRTUAL NOT NULL")
+
+    let tr = TestTranslation.meta()
+    assert tr.columns[0].primary_key && tr.columns[1].primary_key
+    assert tr.columns[3].name == "rev" && tr.columns[3].version
+    assert tr.columns[4].name == "version" && !tr.columns[4].version
+
+    let oo = TestOptOut.meta()
+    assert oo.columns[0].auto_increment == AutoIncrement.ByDefault
+    assert !oo.columns[1].version
+    assert oo.foreign_keys[0].on_delete == OnAction.Cascade
+}
+
+test "generated Column, Insert, Patch, Select, Key, Delete types" {
+    // Column enum + helpers + Eq + Show
+    let all = TestOrder.Column.all()
+    assert all.len() == 12u64
+    assert TestOrder.Column.sql_name(TestOrder.Column.TenantId) == "tenant_id"
+    assert TestOrder.Column.sql_name(TestOrder.Column.CreatedAt) == "created_at"
+    assert TestOrder.Column.from_name("category_id") == .Some(TestOrder.Column.CategoryId)
+    assert TestOrder.Column.from_name("missing") is .None
+    assert TestOrder.Column.Net == TestOrder.Column.Net
+    assert "${TestOrder.Column.CategoryId}" == "TestOrder.Column.CategoryId"
+
+    // Insert: omitted optional/defaulted fields default to .None; readonly/virtual omitted
+    let ins = TestOrder.Insert {
+        tenant_id: TestItemId { value: "t1" },
+        name: "Widget",
+        active: true,
+    }
+    assert ins.id is .None
+    assert ins.category_id is .None
+    assert ins.code is .None
+    assert ins.tax is .None
+    assert ins.created_at is .None
+    let ins_json = std.json.encode<TestOrder.Insert>(ins)
+    let ins_rt = std.json.decode<TestOrder.Insert>(ins_json)?
+    assert ins_rt == ins
+
+    // Patch: omitted writable fields default to .Unchanged; JSON null -> .Clear; value -> .Set
+    let patch_empty = TestOrder.Patch {
+        id: TestItemId { value: "o1" },
+        tenant_id: TestItemId { value: "t1" },
+        version: TestVersion { value: 3i64 },
+    }
+    assert patch_empty.name is std.FieldPatch.Unchanged
+    assert patch_empty.code is std.FieldPatch.Unchanged
+
+    let patch_decoded = std.json.decode<TestOrder.Patch>("{\"id\":\"o1\",\"tenant_id\":\"t1\",\"version\":3,\"code\":null,\"name\":\"Renamed\"}")?
+    assert patch_decoded.code is std.FieldPatch.Clear
+    assert patch_decoded.name == std.FieldPatch.Set { value: "Renamed" }
+    assert patch_decoded.category_id is std.FieldPatch.Unchanged
+
+    // Select: omitted columns default to Selected.Absent
+    let sel = TestOrder.Select { name: Selected.Present { value: "Widget" } }
+    assert sel.id.is_absent()
+    assert sel.name.is_present()
+    assert sel.name.into_option() == .Some("Widget")
+    let sel_dec = std.json.decode<TestOrder.Select>("{\"name\":\"Widget\"}")?
+    assert sel_dec.id.is_absent()
+    assert sel_dec.name == Selected.Present { value: "Widget" }
+
+    // Key and Delete
+    let key = TestOrder.Key { id: TestItemId { value: "o1" } }
+    assert std.json.decode<TestOrder.Key>(std.json.encode<TestOrder.Key>(key))? == key
+
+    let del = TestOrder.Delete {
+        id: TestItemId { value: "o1" },
+        tenant_id: TestItemId { value: "t1" },
+        version: TestVersion { value: 3i64 },
+    }
+    assert std.json.decode<TestOrder.Delete>(std.json.encode<TestOrder.Delete>(del))? == del
+}
+
+test "granular derives on append-only table and subquery" {
+    let ev = TestEvent.Insert { payload: "hello" }
+    assert ev.id is .None
+    assert ev.payload == "hello"
+    assert TestEvent.Column.all().len() == 2u64
+
+    let sm = TestOrderSummary.meta()
+    assert sm.kind is ModelKind.Subquery { .. }
+    assert sm.tiebreaker.len() == 1u64 && sm.tiebreaker[0] == "tenant_id"
+    assert sm.permissions.len() == 2u64 && sm.permissions[0] == "order:read"
+    assert TestOrderSummary.Column.all().len() == 2u64
+    let sel = TestOrderSummary.Select {}
+    assert sel.order_count.is_absent()
+}
+
+test "ServiceSchema.validate catches bad unique, index, tiebreaker, and relation columns" {
+    let base = ModelMeta {
+        model_name: "Foo",
+        kind: ModelKind.Table { name: "foo" },
+        columns: [make_column("id", "bigint", "integer", false, true, false, false, false, false, false, AutoIncrement.None, "", "", "", false, [])],
+    }
+
+    let bad_uniq = ModelMeta { uniques: [UniqueMeta { columns: ["nope"] }], ..base.clone() }
+    let caught_u: bool = false
+    try { ServiceSchema.new("s").add_model(bad_uniq).validate([])? } catch { SchemaError.MissingLocalColumn { column, .. } => { assert column == "nope"; caught_u = true }, _ => assert false }
+    assert caught_u
+
+    let bad_idx = ModelMeta { indexes: [IndexMeta { columns: ["nope_idx"] }], ..base.clone() }
+    let caught_i: bool = false
+    try { ServiceSchema.new("s").add_model(bad_idx).validate([])? } catch { SchemaError.MissingLocalColumn { column, .. } => { assert column == "nope_idx"; caught_i = true }, _ => assert false }
+    assert caught_i
+
+    let bad_tb = ModelMeta { tiebreaker: ["nope_tb"], ..base.clone() }
+    let caught_t: bool = false
+    try { ServiceSchema.new("s").add_model(bad_tb).validate([])? } catch { SchemaError.MissingLocalColumn { column, .. } => { assert column == "nope_tb"; caught_t = true }, _ => assert false }
+    assert caught_t
+
+    let bad_rel = ModelMeta {
+        relations: [RelationMeta { name: "self_rel", target: "Foo", cardinality: Cardinality.One, local_keys: ["id"], target_keys: ["nope_tgt"], includable: true }],
+        ..base.clone()
+    }
+    let caught_r: bool = false
+    try { ServiceSchema.new("s").add_model(bad_rel).validate([])? } catch { SchemaError.MissingLocalColumn { model, column } => { assert model == "Foo" && column == "nope_tgt"; caught_r = true }, _ => assert false }
+    assert caught_r
+}

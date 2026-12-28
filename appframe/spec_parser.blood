@@ -1,0 +1,514 @@
+/// Comptime parser for the `spec: """..."""` mini-DSL inside `@appframe.Model(...)`.
+///
+/// Mirrors Rust `app-frame`'s `db_model!` table-level sections:
+/// - `primary_key: id` or `(tenant_id, id)`
+/// - `write_guards: tenant_id` or `(tenant_id, org_id)` (alias: `tenant:`)
+/// - `created_at: col | none`
+/// - `updated_at: col | none`
+/// - `version: col | none`
+/// - `tiebreaker: col` or `(col1, col2)`
+/// - `permissions: ["invoice:read", ...]`
+/// - `foreign_keys: { col -> table(ref_col) [scope = col, on_delete = cascade, on_update = restrict], ... }`
+/// - `unique: [ (col), (tenant_id, id), ... ]`
+/// - `indexes: [ (col), idx_name: (col1, col2), ... ]`
+/// - `relations: { name: Option<Target> on (a, b) = (c, d) [includable = false], ... }`
+/// - `filters: { col: [eq, any], ... }`
+/// - `order: [created_at, updated_at]`
+namespace appframe
+
+priv enum SpecRole {
+    Unset,
+    None,
+    Column { name: str },
+}
+
+priv struct ParsedFilter {
+    priv column: str,
+    priv ops: Vec<str>,
+}
+
+priv struct ParsedSpec {
+    priv has_primary_key: bool = false,
+    priv primary_key: Vec<str> = [],
+    priv has_write_guards: bool = false,
+    priv write_guards: Vec<str> = [],
+    priv created_at: SpecRole = SpecRole.Unset,
+    priv updated_at: SpecRole = SpecRole.Unset,
+    priv version: SpecRole = SpecRole.Unset,
+    priv has_tiebreaker: bool = false,
+    priv tiebreaker: Vec<str> = [],
+    priv has_permissions: bool = false,
+    priv permissions: Vec<str> = [],
+    priv has_foreign_keys: bool = false,
+    priv foreign_keys: Vec<ParsedFk> = [],
+    priv has_uniques: bool = false,
+    priv uniques: Vec<Vec<str>> = [],
+    priv has_indexes: bool = false,
+    priv indexes: Vec<ParsedIndex> = [],
+    priv has_relations: bool = false,
+    priv relations: Vec<ParsedRelation> = [],
+    priv has_filters: bool = false,
+    priv filters: Vec<ParsedFilter> = [],
+    priv has_order: bool = false,
+    priv order: Vec<str> = [],
+}
+
+priv struct SpecCursor {
+    priv src: str,
+    priv pos: u64,
+}
+
+priv fn sc_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn sc_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn sc_is_ident_cont(b: u8) -> bool {
+    sc_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn sc_skip_ws(mut c: SpecCursor) {
+    let n = c.src.len()
+    while c.pos < n {
+        let b = c.src.byte(c.pos)
+        if sc_is_ws(b) {
+            c.pos = c.pos + 1u64
+        } else if b == '/' && c.pos + 1u64 < n && c.src.byte(c.pos + 1u64) == '/' {
+            c.pos = c.pos + 2u64
+            while c.pos < n && c.src.byte(c.pos) != '\n' {
+                c.pos = c.pos + 1u64
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sc_eof(mut c: SpecCursor) -> bool {
+    sc_skip_ws(mut c)
+    c.pos >= c.src.len()
+}
+
+priv fn sc_peek(mut c: SpecCursor) -> Option<u8> {
+    sc_skip_ws(mut c)
+    if c.pos < c.src.len() {
+        .Some(c.src.byte(c.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn sc_eat(mut c: SpecCursor, ch: u8) -> bool {
+    sc_skip_ws(mut c)
+    if c.pos < c.src.len() && c.src.byte(c.pos) == ch {
+        c.pos = c.pos + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn sc_expect(mut c: SpecCursor, ch: u8, what: str) fails { std.meta.Refused } {
+    if !sc_eat(mut c, ch) {
+        fail dm_refuse("", "in `spec`: expected `${what}` at offset ${c.pos}")
+    }
+}
+
+priv fn sc_eat_arrow(mut c: SpecCursor) -> bool {
+    sc_skip_ws(mut c)
+    if c.pos + 1u64 < c.src.len() && c.src.byte(c.pos) == '-' && c.src.byte(c.pos + 1u64) == '>' {
+        c.pos = c.pos + 2u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn sc_parse_ident(mut c: SpecCursor) -> str fails { std.meta.Refused } {
+    sc_skip_ws(mut c)
+    let n = c.src.len()
+    if c.pos >= n || !sc_is_ident_start(c.src.byte(c.pos)) {
+        fail dm_refuse("", "in `spec`: expected identifier at offset ${c.pos}")
+    }
+    let start = c.pos
+    c.pos = c.pos + 1u64
+    while c.pos < n && sc_is_ident_cont(c.src.byte(c.pos)) {
+        c.pos = c.pos + 1u64
+    }
+    c.src[start..c.pos].clone()
+}
+
+priv fn sc_parse_string(mut c: SpecCursor) -> str fails { std.meta.Refused } {
+    sc_skip_ws(mut c)
+    let n = c.src.len()
+    if c.pos >= n || c.src.byte(c.pos) != '"' {
+        fail dm_refuse("", "in `spec`: expected string literal at offset ${c.pos}")
+    }
+    c.pos = c.pos + 1u64
+    let out: str = ""
+    while c.pos < n {
+        let b = c.src.byte(c.pos)
+        if b == '"' {
+            c.pos = c.pos + 1u64
+            return out
+        }
+        if b == '\\' {
+            c.pos = c.pos + 1u64
+            if c.pos >= n {
+                fail dm_refuse("", "in `spec`: unterminated string escape at offset ${c.pos}")
+            }
+            let esc = c.src.byte(c.pos)
+            c.pos = c.pos + 1u64
+            if esc == '"' { out.push("\"") }
+            else if esc == '\\' { out.push("\\") }
+            else if esc == 'n' { out.push("\n") }
+            else if esc == 'r' { out.push("\r") }
+            else if esc == 't' { out.push("\t") }
+            else {
+                fail dm_refuse("", "in `spec`: unsupported string escape at offset ${c.pos}")
+            }
+        } else {
+            let start = c.pos
+            c.pos = c.pos + 1u64
+            while c.pos < n {
+                let next_b = c.src.byte(c.pos)
+                if next_b == '"' || next_b == '\\' { break }
+                c.pos = c.pos + 1u64
+            }
+            out.push(c.src[start..c.pos])
+        }
+    }
+    fail dm_refuse("", "in `spec`: unterminated string literal")
+}
+
+priv fn sc_parse_ident_or_str(mut c: SpecCursor) -> str fails { std.meta.Refused } {
+    match sc_peek(mut c) {
+        .Some(b) if b == '"' => sc_parse_string(mut c)?,
+        _ => sc_parse_ident(mut c)?,
+    }
+}
+
+priv fn sc_parse_ident_path(mut c: SpecCursor) -> str fails { std.meta.Refused } {
+    let out: str = sc_parse_ident(mut c)?
+    while sc_eat(mut c, '.') {
+        out.push(".")
+        out.push(sc_parse_ident(mut c)?)
+    }
+    out
+}
+
+priv fn sc_parse_ident_list_parens(mut c: SpecCursor) -> Vec<str> fails { std.meta.Refused } {
+    sc_expect(mut c, '(', "(")?
+    let out: Vec<str> = []
+    while !sc_eat(mut c, ')') {
+        out.push(sc_parse_ident(mut c)?)
+        if !sc_eat(mut c, ',') {
+            sc_expect(mut c, ')', ")")?
+            break
+        }
+    }
+    if out.is_empty() {
+        fail dm_refuse("", "in `spec`: expected at least one column inside `(...)`")
+    }
+    out
+}
+
+priv fn sc_parse_key_expr(mut c: SpecCursor) -> Vec<str> fails { std.meta.Refused } {
+    match sc_peek(mut c) {
+        .Some(b) if b == '(' => sc_parse_ident_list_parens(mut c)?,
+        _ => [sc_parse_ident(mut c)?],
+    }
+}
+
+priv fn sc_parse_ident_list_brackets(mut c: SpecCursor) -> Vec<str> fails { std.meta.Refused } {
+    sc_expect(mut c, '[', "[")?
+    let out: Vec<str> = []
+    while !sc_eat(mut c, ']') {
+        out.push(sc_parse_ident(mut c)?)
+        if !sc_eat(mut c, ',') {
+            sc_expect(mut c, ']', "]")?
+            break
+        }
+    }
+    if out.is_empty() {
+        fail dm_refuse("", "in `spec`: expected at least one identifier inside `[...]`")
+    }
+    out
+}
+
+priv fn sc_parse_string_list_brackets(mut c: SpecCursor) -> Vec<str> fails { std.meta.Refused } {
+    sc_expect(mut c, '[', "[")?
+    let out: Vec<str> = []
+    while !sc_eat(mut c, ']') {
+        out.push(sc_parse_string(mut c)?)
+        if !sc_eat(mut c, ',') {
+            sc_expect(mut c, ']', "]")?
+            break
+        }
+    }
+    if out.is_empty() {
+        fail dm_refuse("", "in `spec`: `permissions` requires at least one string")
+    }
+    out
+}
+
+priv fn sc_parse_role(mut c: SpecCursor) -> SpecRole fails { std.meta.Refused } {
+    let name = sc_parse_ident(mut c)?
+    if name == "none" {
+        SpecRole.None
+    } else {
+        SpecRole.Column { name }
+    }
+}
+
+priv fn sc_parse_fk_entry(mut c: SpecCursor) -> ParsedFk fails { std.meta.Refused } {
+    let column = sc_parse_ident(mut c)?
+    if !sc_eat_arrow(mut c) {
+        fail dm_refuse(column, "in `spec` `foreign_keys`: expected `->` after `${column}`")
+    }
+    let target_table = sc_parse_ident_or_str(mut c)?
+    sc_expect(mut c, '(', "(")?
+    let target_column = sc_parse_ident_or_str(mut c)?
+    sc_expect(mut c, ')', ")")?
+
+    let scope: str = ""
+    let has_scope: bool = false
+    let on_delete: str = "NoAction"
+    let has_on_delete: bool = false
+    let on_update: str = "NoAction"
+    let has_on_update: bool = false
+
+    if sc_eat(mut c, '[') {
+        while !sc_eat(mut c, ']') {
+            let opt = sc_parse_ident(mut c)?
+            sc_expect(mut c, '=', "=")?
+            if opt == "scope" {
+                if has_scope { fail dm_refuse(column, "in `spec` `foreign_keys`: duplicate `scope`") }
+                scope = sc_parse_ident_or_str(mut c)?
+                has_scope = true
+            } else if opt == "on_delete" {
+                if has_on_delete { fail dm_refuse(column, "in `spec` `foreign_keys`: duplicate `on_delete`") }
+                let act = sc_parse_ident(mut c)?
+                let parsed = dm_parse_on_action(column, act)?
+                on_delete = move parsed.variant
+                has_on_delete = true
+            } else if opt == "on_update" {
+                if has_on_update { fail dm_refuse(column, "in `spec` `foreign_keys`: duplicate `on_update`") }
+                let act = sc_parse_ident(mut c)?
+                let parsed = dm_parse_on_action(column, act)?
+                on_update = move parsed.variant
+                has_on_update = true
+            } else {
+                fail dm_refuse(column, "in `spec` `foreign_keys`: unknown option `${opt}`; expected `scope`, `on_delete`, or `on_update`")
+            }
+            if !sc_eat(mut c, ',') {
+                sc_expect(mut c, ']', "]")?
+                break
+            }
+        }
+    }
+
+    ParsedFk {
+        column,
+        scope,
+        target_table,
+        target_column,
+        on_delete,
+        on_update,
+    }
+}
+
+priv fn sc_join_csv(items: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(items[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sc_parse_index_entry(mut c: SpecCursor) -> ParsedIndex fails { std.meta.Refused } {
+    match sc_peek(mut c) {
+        .Some(b) if b == '(' => {
+            let cols = sc_parse_ident_list_parens(mut c)?
+            ParsedIndex { name: "", columns_csv: sc_join_csv(cols) }
+        },
+        _ => {
+            let iname = sc_parse_ident_or_str(mut c)?
+            sc_expect(mut c, ':', ":")?
+            let cols = sc_parse_ident_list_parens(mut c)?
+            ParsedIndex { name: iname, columns_csv: sc_join_csv(cols) }
+        },
+    }
+}
+
+priv fn sc_parse_relation_entry(mut c: SpecCursor) -> ParsedRelation fails { std.meta.Refused } {
+    let rel_name = sc_parse_ident(mut c)?
+    sc_expect(mut c, ':', ":")?
+    let first = sc_parse_ident_path(mut c)?
+    let (target_full, cardinality): (str, str) = if sc_eat(mut c, '<') {
+        let inner = sc_parse_ident_path(mut c)?
+        sc_expect(mut c, '>', ">")?
+        let wrapper = dm_short_name(first)
+        let card: str = if wrapper == "Option" {
+            "OptionalOne"
+        } else if wrapper == "Vec" {
+            "Many"
+        } else {
+            fail dm_refuse(rel_name, "in `spec` `relations`: unsupported relation wrapper `${first}`; expected `Option<T>`, `Vec<T>`, or `T`")
+        }
+        (inner, card)
+    } else {
+        (first, "One")
+    }
+    let target = dm_short_name(target_full)
+
+    let kw = sc_parse_ident(mut c)?
+    if kw != "on" {
+        fail dm_refuse(rel_name, "in `spec` `relations`: expected `on` in relation `${rel_name}`, found `${kw}`")
+    }
+    let local_keys = sc_parse_key_expr(mut c)?
+    sc_expect(mut c, '=', "=")?
+    let target_keys = sc_parse_key_expr(mut c)?
+    if local_keys.len() != target_keys.len() {
+        fail dm_refuse(rel_name, "in `spec` `relations`: relation `${rel_name}` has ${local_keys.len()} local keys but ${target_keys.len()} target keys")
+    }
+
+    let includable: bool = true
+    let has_includable: bool = false
+    if sc_eat(mut c, '[') {
+        while !sc_eat(mut c, ']') {
+            let opt = sc_parse_ident(mut c)?
+            sc_expect(mut c, '=', "=")?
+            if opt == "includable" {
+                if has_includable {
+                    fail dm_refuse(rel_name, "in `spec` `relations`: duplicate `includable`")
+                }
+                let bv = sc_parse_ident(mut c)?
+                if bv == "true" { includable = true }
+                else if bv == "false" { includable = false }
+                else {
+                    fail dm_refuse(rel_name, "in `spec` `relations`: `includable` must be `true` or `false`")
+                }
+                has_includable = true
+            } else {
+                fail dm_refuse(rel_name, "in `spec` `relations`: unknown option `${opt}`; expected `includable`")
+            }
+            if !sc_eat(mut c, ',') {
+                sc_expect(mut c, ']', "]")?
+                break
+            }
+        }
+    }
+
+    ParsedRelation {
+        name: rel_name,
+        target,
+        cardinality,
+        local_keys_csv: sc_join_csv(local_keys),
+        target_keys_csv: sc_join_csv(target_keys),
+        includable,
+    }
+}
+
+priv fn sc_parse_filter_entry(mut c: SpecCursor) -> ParsedFilter fails { std.meta.Refused } {
+    let column = sc_parse_ident(mut c)?
+    sc_expect(mut c, ':', ":")?
+    let ops = sc_parse_ident_list_brackets(mut c)?
+    for op in ops {
+        if !is_valid_query_op(op) {
+            fail dm_refuse(column, "in `spec` `filters`: unknown query operator `${op}`")
+        }
+    }
+    ParsedFilter { column, ops }
+}
+
+/// Parses a `db_model!`-style `spec: """..."""` block into structured metadata.
+priv fn dm_parse_spec(raw: str) -> ParsedSpec fails { std.meta.Refused } {
+    let c = SpecCursor { src: raw.clone(), pos: 0u64 }
+    let out = ParsedSpec {}
+
+    while !sc_eof(mut c) {
+        let section = sc_parse_ident(mut c)?
+        sc_expect(mut c, ':', ":")?
+        if section == "primary_key" {
+            if out.has_primary_key { fail dm_refuse("", "in `spec`: duplicate `primary_key` section") }
+            out.primary_key = sc_parse_key_expr(mut c)?
+            out.has_primary_key = true
+        } else if section == "write_guards" || section == "tenant" {
+            if out.has_write_guards { fail dm_refuse("", "in `spec`: duplicate `write_guards`/`tenant` section") }
+            out.write_guards = sc_parse_key_expr(mut c)?
+            out.has_write_guards = true
+        } else if section == "created_at" {
+            if !(out.created_at is SpecRole.Unset) { fail dm_refuse("", "in `spec`: duplicate `created_at` section") }
+            out.created_at = sc_parse_role(mut c)?
+        } else if section == "updated_at" {
+            if !(out.updated_at is SpecRole.Unset) { fail dm_refuse("", "in `spec`: duplicate `updated_at` section") }
+            out.updated_at = sc_parse_role(mut c)?
+        } else if section == "version" {
+            if !(out.version is SpecRole.Unset) { fail dm_refuse("", "in `spec`: duplicate `version` section") }
+            out.version = sc_parse_role(mut c)?
+        } else if section == "tiebreaker" {
+            if out.has_tiebreaker { fail dm_refuse("", "in `spec`: duplicate `tiebreaker` section") }
+            out.tiebreaker = sc_parse_key_expr(mut c)?
+            out.has_tiebreaker = true
+        } else if section == "permissions" {
+            if out.has_permissions { fail dm_refuse("", "in `spec`: duplicate `permissions` section") }
+            out.permissions = sc_parse_string_list_brackets(mut c)?
+            out.has_permissions = true
+        } else if section == "foreign_keys" {
+            if out.has_foreign_keys { fail dm_refuse("", "in `spec`: duplicate `foreign_keys` section") }
+            sc_expect(mut c, '{', "{")?
+            while !sc_eat(mut c, '}') {
+                out.foreign_keys.push(sc_parse_fk_entry(mut c)?)
+                let _ = sc_eat(mut c, ',')
+            }
+            out.has_foreign_keys = true
+        } else if section == "unique" {
+            if out.has_uniques { fail dm_refuse("", "in `spec`: duplicate `unique` section") }
+            sc_expect(mut c, '[', "[")?
+            while !sc_eat(mut c, ']') {
+                out.uniques.push(sc_parse_ident_list_parens(mut c)?)
+                let _ = sc_eat(mut c, ',')
+            }
+            out.has_uniques = true
+        } else if section == "indexes" {
+            if out.has_indexes { fail dm_refuse("", "in `spec`: duplicate `indexes` section") }
+            sc_expect(mut c, '[', "[")?
+            while !sc_eat(mut c, ']') {
+                out.indexes.push(sc_parse_index_entry(mut c)?)
+                let _ = sc_eat(mut c, ',')
+            }
+            out.has_indexes = true
+        } else if section == "relations" {
+            if out.has_relations { fail dm_refuse("", "in `spec`: duplicate `relations` section") }
+            sc_expect(mut c, '{', "{")?
+            while !sc_eat(mut c, '}') {
+                out.relations.push(sc_parse_relation_entry(mut c)?)
+                let _ = sc_eat(mut c, ',')
+            }
+            out.has_relations = true
+        } else if section == "filters" {
+            if out.has_filters { fail dm_refuse("", "in `spec`: duplicate `filters` section") }
+            sc_expect(mut c, '{', "{")?
+            while !sc_eat(mut c, '}') {
+                out.filters.push(sc_parse_filter_entry(mut c)?)
+                let _ = sc_eat(mut c, ',')
+            }
+            out.has_filters = true
+        } else if section == "order" {
+            if out.has_order { fail dm_refuse("", "in `spec`: duplicate `order` section") }
+            out.order = sc_parse_ident_list_brackets(mut c)?
+            out.has_order = true
+        } else {
+            fail dm_refuse("", "in `spec`: unknown section `${section}`")
+        }
+        let _ = sc_eat(mut c, ',')
+    }
+    out
+}

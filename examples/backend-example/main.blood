@@ -25,4 +25,5 @@ test "backend_example emits invoice_service sql" {
     let pg_sql = schema_sql(appframe.Dialect.Postgres)
     assert pg_sql.contains("\"id\" uuid")
     assert pg_sql.contains("timestamptz NOT NULL DEFAULT now()")
+    assert pg_sql.contains("GENERATED ALWAYS AS")
 }

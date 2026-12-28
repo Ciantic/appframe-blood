@@ -1,16 +1,23 @@
 namespace example_web_server
 
-@derive(std.Json, Eq, Show, appframe.Model)
-@appframe.Model(table: "todos")
+@derive(std.Json, Eq, Show, appframe.Table)
+@appframe.Model(
+    table: "todos",
+    spec: """
+        primary_key: id
+        filters: {
+            id: [eq, any],
+            title: [eq, neq, like],
+            done: [eq],
+        }
+    """,
+)
 pub struct Todo {
-    @appframe.Model(primary_key: true, auto_increment: "by_default", pg_type: "bigint", sqlite_type: "integer", query_ops: "eq, any")
-    id: i64,
-
-    @appframe.Model(pg_type: "text", sqlite_type: "text", query_ops: "eq, neq, like")
-    title: str,
-
-    @appframe.Model(pg_type: "boolean", sqlite_type: "integer", pg_default: "false", sqlite_default: "0", query_ops: "eq")
-    done: bool,
+    @appframe.Model(auto_increment: .ByDefault)
+    pub id: i64,
+    pub title: str,
+    @appframe.Model(pg_default: "false", sqlite_default: "0")
+    pub done: bool,
 }
 
 @derive(std.Json)
@@ -42,11 +49,11 @@ impl http.Status for TodoError {
 }
 
 /// Transport-agnostic service contract.
-/// `@derive(http.Api, ws_api.WsApi)` generates `TodoService.App`, `TodoService.Client`,
-/// `TodoService.Url`, `TodoService.Route`, and `TodoService.ws_dispatch`,
+/// `@derive(http.Api, ws_api.WsApi)` generates `TodoService.Http.App`, `TodoService.Http.Client`,
+/// `TodoService.Http.Url`, `TodoService.Http.Route`, `TodoService.Http.Routes`, and `TodoService.ws_dispatch`,
 /// keeping the layer itself pure Blood that backs both HTTP REST and WebSocket JSON-RPC 2.0.
 @derive(http.Api, ws_api.WsApi)
-@http.api(summary: "Echo and Todos API")
+@http.Api(description: "Echo and Todos API")
 pub service TodoService {
     @http.get(path: "/")
     @ws_api.ws_op
@@ -358,7 +365,7 @@ priv fn run_ws_conn(move detached: http.DetachedConn) needs { TodoService, std.s
 
 pub layer TodoExchange: http.Exchange needs { TodoService, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let _ = TodoService.Routes.register(mut b, 0u32)?
+        let _ = TodoService.Http.Routes.register(mut b, 0u32)?
         b.add(http.Method.Get, "/ws", WS_ROUTE_ID, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
     }
 
@@ -378,9 +385,9 @@ pub layer TodoExchange: http.Exchange needs { TodoService, std.sys.Net } {
             let _ = try h.headers.set("Sec-WebSocket-Accept", accept)
             return http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(meta.route_id.to_u64()) }
         }
-        let routes_tbl = TodoService.Routes {}
+        let routes_tbl = TodoService.Http.Routes {}
         let at_req = http.At.new(move req, routes_tbl)
-        let res: http.Response = TodoService.handle(mut at_req)
+        let res: http.Response = TodoService.Http.handle(mut at_req)
         req = http.At.into_request(move at_req)
         http.Outcome.Reply(move res)
     }
@@ -421,7 +428,7 @@ test "root greeting" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        let res: http.Response = provide { TodoServiceLive(store), TodoService.App } {
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
             http.call(http.Method.Get, "/")
         }
         assert res.status == 200u16
@@ -433,7 +440,7 @@ test "get echo" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        let res: http.Response = provide { TodoServiceLive(store), TodoService.App } {
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
             http.call(http.Method.Get, "/echo/hello")
         }
         assert res.status == 200u16
@@ -445,7 +452,7 @@ test "todos crud lifecycle via generated http.App" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        provide { TodoServiceLive(store), TodoService.App } {
+        provide { TodoServiceLive(store), TodoService.Http.App } {
             let empty_res = http.call(http.Method.Get, "/todos")
             assert empty_res.status == 200u16
             assert std.bytes.to_str(empty_res.body.as_bytes())? == "[]"
@@ -587,4 +594,25 @@ test "websocket json-rpc 2.0 error codes and frame round-trip" {
             }
         }
     }
+}
+
+test "todo generated companion CRUD types" {
+    assert Todo.Column.all().len() == 3u64
+    assert Todo.Column.sql_name(Todo.Column.Title) == "title"
+    assert Todo.Column.from_name("done") == .Some(Todo.Column.Done)
+
+    let ins = Todo.Insert { title: "Ship Blood" }
+    assert ins.id is .None
+    assert ins.done is .None
+    let ins_rt = std.json.decode<Todo.Insert>(std.json.encode<Todo.Insert>(ins))?
+    assert ins_rt == ins
+
+    let patch = std.json.decode<Todo.Patch>("{\"id\":1,\"done\":true}")?
+    assert patch.title is std.FieldPatch.Unchanged
+    assert patch.done == std.FieldPatch.Set { value: true }
+
+    let key = Todo.Key { id: 1i64 }
+    let del = Todo.Delete { id: 1i64 }
+    assert std.json.decode<Todo.Key>(std.json.encode<Todo.Key>(key))? == key
+    assert std.json.decode<Todo.Delete>(std.json.encode<Todo.Delete>(del))? == del
 }
