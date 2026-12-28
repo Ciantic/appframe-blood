@@ -1,0 +1,237 @@
+namespace appframe
+
+/// Introspected column metadata from a live database.
+@derive(Eq, Show)
+pub struct LiveColumn {
+    pub name: str,
+    pub sql_type: str,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+/// Introspected foreign key metadata from a live database.
+@derive(Eq, Show)
+pub struct LiveForeignKey {
+    pub columns: Vec<str>,
+    pub target_table: str,
+    pub target_columns: Vec<str>,
+}
+
+/// Introspected index metadata from a live database.
+@derive(Eq, Show)
+pub struct LiveIndex {
+    pub name: str,
+    pub columns: Vec<str>,
+}
+
+/// Introspected table metadata from a live database.
+@derive(Eq, Show)
+pub struct LiveTable {
+    pub name: str,
+    pub columns: Vec<LiveColumn> = [],
+    pub foreign_keys: Vec<LiveForeignKey> = [],
+    pub indexes: Vec<LiveIndex> = [],
+}
+
+/// Introspected snapshot of a live database schema.
+@derive(Eq, Show)
+pub struct LiveSchema {
+    pub tables: Vec<LiveTable> = [],
+    pub views: Vec<str> = [],
+}
+
+/// Difference reported when comparing declared `ModelMeta` against a [[LiveSchema]].
+@derive(Eq, Show)
+pub enum SchemaDrift {
+    MissingTable { table: str },
+    MissingView { view: str },
+    MissingColumn { table: str, column: str },
+    TypeMismatch { table: str, column: str, expected: str, actual: str },
+    NullabilityMismatch { table: str, column: str, expected_nullable: bool, actual_nullable: bool },
+    PrimaryKeyMismatch { table: str, expected: Vec<str>, actual: Vec<str> },
+    MissingForeignKey { table: str, columns: Vec<str>, target_table: str },
+    MissingIndex { table: str, name: str },
+}
+
+priv fn eq_ascii_icase(a: str, b: str) -> bool {
+    let ta: str = a.trim()
+    let tb: str = b.trim()
+    if ta.len != tb.len { return false }
+    let i: u64 = 0u64
+    while i < ta.len {
+        let ba: u8 = ta.byte(i)
+        let bb: u8 = tb.byte(i)
+        let la: u8 = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb: u8 = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn str_sets_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found: bool = false
+        for y in b {
+            if x == y { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn find_live_table(live: LiveSchema, table_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < live.tables.len() {
+        if live.tables[i].name == table_name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_live_column(tbl: LiveTable, col_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tbl.columns.len() {
+        if tbl.columns[i].name == col_name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn live_has_fk(tbl: LiveTable, fk: ForeignKeyMeta) -> bool {
+    let exp_local: Vec<str> = if fk.scope.is_empty() {
+        [fk.column.clone()]
+    } else {
+        [fk.scope.clone(), fk.column.clone()]
+    }
+    let exp_target: Vec<str> = if fk.scope.is_empty() {
+        [fk.target_column.clone()]
+    } else {
+        [fk.scope.clone(), fk.target_column.clone()]
+    }
+    for lfk in tbl.foreign_keys {
+        if lfk.target_table == fk.target_table
+            && str_sets_equal(lfk.columns.view_of(), exp_local.view_of())
+            && str_sets_equal(lfk.target_columns.view_of(), exp_target.view_of())
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn live_has_index(tbl: LiveTable, idx_name: str) -> bool {
+    for lidx in tbl.indexes {
+        if lidx.name == idx_name { return true }
+    }
+    false
+}
+
+/// Compares declared `models` against an introspected [[LiveSchema]] for `dialect`.
+/// Returns an empty `Vec` when the live schema satisfies all declared tables, views, columns,
+/// primary keys, foreign keys, and indexes.
+pub fn verify_schema(models: [ModelMeta], live: LiveSchema, dialect: Dialect) -> Vec<SchemaDrift> {
+    let drifts: Vec<SchemaDrift> = []
+    for m in models {
+        match m.kind {
+            ModelKind.Table { name } => {
+                let .Some(ti) = find_live_table(live, name) else {
+                    drifts.push(SchemaDrift.MissingTable { table: name.clone() })
+                    continue
+                }
+                let lt: LiveTable = live.tables[ti]
+
+                let expected_pk: Vec<str> = ddl_pk_columns(m)
+                let actual_pk: Vec<str> = []
+                for lc in lt.columns {
+                    if lc.primary_key { actual_pk.push(lc.name.clone()) }
+                }
+
+                for c in m.columns {
+                    let .Some(ci) = find_live_column(lt, c.name) else {
+                        drifts.push(SchemaDrift.MissingColumn {
+                            table: name.clone(),
+                            column: c.name.clone(),
+                        })
+                        continue
+                    }
+                    let lc: LiveColumn = lt.columns[ci]
+                    let expected_type: str = match dialect {
+                        Dialect.Sqlite => c.sqlite_type,
+                        Dialect.Postgres => c.pg_type,
+                    }
+                    if !eq_ascii_icase(expected_type, lc.sql_type) {
+                        drifts.push(SchemaDrift.TypeMismatch {
+                            table: name.clone(),
+                            column: c.name.clone(),
+                            expected: expected_type.clone(),
+                            actual: lc.sql_type.clone(),
+                        })
+                    }
+                    if c.nullable != lc.nullable {
+                        drifts.push(SchemaDrift.NullabilityMismatch {
+                            table: name.clone(),
+                            column: c.name.clone(),
+                            expected_nullable: c.nullable,
+                            actual_nullable: lc.nullable,
+                        })
+                    }
+                }
+
+                if !str_sets_equal(expected_pk.view_of(), actual_pk.view_of()) {
+                    drifts.push(SchemaDrift.PrimaryKeyMismatch {
+                        table: name.clone(),
+                        expected: expected_pk,
+                        actual: actual_pk,
+                    })
+                }
+
+                for fk in m.foreign_keys {
+                    if !live_has_fk(lt, fk) {
+                        let cols: Vec<str> = if fk.scope.is_empty() {
+                            [fk.column.clone()]
+                        } else {
+                            [fk.scope.clone(), fk.column.clone()]
+                        }
+                        drifts.push(SchemaDrift.MissingForeignKey {
+                            table: name.clone(),
+                            columns: cols,
+                            target_table: fk.target_table.clone(),
+                        })
+                    }
+                }
+
+                for idx in m.indexes {
+                    let idx_name: str = ddl_resolve_index_name(name, idx)
+                    if !live_has_index(lt, idx_name) {
+                        drifts.push(SchemaDrift.MissingIndex {
+                            table: name.clone(),
+                            name: idx_name,
+                        })
+                    }
+                }
+            },
+            ModelKind.View { name, .. } => {
+                let found: bool = false
+                for v in live.views {
+                    if v == name { found = true }
+                }
+                if !found {
+                    drifts.push(SchemaDrift.MissingView { view: name.clone() })
+                }
+            },
+            ModelKind.Subquery { .. } => (),
+            ModelKind.Fragment => (),
+        }
+    }
+    drifts
+}
+
+pub fn ServiceSchema.verify(s: ServiceSchema, live: LiveSchema, dialect: Dialect) -> Vec<SchemaDrift> {
+    verify_schema(s.models.view_of(), live, dialect)
+}
+
+pub fn DatabaseSchema.verify(d: DatabaseSchema, live: LiveSchema, dialect: Dialect) -> Vec<SchemaDrift> {
+    verify_schema(d.models.view_of(), live, dialect)
+}

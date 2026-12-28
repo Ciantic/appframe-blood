@@ -119,3 +119,22 @@ test "todo generated companion CRUD types" {
     assert std.json.decode<Todo.Key>(std.json.encode<Todo.Key>(key))? == key
     assert std.json.decode<Todo.Delete>(std.json.encode<Todo.Delete>(del))? == del
 }
+
+test "sqlite live schema introspection verifies todo schema and detects drift" {
+    provide { std.sys.MemFs } {
+        let db: bsqlite.Database = open_todo_db()?
+        defer bsqlite.Database.close(move db)
+
+        let live: appframe.LiveSchema = introspect_sqlite(mut db)?
+        let drifts: Vec<appframe.SchemaDrift> = todo_schema().verify(live, appframe.Dialect.Sqlite)
+        assert drifts.is_empty()
+
+        // Drop and recreate with wrong column type to confirm drift detection.
+        let _ = db.exec("DROP TABLE todos; CREATE TABLE todos (id INTEGER PRIMARY KEY, title INTEGER NOT NULL);")?
+        let drifted_live: appframe.LiveSchema = introspect_sqlite(mut db)?
+        let found_drifts: Vec<appframe.SchemaDrift> = todo_schema().verify(drifted_live, appframe.Dialect.Sqlite)
+        assert found_drifts.len() == 2u64
+        assert found_drifts[0] is appframe.SchemaDrift.TypeMismatch { column: "title", .. }
+        assert found_drifts[1] is appframe.SchemaDrift.MissingColumn { column: "done", .. }
+    }
+}

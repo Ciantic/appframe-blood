@@ -1,15 +1,30 @@
 namespace appframe
 
-/// Errors reported by [[ServiceSchema.validate]].
+/// Source kind of a service schema fragment.
+@derive(Eq, Show)
+pub enum SchemaSource {
+    Generated,
+    Handwritten { postgres: str, sqlite: str },
+    Combined,
+}
+
+/// Errors reported by [[ServiceSchema.validate]], [[DatabaseSchema.combine]], and `generate_ddl`.
 @derive(Eq, Show)
 pub enum SchemaError {
     DuplicateTable { name: str },
     DuplicateColumn { model: str, column: str },
+    DuplicateIndex { name: str },
+    DuplicateService { name: str },
+    MissingDependency { service: str, dependency: str },
+    CyclicDependency { service: str },
     MissingLocalColumn { model: str, column: str },
     MissingFkTable { model: str, column: str, target_table: str },
     MissingFkColumn { model: str, column: str, target_table: str, target_column: str },
     MissingRelationTarget { model: str, relation: str, target: str },
     MissingSubqueryDep { subquery: str, table: str },
+    HandwrittenSchema { name: str },
+    InvalidIdentifier { name: str, reason: str },
+    InvalidAutoIncrement { table: str, column: str },
 }
 
 /// Collection of schema models belonging to one service.
@@ -19,6 +34,7 @@ pub struct ServiceSchema {
     pub models: Vec<ModelMeta> = [],
     pub dependencies: Vec<str> = [],
     pub subquery_deps: Vec<(str, str)> = [],
+    pub source: SchemaSource = SchemaSource.Generated,
 }
 
 pub fn ServiceSchema.new(name: str) -> ServiceSchema {
@@ -27,6 +43,30 @@ pub fn ServiceSchema.new(name: str) -> ServiceSchema {
         models: [],
         dependencies: [],
         subquery_deps: [],
+        source: SchemaSource.Generated,
+    }
+}
+
+pub fn ServiceSchema.handwritten(name: str, postgres: str, sqlite: str) -> ServiceSchema {
+    ServiceSchema {
+        name: name.clone(),
+        models: [],
+        dependencies: [],
+        subquery_deps: [],
+        source: SchemaSource.Handwritten {
+            postgres: postgres.clone(),
+            sqlite: sqlite.clone(),
+        },
+    }
+}
+
+pub fn ServiceSchema.with_source(move s: ServiceSchema, move source: SchemaSource) -> ServiceSchema {
+    ServiceSchema {
+        name: move s.name,
+        models: move s.models,
+        dependencies: move s.dependencies,
+        subquery_deps: move s.subquery_deps,
+        source,
     }
 }
 
@@ -38,6 +78,7 @@ pub fn ServiceSchema.add_model(move s: ServiceSchema, move model: ModelMeta) -> 
         models,
         dependencies: move s.dependencies,
         subquery_deps: move s.subquery_deps,
+        source: move s.source,
     }
 }
 
@@ -49,6 +90,7 @@ pub fn ServiceSchema.add_dependency(move s: ServiceSchema, dep: str) -> ServiceS
         models: move s.models,
         dependencies,
         subquery_deps: move s.subquery_deps,
+        source: move s.source,
     }
 }
 
@@ -60,7 +102,24 @@ pub fn ServiceSchema.add_subquery_dep(move s: ServiceSchema, subquery: str, tabl
         models: move s.models,
         dependencies: move s.dependencies,
         subquery_deps,
+        source: move s.source,
     }
+}
+
+pub fn ServiceSchema.has_model(s: ServiceSchema, model_name: str) -> bool {
+    for m in s.models {
+        if m.model_name == model_name { return true }
+    }
+    false
+}
+
+pub fn ServiceSchema.has_table(s: ServiceSchema, table_name: str) -> bool {
+    for m in s.models {
+        if m.kind is ModelKind.Table { name } {
+            if name == table_name { return true }
+        }
+    }
+    false
 }
 
 priv fn model_has_column(m: ModelMeta, col: str) -> bool {
@@ -90,34 +149,44 @@ priv fn find_model_index(models: [ModelMeta], name: str) -> Option<u64> {
     .None
 }
 
-/// Validates table/column uniqueness, foreign key targets, unique/index/tiebreaker columns,
-/// relation targets and keys, and subquery deps.
-///
-/// Foreign keys targeting tables declared in external service dependencies (`external_tables`)
-/// are accepted without error.
-pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fails { SchemaError } {
+priv fn str_vec_contains(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn validate_models(
+    models: [ModelMeta],
+    subquery_deps: [(str, str)],
+    external_tables: [str],
+) fails { SchemaError } {
     let seen_tables: Vec<str> = []
-    for m in s.models {
+    let seen_indexes: Vec<str> = []
+    for m in models {
         if m.kind is ModelKind.Table { name } {
-            for t in seen_tables {
-                if t == name {
-                    fail SchemaError.DuplicateTable { name: name.clone() }
-                }
+            if str_vec_contains(seen_tables.view_of(), name) {
+                fail SchemaError.DuplicateTable { name: name.clone() }
             }
             seen_tables.push(name.clone())
+            for idx in m.indexes {
+                let idx_name: str = ddl_resolve_index_name(name, idx)
+                if str_vec_contains(seen_indexes.view_of(), idx_name) {
+                    fail SchemaError.DuplicateIndex { name: idx_name }
+                }
+                seen_indexes.push(move idx_name)
+            }
         }
         let seen_cols: Vec<str> = []
         for c in m.columns {
-            for prev in seen_cols {
-                if prev == c.name {
-                    fail SchemaError.DuplicateColumn { model: m.model_name.clone(), column: c.name.clone() }
-                }
+            if str_vec_contains(seen_cols.view_of(), c.name) {
+                fail SchemaError.DuplicateColumn { model: m.model_name.clone(), column: c.name.clone() }
             }
             seen_cols.push(c.name.clone())
         }
     }
 
-    for m in s.models {
+    for m in models {
         for u in m.uniques {
             for col in u.columns {
                 if !model_has_column(m, col) {
@@ -144,19 +213,15 @@ pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fai
             if !fk.scope.is_empty() && !model_has_column(m, fk.scope) {
                 fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: fk.scope.clone() }
             }
-            let is_external: bool = false
-            for ext in external_tables {
-                if ext == fk.target_table { is_external = true }
-            }
-            if !is_external {
-                let .Some(ti) = find_table_index(s.models.view_of(), fk.target_table) else {
+            if !str_vec_contains(external_tables, fk.target_table) {
+                let .Some(ti) = find_table_index(models, fk.target_table) else {
                     fail SchemaError.MissingFkTable {
                         model: m.model_name.clone(),
                         column: fk.column.clone(),
                         target_table: fk.target_table.clone(),
                     }
                 }
-                if !model_has_column(s.models[ti], fk.target_column) {
+                if !model_has_column(models[ti], fk.target_column) {
                     fail SchemaError.MissingFkColumn {
                         model: m.model_name.clone(),
                         column: fk.column.clone(),
@@ -164,7 +229,7 @@ pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fai
                         target_column: fk.target_column.clone(),
                     }
                 }
-                if !fk.scope.is_empty() && !model_has_column(s.models[ti], fk.scope) {
+                if !fk.scope.is_empty() && !model_has_column(models[ti], fk.scope) {
                     fail SchemaError.MissingFkColumn {
                         model: m.model_name.clone(),
                         column: fk.scope.clone(),
@@ -180,7 +245,7 @@ pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fai
                     fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: col.clone() }
                 }
             }
-            let .Some(rmi) = find_model_index(s.models.view_of(), rel.target) else {
+            let .Some(rmi) = find_model_index(models, rel.target) else {
                 fail SchemaError.MissingRelationTarget {
                     model: m.model_name.clone(),
                     relation: rel.name.clone(),
@@ -188,16 +253,141 @@ pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fai
                 }
             }
             for tcol in rel.target_keys {
-                if !model_has_column(s.models[rmi], tcol) {
+                if !model_has_column(models[rmi], tcol) {
                     fail SchemaError.MissingLocalColumn { model: rel.target.clone(), column: tcol.clone() }
                 }
             }
         }
     }
 
-    for (sq, tbl) in s.subquery_deps {
-        if find_table_index(s.models.view_of(), tbl) is .None {
+    for (sq, tbl) in subquery_deps {
+        if find_table_index(models, tbl) is .None {
             fail SchemaError.MissingSubqueryDep { subquery: sq.clone(), table: tbl.clone() }
         }
+    }
+}
+
+/// Validates table/column/index uniqueness, foreign key targets, unique/index/tiebreaker columns,
+/// relation targets and keys, and subquery deps.
+///
+/// Foreign keys targeting tables declared in external service dependencies (`external_tables`)
+/// are accepted without error.
+pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fails { SchemaError } {
+    validate_models(s.models.view_of(), s.subquery_deps.view_of(), external_tables)?
+}
+
+/// Composed database schema combining multiple [[ServiceSchema]] fragments in dependency order.
+@derive(Eq, Show)
+pub struct DatabaseSchema {
+    pub schemas: Vec<ServiceSchema> = [],
+    pub models: Vec<ModelMeta> = [],
+    pub subquery_deps: Vec<(str, str)> = [],
+}
+
+priv fn find_service_index(schemas: [ServiceSchema], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < schemas.len() {
+        if schemas[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn topo_visit(
+    idx: u64,
+    parts: [ServiceSchema],
+    mut state: Vec<u8>,
+    mut order: Vec<u64>,
+) fails { SchemaError } {
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    if state[idx] == 2u8 { return }
+    if state[idx] == 1u8 {
+        fail SchemaError.CyclicDependency { service: parts[idx].name.clone() }
+    }
+    state[idx] = 1u8
+    for dep in parts[idx].dependencies {
+        let .Some(di) = find_service_index(parts, dep) else {
+            fail SchemaError.MissingDependency {
+                service: parts[idx].name.clone(),
+                dependency: dep.clone(),
+            }
+        }
+        topo_visit(di, parts, mut state, mut order)?
+    }
+    state[idx] = 2u8
+    order.push(idx)
+}
+
+/// Combines multiple service schemas into a validated [[DatabaseSchema]] ordered so
+/// dependencies precede dependents.
+pub fn DatabaseSchema.combine(
+    move parts: Vec<ServiceSchema>,
+    external_tables: [str] = [],
+) -> DatabaseSchema fails { SchemaError } {
+    let seen_services: Vec<str> = []
+    for s in parts {
+        if str_vec_contains(seen_services.view_of(), s.name) {
+            fail SchemaError.DuplicateService { name: s.name.clone() }
+        }
+        seen_services.push(s.name.clone())
+    }
+
+    let n: u64 = parts.len()
+    let state: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        state.push(0u8)
+        i = i + 1u64
+    }
+
+    let order: Vec<u64> = []
+    let j: u64 = 0u64
+    while j < n {
+        if state[j] == 0u8 {
+            topo_visit(j, parts.view_of(), mut state, mut order)?
+        }
+        j = j + 1u64
+    }
+
+    let ordered_schemas: Vec<ServiceSchema> = []
+    let all_models: Vec<ModelMeta> = []
+    let all_sq_deps: Vec<(str, str)> = []
+    for idx in order {
+        let s: ServiceSchema = parts[idx].clone()
+        for m in s.models {
+            all_models.push(m.clone())
+        }
+        for sq in s.subquery_deps {
+            all_sq_deps.push(sq.clone())
+        }
+        ordered_schemas.push(move s)
+    }
+
+    validate_models(all_models.view_of(), all_sq_deps.view_of(), external_tables)?
+
+    DatabaseSchema {
+        schemas: ordered_schemas,
+        models: all_models,
+        subquery_deps: all_sq_deps,
+    }
+}
+
+pub fn DatabaseSchema.has_service(d: DatabaseSchema, service_name: str) -> bool {
+    find_service_index(d.schemas.view_of(), service_name) is .Some(_)
+}
+
+pub fn DatabaseSchema.has_model(d: DatabaseSchema, model_name: str) -> bool {
+    find_model_index(d.models.view_of(), model_name) is .Some(_)
+}
+
+pub fn DatabaseSchema.has_table(d: DatabaseSchema, table_name: str) -> bool {
+    find_table_index(d.models.view_of(), table_name) is .Some(_)
+}
+
+pub fn DatabaseSchema.service(d: DatabaseSchema, service_name: str) -> Option<ServiceSchema> {
+    if find_service_index(d.schemas.view_of(), service_name) is .Some(i) {
+        .Some(d.schemas[i].clone())
+    } else {
+        .None
     }
 }

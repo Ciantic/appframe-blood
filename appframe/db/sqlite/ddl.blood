@@ -1,66 +1,183 @@
 /// SQLite DDL generator for `appframe` schema metadata.
 namespace appframe
 
-/// Renders SQLite DDL (`CREATE TABLE` + `CREATE INDEX`, or `CREATE VIEW`) for `m`.
-/// Subqueries and fragments produce an empty string.
-pub fn ddl_sqlite_model(m: ModelMeta) -> str {
-    match m.kind {
-        ModelKind.Table { name } => {
-            let pk_cols: Vec<str> = ddl_pk_columns(m)
-            let single_pk: bool = pk_cols.len() == 1u64
-            let out: str = "CREATE TABLE \"${name}\" (\n"
-            let first: bool = true
-            let emitted_inline_pk: bool = false
-            for c in m.columns {
-                if !first { out.push(",\n") }
-                first = false
-                out.push("    \"${c.name}\" ${c.sqlite_type}")
-                let is_virt: bool = !c.virtual_sqlite.is_empty()
-                let inline_pk: bool = single_pk && c.primary_key && c.auto_increment != AutoIncrement.None
-                if is_virt {
-                    out.push(" GENERATED ALWAYS AS (${c.virtual_sqlite}) VIRTUAL")
-                } else if inline_pk {
-                    out.push(" PRIMARY KEY")
-                    emitted_inline_pk = true
-                }
-                if !c.nullable && !inline_pk {
-                    out.push(" NOT NULL")
-                }
-                if c.unique && !c.primary_key {
-                    out.push(" UNIQUE")
-                }
-                if !is_virt && !c.sqlite_default.is_empty() {
-                    out.push(" DEFAULT ${c.sqlite_default}")
-                }
-            }
-            if !pk_cols.is_empty() && !emitted_inline_pk {
-                out.push(",\n    PRIMARY KEY (${ddl_join_quoted(pk_cols.view_of())})")
-            }
-            ddl_append_uniques(mut out, m)
-            ddl_append_foreign_keys(mut out, m)
-            out.push("\n);")
-            ddl_append_indexes(mut out, name, m)
-            if !m.sqlite_triggers.is_empty() {
-                out.push("\n")
-                out.push(m.sqlite_triggers)
-            }
-            out
-        },
-        ModelKind.View { name, postgres: _, sqlite } => "CREATE VIEW \"${name}\" AS\n${sqlite};",
-        ModelKind.Subquery { .. } => "",
-        ModelKind.Fragment => "",
+priv fn sqlite_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        let la: u8 = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb: u8 = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+        i = i + 1u64
     }
+    true
 }
 
-/// Renders SQLite DDL for all tables and views in `s`.
-pub fn ddl_sqlite_schema(s: ServiceSchema) -> str {
+priv fn sqlite_create_table_sql(name: str, m: ModelMeta) -> str {
+    let pk_cols: Vec<str> = ddl_pk_columns(m)
+    let single_pk: bool = pk_cols.len() == 1u64
+    let out: str = "CREATE TABLE ${ddl_quote_ident(name)} (\n"
+    let first: bool = true
+    let emitted_inline_pk: bool = false
+    for c in m.columns {
+        if !first { out.push(",\n") }
+        first = false
+        out.push("    ${ddl_quote_ident(c.name)} ${c.sqlite_type}")
+        let is_virt: bool = !c.virtual_sqlite.is_empty()
+        let inline_pk: bool = single_pk && c.primary_key && c.auto_increment != AutoIncrement.None
+        if is_virt {
+            out.push(" GENERATED ALWAYS AS (${c.virtual_sqlite}) VIRTUAL")
+        } else if inline_pk {
+            out.push(" PRIMARY KEY")
+            emitted_inline_pk = true
+        }
+        if !c.nullable && !inline_pk {
+            out.push(" NOT NULL")
+        }
+        if c.unique && !c.primary_key {
+            out.push(" UNIQUE")
+        }
+        if !is_virt && !c.sqlite_default.is_empty() {
+            out.push(" DEFAULT ${c.sqlite_default}")
+        }
+    }
+    if !pk_cols.is_empty() && !emitted_inline_pk {
+        out.push(",\n    PRIMARY KEY (${ddl_join_quoted(pk_cols.view_of())})")
+    }
+    ddl_append_uniques(mut out, m)
+    ddl_append_foreign_keys(mut out, m)
+    out.push("\n);")
+    out
+}
+
+priv fn sqlite_index_statements(table_name: str, m: ModelMeta) -> Vec<str> {
+    let stmts: Vec<str> = []
+    for idx in m.indexes {
+        let idx_name: str = ddl_resolve_index_name(table_name, idx)
+        stmts.push("CREATE INDEX ${ddl_quote_ident(idx_name)} ON ${ddl_quote_ident(table_name)} (${ddl_join_quoted(idx.columns.view_of())});")
+    }
+    stmts
+}
+
+priv fn sqlite_join_sections(sections: [str]) -> str {
     let out: str = ""
-    for m in s.models {
-        let part: str = ddl_sqlite_model(m)
+    for part in sections {
         if !part.is_empty() {
             if !out.is_empty() { out.push("\n\n") }
             out.push(part)
         }
     }
     out
+}
+
+priv fn sqlite_render_models(models: [ModelMeta]) -> str {
+    let tables: Vec<str> = []
+    let idxs: Vec<str> = []
+    let views_and_triggers: Vec<str> = []
+
+    for m in models {
+        match m.kind {
+            ModelKind.Table { name } => {
+                tables.push(sqlite_create_table_sql(name, m))
+                for idx in move sqlite_index_statements(name, m) {
+                    idxs.push(move idx)
+                }
+                if !m.sqlite_triggers.is_empty() {
+                    views_and_triggers.push(m.sqlite_triggers.clone())
+                }
+            },
+            ModelKind.View { name, postgres: _, sqlite } => {
+                views_and_triggers.push("CREATE VIEW ${ddl_quote_ident(name)} AS\n${sqlite};")
+            },
+            ModelKind.Subquery { .. } => (),
+            ModelKind.Fragment => (),
+        }
+    }
+
+    let all: Vec<str> = []
+    for s in move tables { all.push(move s) }
+    for s in move idxs { all.push(move s) }
+    for s in move views_and_triggers { all.push(move s) }
+    sqlite_join_sections(all.view_of())
+}
+
+/// Renders SQLite DDL (`CREATE TABLE` + `CREATE INDEX` + triggers, or `CREATE VIEW`) for `m`.
+/// Subqueries and fragments produce an empty string.
+pub fn ddl_sqlite_model(m: ModelMeta) -> str {
+    match m.kind {
+        ModelKind.Table { name } => {
+            let parts: Vec<str> = [sqlite_create_table_sql(name, m)]
+            for idx in move sqlite_index_statements(name, m) { parts.push(move idx) }
+            if !m.sqlite_triggers.is_empty() {
+                parts.push(m.sqlite_triggers.clone())
+            }
+            sqlite_join_sections(parts.view_of())
+        },
+        ModelKind.View { name, postgres: _, sqlite } => "CREATE VIEW ${ddl_quote_ident(name)} AS\n${sqlite};",
+        ModelKind.Subquery { .. } => "",
+        ModelKind.Fragment => "",
+    }
+}
+
+/// Renders SQLite DDL for all tables, indexes, views, and triggers in `s`.
+pub fn ddl_sqlite_schema(s: ServiceSchema) -> str {
+    sqlite_render_models(s.models.view_of())
+}
+
+/// Validates `models` against `known_tables` and SQLite `auto_increment` rules, then renders DDL.
+pub fn ddl_sqlite_generate(models: [ModelMeta], known_tables: [str]) -> str fails { SchemaError } {
+    let seen_tables: Vec<str> = []
+    let seen_indexes: Vec<str> = []
+    for m in models {
+        match m.kind {
+            ModelKind.Table { name } => {
+                for prev in seen_tables {
+                    if prev == name {
+                        fail SchemaError.DuplicateTable { name: name.clone() }
+                    }
+                }
+                seen_tables.push(name.clone())
+                let pk_cols: Vec<str> = ddl_pk_columns(m)
+                let single_pk: bool = pk_cols.len() == 1u64
+                for c in m.columns {
+                    if c.auto_increment != AutoIncrement.None {
+                        if !(single_pk && c.primary_key && sqlite_eq_ignore_case(c.sqlite_type.trim(), "integer")) {
+                            fail SchemaError.InvalidAutoIncrement {
+                                table: name.clone(),
+                                column: c.name.clone(),
+                            }
+                        }
+                    }
+                }
+                for fk in m.foreign_keys {
+                    let found: bool = false
+                    for k in known_tables {
+                        if k == fk.target_table { found = true }
+                    }
+                    if !found {
+                        fail SchemaError.MissingFkTable {
+                            model: m.model_name.clone(),
+                            column: fk.column.clone(),
+                            target_table: fk.target_table.clone(),
+                        }
+                    }
+                }
+                for idx in m.indexes {
+                    let idx_name: str = ddl_resolve_index_name(name, idx)
+                    for prev_i in seen_indexes {
+                        if prev_i == idx_name {
+                            fail SchemaError.DuplicateIndex { name: idx_name }
+                        }
+                    }
+                    seen_indexes.push(move idx_name)
+                }
+            },
+            ModelKind.View { .. } => (),
+            ModelKind.Subquery { .. } => (),
+            ModelKind.Fragment => (),
+        }
+    }
+    sqlite_render_models(models)
 }

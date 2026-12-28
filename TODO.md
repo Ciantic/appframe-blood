@@ -27,9 +27,10 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
   - [ ] Typed query / insert / patch / merge / delete builders
 
 ## Service schemas and database composition
-- [ ] Define service schemas as collections of tables, subqueries (with declared table dependencies), views, etc. to build the full schema for a service
-- [ ] Compose multiple service schemas onto one database/pool while scoping each service operation's handle to its own schema
-- [ ] Generate DDL (`CREATE TABLE`, indexes, constraints, triggers) and verify model metadata against the live database schema
+- [x] Define service schemas (`ServiceSchema`, `SchemaSource`) as collections of tables, subqueries (with declared table dependencies), views, etc. to build the full schema for a service
+- [x] Compose multiple service schemas (`DatabaseSchema.combine`) with topological dependency ordering and cross-service validation
+- [ ] Bind composed schemas to a database/pool handle scoped per service (`Database<D>` / `DbFor<S>`)
+- [x] Generate validated DDL (`CREATE TABLE`, named constraints, deferred Postgres `ALTER TABLE ... FOREIGN KEY`, indexes, views, triggers) and verify model metadata against live schema snapshots (`verify_schema` + SQLite `introspect_sqlite`; Postgres live introspection still to do)
 
 ## Architecture
 - [ ] Keep an acyclic DAG separating pure-data schema/query descriptors, DB execution, API routing, and transports (`http`, `ws_api`), with DB ↔ API glue in its own layer
