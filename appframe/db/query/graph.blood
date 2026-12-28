@@ -1,0 +1,85 @@
+namespace appframe
+
+/// Implemented on each generated column enum. The codec uses the non-null field type
+/// for scalar operands and join keys, and the element type for array operators.
+pub trait Queryable {
+    fn query_meta() -> ModelMeta
+    fn model_name() -> str
+    fn column_name(c: Self) -> str
+    fn accepts(column: str, json: [u8], element: bool) -> bool
+}
+
+pub fn accepts_json<T: std.Json>(json: [u8]) -> bool {
+    (try std.json.decode_bytes<T>(json)).is_ok()
+}
+
+priv struct QuerySource {
+    priv meta: ModelMeta,
+    priv validate: fn(str, [u8], bool) -> bool,
+}
+
+/// Register the root and every model the endpoint permits as an include target.
+/// A relation must also be declared includable on the source model.
+pub struct QueryGraph {
+    priv sources: Vec<QuerySource> = [],
+}
+
+pub fn QueryGraph.new() -> QueryGraph { QueryGraph {} }
+
+pub fn QueryGraph.add<C: Queryable>(move graph: QueryGraph) -> QueryGraph {
+    graph.sources.push(QuerySource {
+        meta: Queryable.query_meta<C>(),
+        validate: { (name: str, json: [u8], element: bool) -> bool => Queryable.accepts<C>(name, json, element) },
+    })
+    graph
+}
+
+pub struct RelationKey<C> {
+    priv name: str,
+}
+
+pub fn relation_key<C>(name: str) -> RelationKey<C> {
+    RelationKey<C> { name: name.clone() }
+}
+
+/// A checked edge, with the source and destination column types kept through composition.
+pub struct Relation<C, D> {
+    priv meta: RelationMeta,
+}
+
+priv fn source_index(graph: QueryGraph, model: str, path: str) -> u64 fails { QueryError } {
+    let found: Option<u64> = .None
+    for i in 0u64..graph.sources.len() {
+        if graph.sources[i].meta.model_name != model { continue }
+        if found.is_some() { fail query_error(path, "ambiguous model ${model}") }
+        found = .Some(i)
+    }
+    found ?? fail query_error(path, "unregistered model ${model}")
+}
+
+priv fn resolve_edge(graph: QueryGraph, src: ModelMeta, name: str, path: str) -> (RelationMeta, u64) fails { QueryError } {
+    for edge in src.relations {
+        if edge.name != name || !edge.includable { continue }
+        let target = source_index(graph, edge.target, path)?
+        if edge.local_keys.is_empty() || edge.local_keys.len() != edge.target_keys.len() {
+            fail query_error(path, "invalid relation keys")
+        }
+        for i in 0u64..edge.local_keys.len() {
+            if !model_has_column(src, edge.local_keys[i]) || !model_has_column(graph.sources[target].meta, edge.target_keys[i]) {
+                fail query_error(path, "unknown relation key")
+            }
+        }
+        return (edge.clone(), target)
+    }
+    fail query_error(path, "unknown or unavailable relation")
+}
+
+pub fn QueryGraph.relation<C: Queryable, D: Queryable>(
+    graph: QueryGraph, key: RelationKey<C>,
+) -> Relation<C, D> fails { QueryError } {
+    let name = key.name
+    let source = source_index(graph, Queryable.model_name<C>(), name)?
+    let (meta, _) = resolve_edge(graph, graph.sources[source].meta, name, name)?
+    if meta.target != Queryable.model_name<D>() { fail query_error(name, "wrong target model") }
+    Relation<C, D> { meta }
+}

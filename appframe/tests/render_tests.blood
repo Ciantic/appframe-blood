@@ -1,0 +1,154 @@
+namespace appframe
+
+test "SQL render preserves grouping, binds in order and appends missing primary keys" {
+    let q = parse_query<TestSearch.Column>(r#"{
+        "select":["title","id"], "filters":{"id__between":[2,9],"or":[{"title":null},{"id__any":[4,8]}]},
+        "limit":2,"offset":1
+    }"#)?
+    let pg = q.render(.Postgres)?
+    assert pg.sql == r#"SELECT "title", "id" FROM "test_search" WHERE "id" BETWEEN $1 AND $2 AND ("title" IS NULL OR "id" = ANY($3)) ORDER BY "id" ASC LIMIT $4 OFFSET $5"#
+    assert pg.params.len() == 5
+    assert pg.params[2].sql_type == "integer[]" && pg.params[2].value.encode() == "[4,8]"
+    assert pg.params[4].value.as_i64() == .Some(1)
+    let sqlite = q.render(.Sqlite)?
+    assert sqlite.sql == r#"SELECT "title", "id" FROM "test_search" WHERE "id" BETWEEN ? AND ? AND ("title" IS NULL OR "id" IN (?, ?)) ORDER BY "id" ASC LIMIT ? OFFSET ?"#
+    assert sqlite.params.len() == 6 && sqlite.params[3].value.as_i64() == .Some(8)
+}
+
+test "render checks the typed builder even when no JSON parser ran" {
+    let f = TestSearch.fields()
+    let limits = QueryLimits { max_limit: 10, max_order_terms: 1, max_filter_nodes: 1, max_list_len: 1 }
+    assert (try TestSearch.query().select([]).render(.Postgres)).is_err()
+    assert (try TestSearch.query().filters([f.id__any.bind([])]).render(.Postgres)).is_err()
+    assert (try TestSearch.query().filters([f.id__any.bind([1,2])]).render(.Sqlite, limits)).is_err()
+    assert (try TestSearch.query().filters([Filter.any<TestSearch.Column>([])]).render(.Sqlite)).is_err()
+    assert (try TestSearch.query().filters([f.id.bind(4), f.id.bind(5)]).render(.Sqlite, limits)).is_err()
+    assert (try TestSearch.query().limit(11).render(.Postgres, limits)).is_err()
+    assert (try TestSearch.query().order_by([f.id__order.desc(), f.id__order.asc()]).render(.Sqlite, limits)).is_err()
+    let bad = filter_key<TestSearch.Column, str>("id", "eq")
+    assert (try TestSearch.query().filters([bad.bind("oops")]).render(.Postgres)).is_err()
+    let forbidden = filter_key<TestSearch.Column, str>("title", "ilike")
+    assert (try TestSearch.query().filters([forbidden.bind("a")]).render(.Sqlite)).is_err()
+    let unknown = order_key<TestSearch.Column>("unknown")
+    assert (try TestSearch.query().order_by([unknown.asc()]).render(.Sqlite)).is_err()
+    let q = TestSearch.query().order_by([f.id__order.desc()]).offset(4)
+    assert q.render(.Sqlite)?.sql.ends_with(r#"ORDER BY "id" DESC LIMIT -1 OFFSET ?"#)
+    assert q.render(.Postgres)?.sql.ends_with(r#"ORDER BY "id" DESC OFFSET $1"#)
+    assert TestSearch.query().limit(0).render(.Sqlite)?.params[0].value.as_i64() == .Some(0)
+}
+
+@derive(Eq, Show, std.Json, Model, Query)
+@Model(
+    view: "search_view",
+    view_pg: "SELECT label FROM labels",
+    view_sqlite: "SELECT label FROM labels",
+    spec: """
+        filters: { label: [eq, contains, not_contains, starts_with, not_ends_with, like, ilike, not_ilike] }
+        order: [label]
+    """,
+)
+pub struct SearchView {
+    pub label: Option<str> = .None,
+}
+
+test "text predicates bind escaped patterns and preserve nullable ordering" {
+    let f = SearchView.fields()
+    let q = SearchView.query().filters([
+        f.label__contains.bind(r#"å%_?[*\"#),
+        f.label__like.bind(r#"100\%_%"#),
+        f.label__not_ilike.bind("s%'"),
+        f.label__starts_with.bind("start"),
+        f.label__not_ends_with.bind("end"),
+    ]).order_by([f.label__order.desc()])
+    let sqlite = q.render(.Sqlite)?
+    assert sqlite.sql.contains(r#"FROM "search_view" WHERE "label" GLOB ? AND "label" GLOB ? AND LOWER("label") NOT LIKE LOWER(?)"#)
+    assert sqlite.sql.ends_with(r#"ORDER BY "label" DESC NULLS FIRST"#)
+    assert sqlite.params[0].value.as_str() == .Some(r#"*å%_[?][[][*]\*"#)
+    assert sqlite.params[1].value.as_str() == .Some("100%?*")
+    assert sqlite.params[3].value.as_str() == .Some("start*")
+    assert sqlite.params[4].value.as_str() == .Some("*end")
+    let pg = q.render(.Postgres)?
+    assert pg.sql.contains(r#""label" LIKE $1 ESCAPE '\' AND "label" LIKE $2 AND "label" NOT ILIKE $3"#)
+    assert pg.params[0].value.as_str() == .Some(r#"%å\%\_?[*\\%"#)
+    assert pg.params[1].value.as_str() == .Some(r#"100\%_%"#)
+    assert pg.params[2].value.as_str() == .Some("s%'")
+    assert pg.params[4].value.as_str() == .Some("%end")
+    assert ddl_quote_ident("höl\"mö") == "\"höl\"\"mö\""
+}
+
+test "array predicates render as PostgreSQL arrays or SQLite JSON" {
+    let q = parse_query<TestSearch.Column>(r#"{"filters":{"tags__contains":"a","tags__overlaps":["x","y"],"tags__contains_all":["a","b"]}}"#)?
+    let pg = q.render(.Postgres)?
+    assert pg.sql.contains(r#"$1 = ANY("tags") AND "tags" && $2 AND "tags" @> $3"#)
+    assert pg.params[0].sql_type == "text" && pg.params[1].sql_type == "text[]"
+    let sqlite = q.render(.Sqlite)?
+    assert sqlite.sql.contains(r#"json_each("tags") WHERE value IN (?, ?)"#)
+    assert sqlite.sql.contains(r#"NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT value FROM json_each("tags"))"#)
+    assert sqlite.params.len() == 4 && sqlite.params[3].value.as_str() == .Some(r#"["a","b"]"#)
+}
+
+@derive(std.Json, Table)
+@Model(
+    table: "price",
+    spec: """
+        primary_key: id
+        filters: { amount: [gt, lte, any] }
+        relations: { children: Vec<RenderPrice> on id = parent_id }
+        order: [amount]
+    """,
+)
+pub struct RenderPrice {
+    pub id: i64,
+    pub parent_id: Option<i64> = .None,
+    @Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    pub amount: str,
+}
+
+test "single join key batches keep static parameters after parent keys" {
+    let graph = QueryGraph.new().add<RenderPrice.Column>()
+    let edge = graph.relation<RenderPrice.Column, RenderPrice.Column>(RenderPrice.relations().children)?
+    let f = RenderPrice.fields()
+    let child = RenderPrice.query().select([.Amount]).filters([f.amount__gt.bind("-3.5")])
+    let q = RenderPrice.query().select([.Id]).include(edge, move child)?
+    let keys: Vec<Vec<std.json.Value>> = std.json.decode("[[2],[3],[4],[2],[null]]")?
+    let pg = graph.plan(q, .Postgres)?
+    assert pg.projection.hidden.is_empty()
+    let pg_batch = pg.includes[0].batches(keys.view_of())?
+    assert pg_batch.len() == 1
+    assert pg_batch[0].sql == r#"SELECT "amount", "parent_id" FROM "price" WHERE "parent_id" = ANY($1) AND "amount" > $2 ORDER BY "id" ASC"#
+    assert pg_batch[0].params[0].value.encode() == "[2,3,4]"
+    assert pg_batch[0].params[1].sql_type == "numeric(16,2)"
+    let plan = graph.plan(q, .Sqlite)?
+    let batches = plan.includes[0].batches(keys.view_of(), 3)?
+    assert batches.len() == 2 && batches[0].sql.contains(r#""parent_id" IN (?, ?) AND CAST("#)
+    assert batches[0].params[2].value.as_i64() == .Some(-350)
+    assert batches[1].sql.contains(r#""parent_id" IN (?)"#)
+    assert batches[1].params[0].value.as_i64() == .Some(4)
+}
+
+test "fixed point comparisons and include offsets retain integer precision" {
+    let f = RenderPrice.fields()
+    let renderer = RenderPrice.query().filters([f.amount__any.bind(["99999999999999.98", "2"])]).render(.Sqlite)?
+    assert renderer.params[0].value.as_i64() == .Some(9999999999999998)
+    assert renderer.params[1].value.as_i64() == .Some(200)
+    assert (try RenderPrice.query().filters([f.amount__lte.bind("1.234")]).render(.Sqlite)).is_err()
+    let graph = QueryGraph.new().add<RenderPrice.Column>()
+    let q = graph.parse<RenderPrice.Column>(r#"{"include":{"children":{"offset":4294967295}}}"#)?
+    let plan = graph.plan(q, .Sqlite, QueryLimits { default_limit: 10 })?
+    assert plan.includes[0].params[1].value.as_i64() == .Some(4294967305)
+}
+
+test "negative operators retain SQL precedence and parameter numbering" {
+    let q = parse_query<TestSearch.Column>(r#"{
+        "filters":{
+            "id__not_any":[1,2], "id__not_between":[4,6], "title__neq":null,
+            "tags__not_contains":"z", "tags__not_overlaps":["red"], "tags__not_contains_all":["a","b"]
+        }
+    }"#)?
+    let pg = q.render(.Postgres)?
+    assert pg.sql.contains(r#""id" <> ALL($1) AND "id" NOT BETWEEN $2 AND $3 AND "title" IS NOT NULL"#)
+    assert pg.sql.contains(r#"NOT ($4 = ANY("tags")) AND NOT ("tags" && $5) AND NOT ("tags" @> $6)"#)
+    let sqlite = q.render(.Sqlite)?
+    assert sqlite.sql.contains(r#""id" NOT IN (?, ?) AND "id" NOT BETWEEN ? AND ? AND "title" IS NOT NULL"#)
+    assert sqlite.params.len() == 7
+}

@@ -1,0 +1,122 @@
+namespace appframe
+
+/// Generated fields carry the owning column enum and the operator's operand type.
+pub struct FilterKey<C, T> {
+    priv column: str,
+    priv operator: str,
+}
+
+pub struct Filter<C> {
+    priv node: FilterNode,
+}
+
+pub struct OrderKey<C> {
+    priv column: str,
+}
+
+pub struct Order<C> {
+    priv term: OrderTerm,
+}
+
+pub fn filter_key<C, T>(column: str, operator: str) -> FilterKey<C, T> {
+    FilterKey<C, T> { column: column.clone(), operator: operator.clone() }
+}
+
+pub fn order_key<C>(column: str) -> OrderKey<C> {
+    OrderKey<C> { column: column.clone() }
+}
+
+pub fn FilterKey.bind<C, T: std.Json>(key: FilterKey<C, T>, value: T) -> Filter<C> {
+    let json = std.json.encode<T>(value)
+    let op = if json == "null" && key.operator == "eq" { "is_null" }
+        else if json == "null" && key.operator == "neq" { "is_not_null" }
+        else { key.operator.clone() }
+    Filter<C> { node: .Leaf { column: key.column.clone(), operator: move op, value_json: move json } }
+}
+
+priv fn filter_nodes<C>(move filters: Vec<Filter<C>>) -> Vec<FilterNode> {
+    let children: Vec<FilterNode> = []
+    for filter in move filters { children.push(move filter.node) }
+    children
+}
+
+pub fn Filter.all<C>(move filters: Vec<Filter<C>>) -> Filter<C> {
+    Filter<C> { node: .And { children: filter_nodes(move filters) } }
+}
+
+pub fn Filter.any<C>(move filters: Vec<Filter<C>>) -> Filter<C> {
+    Filter<C> { node: .Or { children: filter_nodes(move filters) } }
+}
+
+pub fn OrderKey.asc<C>(key: OrderKey<C>) -> Order<C> {
+    Order<C> { term: OrderTerm { column: key.column.clone(), direction: .Asc } }
+}
+
+pub fn OrderKey.desc<C>(key: OrderKey<C>) -> Order<C> {
+    Order<C> { term: OrderTerm { column: key.column.clone(), direction: .Desc } }
+}
+
+pub fn TypedQuery.select<C: Queryable>(move q: TypedQuery<C>, columns: [C]) -> TypedQuery<C> {
+    let names: Vec<str> = []
+    for col in columns {
+        let name = Queryable.column_name<C>(col)
+        if !names.contains(name) { names.push(move name) }
+    }
+    q.node.select = .Some(move names)
+    q
+}
+
+pub fn TypedQuery.filters<C>(move q: TypedQuery<C>, move filters: Vec<Filter<C>>) -> TypedQuery<C> {
+    for filter in move filters { q.node.filters.push(move filter.node) }
+    q
+}
+
+pub fn TypedQuery.order_by<C>(move q: TypedQuery<C>, move terms: Vec<Order<C>>) -> TypedQuery<C> {
+    for term in move terms { q.node.order_by.push(move term.term) }
+    q
+}
+
+pub fn TypedQuery.limit<C>(move q: TypedQuery<C>, limit: u32) -> TypedQuery<C> {
+    q.node.limit = .Some(limit)
+    q
+}
+
+pub fn TypedQuery.offset<C>(move q: TypedQuery<C>, offset: u32) -> TypedQuery<C> {
+    q.node.offset = .Some(offset)
+    q
+}
+
+pub fn TypedQuery.include<C, D>(
+    move q: TypedQuery<C>, edge: Relation<C, D>, move child: TypedQuery<D>,
+) -> TypedQuery<C> fails { QueryError } {
+    if edge.meta.cardinality != .Many && (!child.node.filters.is_empty() || !child.node.order_by.is_empty()
+        || child.node.limit.is_some() || child.node.offset.is_some()) {
+        fail query_error(edge.meta.name, "reference includes only accept select and include")
+    }
+    for existing in q.node.includes {
+        if existing.relation is .Some(rel) && rel.name == edge.meta.name {
+            fail query_error(edge.meta.name, "duplicate relation")
+        }
+    }
+    child.node.relation = .Some(edge.meta.clone())
+    q.node.includes.push(move child.node)
+    q
+}
+
+pub struct RangeKey<C, T> {
+    priv column: str,
+    priv operator: str,
+}
+
+pub fn range_key<C, T>(column: str, operator: str) -> RangeKey<C, T> {
+    RangeKey<C, T> { column: column.clone(), operator: operator.clone() }
+}
+
+pub fn RangeKey.bind<C, T: std.Json>(key: RangeKey<C, T>, low: T, high: T) -> Filter<C> {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.value(low)
+    w.value(high)
+    w.end_array()
+    Filter<C> { node: .Leaf { column: key.column.clone(), operator: key.operator.clone(), value_json: w.finish() } }
+}

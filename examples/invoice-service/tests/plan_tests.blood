@@ -1,0 +1,75 @@
+namespace invoice_service
+
+test "invoice plan preserves projection and batches composite parent keys" {
+    let graph = invoice_query_graph()
+    let q = graph.parse<Invoice.Column>(r#"{
+        "select":["number"],
+        "include":{
+            "customer":{"select":["name"],"include":{"invoice_summary":{"select":["invoice_count"]}}},
+            "rows":{"select":["description"], "order_by":["total_amount desc"],"offset":1,"limit":2,
+                    "filters":{"tenant_id":"11111111-1111-7111-8111-111111111111"}}
+        },
+        "order_by":["created_at desc"]
+    }"#)?
+    assert (try q.render(.Sqlite)).is_err()
+    let pg = graph.plan(q, appframe.Dialect.Postgres)?
+    assert pg.root.sql == r#"SELECT "number", "tenant_id", "customer_id", "id" FROM "invoice" ORDER BY "created_at" DESC, "id" ASC LIMIT $1"#
+    assert pg.root.params[0].value.as_i64() == .Some(50)
+    assert pg.projection.columns == ["number"]
+    assert pg.projection.hidden == ["tenant_id", "customer_id", "id"]
+    assert pg.includes.len() == 2
+    let customer = pg.includes[0]
+    assert customer.projection.hidden == ["tenant_id", "id"]
+    assert customer.params.is_empty()
+    assert !customer.sql.contains("ORDER BY")
+    let summary = customer.includes[0]
+    assert summary.path == "q.include.customer.include.invoice_summary"
+    assert summary.projection.permissions == ["invoice:read", "customer:read"]
+    assert summary.sql.contains("FROM (\nSELECT tenant_id, customer_id, COUNT(*)")
+    let rows = pg.includes[1]
+    assert rows.projection.hidden == ["tenant_id", "invoice_id"]
+    assert rows.sql.contains(r#"ROW_NUMBER() OVER (PARTITION BY "tenant_id", "invoice_id" ORDER BY "total_amount" DESC, "id" ASC)"#)
+    assert rows.sql.contains(r#"IN (SELECT * FROM unnest($1::uuid[], $2::uuid[])) AND "tenant_id" = $3"#)
+    assert rows.sql.contains(r#""__appframe_rn" > $4 AND "__appframe_rn" <= $5"#)
+    let tenant = std.json.Value.Str("11111111-1111-7111-8111-111111111111")
+    let a = std.json.Value.Str("22222222-2222-7222-8222-222222222222")
+    let b = std.json.Value.Str("33333333-3333-7333-8333-333333333333")
+    let keys: Vec<Vec<std.json.Value>> = [
+        [tenant.clone(), a.clone()], [tenant.clone(), b.clone()],
+        [tenant.clone(), a.clone()], [tenant.clone(), .Null],
+    ]
+    let batches = rows.batches(keys.view_of())?
+    assert batches.len() == 1 && batches[0].params.len() == 5
+    assert batches[0].params[0].sql_type == "uuid[]"
+    assert batches[0].params[1].value.at(0)? == a && batches[0].params[1].value.at(1)? == b
+    assert batches[0].params[2].value == tenant
+    assert batches[0].params[3].value.as_i64() == .Some(1)
+    assert batches[0].params[4].value.as_i64() == .Some(3)
+    let sqlite = graph.plan(q, appframe.Dialect.Sqlite)?
+    let child = sqlite.includes[1]
+    let union = child.batches(keys.view_of())?
+    assert union.len() == 1 && union[0].params.len() == 7
+    assert union[0].sql.contains(r#"IN (VALUES (?, ?), (?, ?)) AND "tenant_id" = ?"#)
+    assert union[0].params[1].value == a && union[0].params[3].value == b
+    let split = child.batches(keys.view_of(), 6)?
+    assert split.len() == 2 && split[1].params.len() == 5
+    assert split[1].params[1].value == b
+    assert (try child.batches(keys.view_of(), 4)).is_err()
+    assert child.batches([])?.is_empty()
+    assert (try child.batches([[.Str("bad"), a.clone()]])).is_err()
+    assert (try child.batches([[a.clone()]])).is_err()
+    assert (try graph.plan(q, .Postgres, appframe.QueryLimits { max_include_depth: 1 })).is_err()
+    let restricted = appframe.QueryGraph.new().add<Invoice.Column>()
+    assert (try restricted.plan(q, .Postgres)).is_err()
+}
+
+test "invoice summary uses its declared tiebreaker and retains tenant join scope" {
+    let graph = invoice_query_graph()
+    let q = graph.parse<CustomerInvoiceSummary.Column>(r#"{
+        "select":["invoice_count"], "order_by":["invoice_count desc"], "include":{"customer":{"select":["email"]}}
+    }"#)?
+    let plan = graph.plan(q, .Sqlite)?
+    assert plan.root.sql.contains(r#"ORDER BY "invoice_count" DESC, "tenant_id" ASC, "customer_id" ASC LIMIT ?"#)
+    assert plan.projection.hidden == ["tenant_id","customer_id"]
+    assert plan.includes[0].relation.target_keys == ["tenant_id","id"]
+}

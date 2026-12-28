@@ -1,0 +1,105 @@
+namespace appframe
+
+/// Parses a JSON query body against the registered models.
+pub fn QueryGraph.parse<C: Queryable>(
+    graph: QueryGraph, json: str, limits: QueryLimits = QueryLimits {},
+) -> TypedQuery<C> fails { QueryError } {
+    let source = source_index(graph, Queryable.model_name<C>(), "q")?
+    let doc = try {
+        std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject })?
+    } catch {
+        e => fail query_error("q", e.format()),
+    }
+    let node = parse_query_node(graph, source, doc.root(), "q", .None, 0, limits)?
+    TypedQuery<C> { node }
+}
+
+/// Convenience entry point for a single model. Use QueryGraph.parse for cross-model includes.
+pub fn parse_query<C: Queryable>(json: str, limits: QueryLimits = QueryLimits {}) -> TypedQuery<C> fails { QueryError } {
+    QueryGraph.new().add<C>().parse<C>(json, limits)?
+}
+
+priv fn parse_query_node(
+    graph: QueryGraph, source: u64, obj: std.json.DocNode, path: str,
+    move relation: Option<RelationMeta>, depth: u64, limits: QueryLimits,
+) -> QueryNode fails { QueryError } {
+    if !obj.is_object() { fail query_error(path, "expected query object") }
+    let model: view ModelMeta = graph.sources[source].meta
+    let reference = relation is .Some(edge) && edge.cardinality != .Many
+    let node = QueryNode { model: model.model_name.clone(), relation }
+    let seen = Set.new<str>()
+    let fields = obj.fields()
+    while fields.next(obj) is .Some(field) {
+        let key = field.key_str()
+        let here = "${path}.${key}"
+        if !seen.insert(key.clone()) { fail query_error(here, "duplicate key") }
+        let value = field.value
+        if key == "select" {
+            if !value.is_array() { fail query_error(here, "expected column list") }
+            let columns: Vec<str> = []
+            let items = value.elems()
+            while items.next(value) is .Some(item) {
+                let .Some(name) = item.as_str() else { fail query_error(here, "expected column name") }
+                if !model_has_column(model, name) { fail query_error(here, "unknown column ${name}") }
+                if !columns.contains(name) { columns.push(move name) }
+            }
+            node.select = .Some(move columns)
+        } else if key == "include" {
+            if !value.is_object() { fail query_error(here, "expected relation object") }
+            let relations = value.fields()
+            let names = Set.new<str>()
+            while relations.next(value) is .Some(child) {
+                let name = child.key_str()
+                let child_path = "${here}.${name}"
+                if !names.insert(name.clone()) { fail query_error(child_path, "duplicate relation") }
+                if depth >= limits.max_include_depth { fail query_error(child_path, "include depth exceeded") }
+                let (edge, target) = resolve_edge(graph, model, name, child_path)?
+                node.includes.push(parse_query_node(graph, target, child.value, child_path, .Some(move edge), depth + 1, limits)?)
+            }
+        } else if reference {
+            fail query_error(here, "reference includes only accept select and include")
+        } else if key == "filters" {
+            let count: u64 = 0
+            node.filters = parse_filter_level(graph.sources[source], value, here, limits, 0, mut count)?
+        } else if key == "order_by" {
+            if !value.is_array() { fail query_error(here, "expected order list") }
+            if value.len() > limits.max_order_terms { fail query_error(here, "too many order terms") }
+            let items = value.elems()
+            while items.next(value) is .Some(item) {
+                let .Some(term) = item.as_str() else { fail query_error(here, "expected order term") }
+                node.order_by.push(parse_order(model, term, here)?)
+            }
+        } else if key == "limit" || key == "offset" {
+            let .Some(n) = value.as_u64() else { fail query_error(here, "expected unsigned integer") }
+            if n > 4294967295u64 { fail query_error(here, "outside u32 range") }
+            if key == "limit" {
+                if n > limits.max_limit.to_u64() { fail query_error(here, "limit exceeded") }
+                node.limit = .Some(n.to_u32())
+            } else {
+                node.offset = .Some(n.to_u32())
+            }
+        } else {
+            fail query_error(here, "unknown query key")
+        }
+    }
+    node
+}
+
+priv fn parse_order(model: ModelMeta, term: str, path: str) -> OrderTerm fails { QueryError } {
+    let words: Vec<str> = []
+    for word in term.replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    if words.is_empty() || words.len() > 2 { fail query_error(path, "invalid order term") }
+    let direction: Direction = if words.len() == 1 || words[1] == "asc" {
+        .Asc
+    } else if words[1] == "desc" {
+        .Desc
+    } else {
+        fail query_error(path, "invalid order direction")
+    }
+    for c in model.columns {
+        if c.name == words[0] && c.orderable { return OrderTerm { column: c.name.clone(), direction } }
+    }
+    fail query_error(path, "cannot order by ${words[0]}")
+}

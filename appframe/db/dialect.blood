@@ -1,6 +1,6 @@
 namespace appframe
 
-/// Target SQL dialect for DDL generation.
+/// Target SQL dialect for DDL and queries.
 @derive(Copy, Eq, Show)
 pub enum Dialect {
     Sqlite,

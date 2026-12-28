@@ -12,3 +12,15 @@ pub fn invoice_schema() -> appframe.ServiceSchema {
         .add_model(CustomerInvoiceSummary.meta())
         .add_subquery_dep("CustomerInvoiceSummary", "invoice")
 }
+
+/// Only registered models can be reached through an exposed query.
+pub fn invoice_query_graph() -> appframe.QueryGraph {
+    appframe.QueryGraph.new()
+        .add<Seller.Column>()
+        .add<Customer.Column>()
+        .add<Invoice.Column>()
+        .add<InvoiceRow.Column>()
+        .add<InvoiceSent.Column>()
+        .add<InvoiceRowSent.Column>()
+        .add<CustomerInvoiceSummary.Column>()
+}

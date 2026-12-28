@@ -1,0 +1,182 @@
+namespace appframe
+
+/// SQL returns visible columns first, then any join keys needed solely for stitching rows.
+@derive(Eq, Show)
+pub struct QueryProjection {
+    pub model: str,
+    pub columns: Vec<str>,
+    pub hidden: Vec<str>,
+    pub permissions: Vec<str>,
+}
+
+priv fn select_sql(p: QueryProjection) -> str {
+    let list = ddl_join_quoted(p.columns.view_of())
+    if !p.hidden.is_empty() {
+        list.push(", ")
+        list.push(ddl_join_quoted(p.hidden.view_of()))
+    }
+    list
+}
+
+priv fn query_projection(model: ModelMeta, node: QueryNode, path: str) -> QueryProjection fails { QueryError } {
+    let columns: Vec<str> = []
+    if node.select is .Some(selected) {
+        for name in selected {
+            let col = query_column(model, name, path)?
+            if !columns.contains(name) { columns.push(col.name.clone()) }
+        }
+    } else {
+        for c in model.columns { columns.push(c.name.clone()) }
+    }
+    if columns.is_empty() { fail query_error(path, "empty projection") }
+    let hidden: Vec<str> = []
+    if node.relation is .Some(edge) {
+        for name in edge.target_keys {
+            if !columns.contains(name) && !hidden.contains(name) { hidden.push(name.clone()) }
+        }
+    }
+    for child in node.includes {
+        if child.relation is .Some(edge) {
+            for name in edge.local_keys {
+                if !columns.contains(name) && !hidden.contains(name) { hidden.push(name.clone()) }
+            }
+        }
+    }
+    QueryProjection { model: model.model_name.clone(), columns, hidden, permissions: model.permissions.clone() }
+}
+
+pub struct QueryPlan {
+    pub root: RenderedQuery,
+    pub projection: QueryProjection,
+    pub includes: Vec<PlannedInclude>,
+}
+
+/// PostgreSQL reserves one array parameter per target key. SQLite shows the one-parent
+/// statement and expands its key list in batches(). Static arguments follow the keys.
+pub struct PlannedInclude {
+    pub path: str,
+    pub relation: RelationMeta,
+    pub projection: QueryProjection,
+    pub sql: str,
+    pub key_types: Vec<str>,
+    pub params: Vec<SqlParam>,
+    pub includes: Vec<PlannedInclude>,
+    priv dialect: Dialect,
+    priv key_end: u64,
+    priv validate: fn(str, [u8], bool) -> bool,
+}
+
+/// Plans all SELECTs before execution. The root gets the route default page size when omitted.
+pub fn QueryGraph.plan<C: Queryable>(
+    graph: QueryGraph, query: TypedQuery<C>, dialect: Dialect, limits: QueryLimits = QueryLimits {},
+) -> QueryPlan fails { QueryError } {
+    let source = source_index(graph, Queryable.model_name<C>(), "q")?
+    let root: view QuerySource = graph.sources[source]
+    let includes = plan_includes(graph, root.meta, query.node, "q", 0, dialect, limits)?
+    let projection = query_projection(root.meta, query.node, "q.select")?
+    let rendered = render_root(root, query.node, projection, dialect, limits, true)?
+    QueryPlan { root: move rendered, projection, includes }
+}
+
+priv fn plan_includes(
+    graph: QueryGraph, model: ModelMeta, node: QueryNode, path: str, depth: u64,
+    dialect: Dialect, limits: QueryLimits,
+) -> Vec<PlannedInclude> fails { QueryError } {
+    let plans: Vec<PlannedInclude> = []
+    for child in node.includes {
+        let .Some(edge) = child.relation else { fail query_error(path, "missing relation") }
+        let here = "${path}.include.${edge.name}"
+        if depth >= limits.max_include_depth { fail query_error(here, "include depth exceeded") }
+        let (resolved, index) = resolve_edge(graph, model, edge.name, here)?
+        if resolved != edge || child.model != edge.target { fail query_error(here, "relation does not match graph") }
+        let target: view QuerySource = graph.sources[index]
+        let includes = plan_includes(graph, target.meta, child, here, depth + 1, dialect, limits)?
+        let projection = query_projection(target.meta, child, "${here}.select")?
+        let types: Vec<str> = []
+        for i in 0u64..edge.target_keys.len() {
+            let local = query_column(model, edge.local_keys[i], here)?
+            let remote = query_column(target.meta, edge.target_keys[i], here)?
+            let ty = query_type(remote, dialect)
+            if ty != query_type(local, dialect) || remote.pg_type.ends_with("[]") {
+                fail query_error(here, "incompatible relation key types")
+            }
+            types.push(move ty)
+        }
+        let w = SqlWriter { dialect, reserved: types.len() }
+        let (sql, end) = render_child(mut w, target, child, edge, projection, types.view_of(), here, limits)?
+        plans.push(PlannedInclude {
+            path: move here,
+            relation: move resolved,
+            projection,
+            sql,
+            key_types: move types,
+            params: move w.params,
+            includes,
+            dialect,
+            key_end: end,
+            validate: target.validate,
+        })
+    }
+    plans
+}
+
+priv fn render_child(
+    mut w: SqlWriter, source: QuerySource, node: QueryNode, edge: RelationMeta,
+    projection: QueryProjection, types: [str], path: str, limits: QueryLimits,
+) -> (str, u64) fails { QueryError } {
+    let columns = select_sql(projection)
+    let from_sql = query_source(source.meta, w.dialect, path)?
+    let keys = ddl_join_quoted(edge.target_keys.view_of())
+    let many = edge.cardinality == .Many
+    let paged = many && (node.limit.is_some() || node.offset.is_some())
+    let order = if many {
+        order_sql(source.meta, node.order_by.view_of(), w.dialect, "${path}.order_by", limits)?
+    } else { "" }
+    let sql = "SELECT ${columns}"
+    let rank = "__appframe_rn"
+    while model_has_column(source.meta, rank) { rank.push("_") }
+    let rn = ddl_quote_ident(rank)
+    if paged {
+        if order.is_empty() { fail query_error(path, "collection paging requires an order or tiebreaker") }
+        sql.push(" FROM (SELECT ${columns}, ROW_NUMBER() OVER (PARTITION BY ${keys}${order}) AS ${rn}")
+    }
+    let predicate = parent_predicate(keys, types, w.dialect)
+    sql.push(" FROM ${from_sql} WHERE ${predicate}")
+    // Insert additional SQLite tuples just before the closing parenthesis of IN (...).
+    let end = sql.len() - 1
+    if !node.filters.is_empty() {
+        sql.push(" AND ")
+        render_filters(mut sql, mut w, source, node.filters.view_of(), false, 0, limits, "${path}.filters")?
+    }
+    if paged {
+        let limit = node.limit ?? std.num.min(limits.default_limit, limits.max_limit)
+        if limit > limits.max_limit { fail query_error("${path}.limit", "limit exceeded") }
+        let start = (node.offset ?? 0u32).to_u64()
+        let lo = bind_page(mut w, start)
+        let hi = bind_page(mut w, start + limit.to_u64())
+        sql.push(") AS \"__appframe_page\" WHERE ${rn} > ${lo} AND ${rn} <= ${hi} ORDER BY ${rn}")
+    } else {
+        sql.push(order)
+    }
+    (sql, end)
+}
+
+priv fn sqlite_tuple(arity: u64) -> str {
+    if arity == 1 { return "?" }
+    let out = "(?"
+    for _ in 1u64..arity { out.push(", ?") }
+    out.push(")")
+    out
+}
+
+priv fn parent_predicate(keys: str, types: [str], dialect: Dialect) -> str {
+    if dialect == .Sqlite {
+        if types.len() == 1 { return "${keys} IN (?)" }
+        return "(${keys}) IN (VALUES ${sqlite_tuple(types.len())})"
+    }
+    if types.len() == 1 { return "${keys} = ANY($$1)" }
+    let args: Vec<str> = []
+    for i in 0u64..types.len() { args.push("$$${i + 1}::${types[i]}[]") }
+    let list = std.text.join(args, ", ")
+    "(${keys}) IN (SELECT * FROM unnest(${list}))"
+}

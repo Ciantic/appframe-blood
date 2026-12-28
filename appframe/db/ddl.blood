@@ -2,19 +2,8 @@ namespace appframe
 
 /// Escapes embedded double quotes (`"` -> `""`) and wraps `name` in double quotes.
 pub fn ddl_quote_ident(name: str) -> str {
-    let out: str = "\""
-    let i: u64 = 0u64
-    while i < name.len {
-        let b: u8 = name.byte(i)
-        if b == 34u8 {
-            out.push("\"\"")
-        } else {
-            out.push(name[i..i + 1u64])
-        }
-        i = i + 1u64
-    }
-    out.push("\"")
-    out
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
 }
 
 /// Joins quoted SQL identifiers with `", "` (shared by dialect DDL generators).

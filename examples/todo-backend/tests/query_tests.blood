@@ -1,0 +1,108 @@
+namespace example_web_server
+
+@derive(http.Api)
+pub service QueryTestApi {
+    @http.get(path: "/todos")
+    @http.query_params(q)
+    fn search(q: Option<str>) -> str fails { QueryTestError }
+}
+
+@derive(Copy, Show)
+pub enum QueryTestError { Invalid }
+
+impl http.Status for QueryTestError {
+    fn status(_e: Self) -> u16 { 400u16 }
+}
+
+pub layer QueryTestLive: QueryTestApi {
+    fn search(q: Option<str>) -> str fails { QueryTestError } {
+        let graph = appframe.QueryGraph.new().add<Todo.Column>()
+        try {
+            graph.parse_param<Todo.Column>(q)?.to_json()?
+        } catch {
+            _ => fail QueryTestError.Invalid,
+        }
+    }
+}
+
+test "generated GET route percent decodes q once and rejects invalid filters" {
+    provide { QueryTestLive, QueryTestApi.Http.App } {
+        let response = http.call(http.Method.Get, "/todos?q=%7B%22filters%22%3A%7B%22title__like%22%3A%22a%2Bb%25%22%7D%7D")
+        assert response.status == 200u16
+        assert std.bytes.to_str(response.body.as_bytes())? == r#"{"filters":{"title__like":"a+b%"},"limit":50}"#
+        assert http.call(http.Method.Get, "/todos?q=%7B%22filters%22%3A%7B%22done%22%3A1%7D%7D").status == 400u16
+        assert http.call(http.Method.Get, "/todos?q=%7B%7D&q=%7B%7D").status == 400u16
+        assert http.call(http.Method.Get, "/todos").status == 200u16
+    }
+}
+
+test "rendered SQLite todo query runs with separate positional parameters" {
+    provide { std.sys.MemFs } {
+        let db = open_todo_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO todos (title, done) VALUES ('read', 0), ('reader', 0), ('read', 1), ('READ', 0)")?
+        let q = appframe.parse_query<Todo.Column>(r#"{"select":["title"],"filters":{"title__like":"read%","done":false,"id__any":[1,2,3,4]},"offset":1,"limit":5}"#)?
+        let rendered = q.render(.Sqlite)?
+        let args: Vec<bsqlite.OwnedVal> = []
+        for p in rendered.params {
+            if p.value.as_bool() is .Some(b) { args.push(bsqlite.OwnedVal.bool(b)) }
+            else if p.value.as_str() is .Some(s) { args.push(bsqlite.OwnedVal.text(s)) }
+            else if p.value.as_i64() is .Some(n) { args.push(.Int(n)) }
+            else { assert false }
+        }
+        let rows = db.query_params(rendered.sql, args.view_of())?
+        assert rows.len() == 1
+        assert rows.cell(0,0) is .Some(value) && value.as_str() == .Some("reader")
+    }
+}
+
+@derive(Copy, std.Json, appframe.Table)
+@appframe.Model(
+    table: "test_list",
+    spec: """
+        primary_key: (tenant_id, id)
+        relations: { tasks: Vec<QueryTask> on (tenant_id, id) = (tenant_id, list_id) }
+    """,
+)
+pub struct QueryList {
+    pub tenant_id: i64,
+    pub id: i64,
+}
+
+@derive(Copy, std.Json, appframe.Table)
+@appframe.Model(
+    table: "test_task",
+    spec: """
+        primary_key: id
+        order: [priority]
+    """,
+)
+pub struct QueryTask {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub list_id: i64,
+    pub priority: i64,
+}
+
+test "SQLite composite child statement pages independently per tenant and list" {
+    let graph = appframe.QueryGraph.new().add<QueryList.Column>().add<QueryTask.Column>()
+    let query = graph.parse<QueryList.Column>(r#"{
+        "include":{"tasks":{"select":["id"],"order_by":["priority desc"],"offset":1,"limit":1}}
+    }"#)?
+    let plan = graph.plan(query, .Sqlite)?
+    let keys: Vec<Vec<std.json.Value>> = std.json.decode("[[1,10],[2,10]]")?
+    let batches = plan.includes[0].batches(keys.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = []
+    for p in batches[0].params { params.push(.Int(p.value.as_i64() ?? -1)) }
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE test_task (id INTEGER PRIMARY KEY, tenant_id INTEGER, list_id INTEGER, priority INTEGER)")?
+        let _ = db.exec("INSERT INTO test_task VALUES (1,1,10,5),(2,2,10,5),(3,1,10,1),(4,2,10,5),(5,2,11,9),(6,2,11,9)")?
+        let rows = db.query_params(batches[0].sql, params.view_of())?
+        assert rows.len() == 2
+        let first = cell_i64(rows, 0, 0)
+        let second = cell_i64(rows, 1, 0)
+        assert (first == 3 && second == 4) || (first == 4 && second == 3)
+    }
+}

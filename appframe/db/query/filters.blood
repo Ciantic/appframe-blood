@@ -1,0 +1,108 @@
+namespace appframe
+
+priv fn parse_filter_level(
+    source: QuerySource, obj: std.json.DocNode, path: str, limits: QueryLimits, depth: u64, mut count: u64,
+) -> Vec<FilterNode> fails { QueryError } {
+    if !obj.is_object() { fail query_error(path, "expected filter object") }
+    let out: Vec<FilterNode> = []
+    let seen = Set.new<str>()
+    let fields = obj.fields()
+    while fields.next(obj) is .Some(field) {
+        let key = field.key_str()
+        let here = "${path}.${key}"
+        if !seen.insert(key.clone()) { fail query_error(here, "duplicate filter") }
+        if count >= limits.max_filter_nodes { fail query_error(here, "too many filter nodes") }
+        count = count + 1
+        let value = field.value
+        if (key == "and" || key == "or") && !model_has_column(source.meta, key) {
+            if depth >= limits.max_filter_depth { fail query_error(here, "filter depth exceeded") }
+            if !value.is_array() || value.len() == 0 { fail query_error(here, "expected non-empty group") }
+            let children: Vec<FilterNode> = []
+            let items = value.elems()
+            while items.next(value) is .Some(item) {
+                let child_path = "${here}[${children.len()}]"
+                let level = parse_filter_level(source, item, child_path, limits, depth + 1, mut count)?
+                if level.is_empty() { fail query_error(child_path, "empty filter group") }
+                // Multiple keys in one object stay conjunctive even inside an or list.
+                if level.len() == 1 {
+                    for child in move level { children.push(move child) }
+                } else {
+                    children.push(.And { children: move level })
+                }
+            }
+            if key == "and" { out.push(.And { children }) }
+            else { out.push(.Or { children }) }
+        } else {
+            out.push(parse_leaf(source, key, value, here, limits)?)
+        }
+    }
+    out
+}
+
+priv fn parse_leaf(
+    source: QuerySource, key: str, value: std.json.DocNode, path: str, limits: QueryLimits,
+) -> FilterNode fails { QueryError } {
+    let name = key.clone()
+    let op = "eq"
+    if !model_has_column(source.meta, key) {
+        let i = key.len()
+        while i >= 2 {
+            if key.byte(i - 2) == 95u8 && key.byte(i - 1) == 95u8 {
+                name = key[0..i - 2].clone()
+                op = key[i..key.len()].clone()
+                break
+            }
+            i = i - 1
+        }
+    }
+    for col in source.meta.columns {
+        if col.name != name { continue }
+        check_operator(col, op, path)?
+        let nullary = op == "is_null" || op == "is_not_null"
+        if nullary {
+            if value.as_bool() != .Some(true) { fail query_error(path, "expected true") }
+        } else if value.is_null() {
+            if !col.nullable || (key != name && op != "neq") { fail query_error(path, "null not allowed") }
+            op = if op == "neq" { "is_not_null" } else { "is_null" }
+        } else {
+            check_operand(source, col, op, value, path, limits)?
+        }
+        return FilterNode.Leaf { column: move name, operator: move op, value_json: value.encode() }
+    }
+    fail query_error(path, "unknown filter column")
+}
+
+priv fn check_operator(col: ColumnMeta, op: str, path: str) fails { QueryError } {
+    let null_alias = col.nullable && ((op == "is_null" && col.query_ops.contains("eq"))
+        || (op == "is_not_null" && col.query_ops.contains("neq")))
+    if !is_valid_query_op(op) || (!col.query_ops.contains(op) && !null_alias) {
+        fail query_error(path, "operator not allowed")
+    }
+}
+
+priv fn check_operand(
+    source: QuerySource, col: ColumnMeta, op: str, value: std.json.DocNode, path: str, limits: QueryLimits,
+) fails { QueryError } {
+    let check = source.validate
+    let array = col.pg_type.ends_with("[]")
+    let range = op == "between" || op == "not_between"
+    let any_list = op == "any" || op == "not_any"
+    let array_list = op == "overlaps" || op == "not_overlaps" || op == "contains_all" || op == "not_contains_all"
+    let contains = op == "contains" || op == "not_contains"
+    let pattern = op.ends_with("like") || op.ends_with("starts_with") || op.ends_with("ends_with")
+    if (array_list && !array) || (any_list && array) { fail query_error(path, "incompatible array operator") }
+    if (pattern || (contains && !array)) && col.pg_type != "text" && !col.pg_type.starts_with("varchar") {
+        fail query_error(path, "expected text column")
+    }
+    if range || any_list || array_list {
+        if !value.is_array() || value.len() == 0 { fail query_error(path, "expected non-empty list") }
+        if range && value.len() != 2 { fail query_error(path, "expected two values") }
+        if !range && value.len() > limits.max_list_len { fail query_error(path, "list too long") }
+        let items = value.elems()
+        while items.next(value) is .Some(item) {
+            if item.is_null() || !check(col.name, item.raw_bytes(), array_list) { fail query_error(path, "invalid list item") }
+        }
+    } else if !check(col.name, value.raw_bytes(), array && contains) {
+        fail query_error(path, "invalid operand")
+    }
+}

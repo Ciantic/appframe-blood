@@ -1,0 +1,89 @@
+namespace invoice_service
+
+test "invoice SDK query decodes into the same tree as the typed builder" {
+    let graph = invoice_query_graph()
+    let json = r#"{
+        "select":["id","number","total_amount","created_at"],
+        "include":{"customer":{"select":["name"]},"rows":{"select":["description","total_amount"]}},
+        "filters":{
+            "tenant_id":"11111111-1111-7111-8111-111111111111",
+            "issue_date__gte":"2026-01-15",
+            "deleted_at__neq":"2026-01-15T10:30:00.000Z"
+        },
+        "order_by":["created_at desc"],
+        "limit":5
+    }"#
+    let parsed = graph.parse_param<Invoice.Column>(.Some(json.clone()))?
+    let f = Invoice.fields()
+    let tenant = TenantId { value: appframe.UuidV7.parse("11111111-1111-7111-8111-111111111111")? }
+    let customer = graph.relation<Invoice.Column, Customer.Column>(Invoice.relations().customer)?
+    let rows = graph.relation<Invoice.Column, InvoiceRow.Column>(Invoice.relations().rows)?
+    let built = Invoice.query()
+        .select([.Id, .Number, .TotalAmount, .CreatedAt])
+        .include(customer, Customer.query().select([.Name]))?
+        .include(rows, InvoiceRow.query().select([.Description, .TotalAmount]))?
+        .filters([
+            f.tenant_id.bind(tenant),
+            f.issue_date__gte.bind(Date { value: "2026-01-15" }),
+            f.deleted_at__neq.bind(.Some(Timestamp { value: "2026-01-15T10:30:00.000Z" })),
+        ])
+        .order_by([f.created_at__order.desc()])
+        .limit(5u32)
+    assert parsed.raw() == built.raw()
+    let again = graph.parse<Invoice.Column>(built.to_json()?)?
+    assert again.raw() == parsed.raw()
+    assert graph.parse_param<Invoice.Column>(.Some(std.enc.base64_str(json, .UrlNoPad)))?.raw() == parsed.raw()
+}
+
+test "nested reference and collection queries use target metadata and composite join keys" {
+    let graph = invoice_query_graph()
+    let json = r#"{
+        "include":{"customer":{"select":["name"],"include":{"invoices":{
+            "filters":{"customer_id":null},
+            "order_by":["updated_at desc"],"offset":2,"limit":4,
+            "include":{"rows":{"select":["description"],"order_by":["total_amount"],"limit":1}}
+        }}}}
+    }"#
+    let parsed = graph.parse<Invoice.Column>(json)?
+    let customer = parsed.raw().includes[0]
+    assert customer.relation is .Some(rel) && rel.cardinality == .OptionalOne
+    assert customer.relation is .Some(rel) && rel.local_keys == ["tenant_id", "customer_id"]
+    assert customer.relation is .Some(rel) && rel.target_keys == ["tenant_id", "id"]
+    let invoices = customer.includes[0]
+    assert invoices.model == "Invoice"
+    assert invoices.limit == .Some(4u32) && invoices.offset == .Some(2u32)
+    assert invoices.filters[0] is .Leaf { operator: "is_null", .. }
+    assert invoices.includes[0].model == "InvoiceRow"
+    assert invoices.includes[0].order_by[0].column == "total_amount"
+    assert graph.parse<Invoice.Column>(parsed.to_json()?)?.raw() == parsed.raw()
+    let limits = appframe.QueryLimits { max_include_depth: 2 }
+    assert (try graph.parse<Invoice.Column>(json, limits)).is_err()
+    let summary = graph.parse<CustomerInvoiceSummary.Column>(r#"{"include":{"customer":{"select":["name"]}}}"#)?
+    assert summary.raw().includes[0].relation is .Some(edge) && edge.cardinality == .One
+}
+
+test "invoice query rejects invalid IDs and target-specific filter or projection violations" {
+    let graph = invoice_query_graph()
+    let invalid: Vec<str> = [
+        r#"{"filters":{"tenant_id":"bad"}}"#,
+        r#"{"filters":{"issue_date__gte":"2026-02-29"}}"#,
+        r#"{"filters":{"deleted_at__neq":"2026-01-15"}}"#,
+        r#"{"filters":{"notes":"x"}}"#,
+        r#"{"filters":{"notes__is_null":true}}"#,
+        r#"{"include":{"rows":{"filters":{"invoice_id__any":["bad"]}}}}"#,
+        r#"{"include":{"rows":{"order_by":["created_at"]}}}"#,
+        r#"{"include":{"rows":{"select":["number"]}}}"#,
+        r#"{"include":{"rows":{"limit":1001}}}"#,
+        r#"{"include":{"rows":{"include":{"invoice":{"filters":{}}}}}}"#,
+        r#"{"include":{"customer":{"filters":{}}}}"#,
+        r#"{"include":{"customer":{"limit":1}}}"#,
+        r#"{"include":{"customer":{"include":{"missing":{}}}}}"#,
+        r#"{"include":{"rows":true}}"#,
+    ]
+    for json in invalid {
+        assert (try graph.parse<Invoice.Column>(json)).is_err()
+    }
+    let bad = r#"{"include":{"rows":{"filters":{"tenant_id":false}}}}"#
+    let result = try graph.parse<Invoice.Column>(bad)
+    assert result is .Err(err) && err.path == "q.include.rows.filters.tenant_id"
+}

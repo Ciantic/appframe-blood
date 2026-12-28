@@ -1,0 +1,131 @@
+namespace appframe
+
+/// One driver argument. The SQL type distinguishes e.g. text, dates, UUIDs and PostgreSQL arrays.
+@derive(Eq, Show)
+pub struct SqlParam {
+    pub sql_type: str,
+    pub value: std.json.Value,
+}
+
+@derive(Eq, Show)
+pub struct RenderedQuery {
+    pub sql: str,
+    pub params: Vec<SqlParam>,
+}
+
+priv struct SqlWriter {
+    priv dialect: Dialect,
+    priv params: Vec<SqlParam> = [],
+    priv reserved: u64 = 0,
+    priv filter_count: u64 = 0,
+}
+
+priv fn bind_param(mut w: SqlWriter, sql_type: str, move value: std.json.Value) -> str {
+    w.params.push(SqlParam { sql_type: sql_type.clone(), value })
+    if w.dialect == .Sqlite { "?" } else { "$$${w.reserved + w.params.len()}" }
+}
+
+priv fn bind_page(mut w: SqlWriter, n: u64) -> str {
+    let ty = if w.dialect == .Postgres { "bigint" } else { "integer" }
+    bind_param(mut w, ty, std.json.Value.from_u64(n))
+}
+
+priv fn query_type(c: ColumnMeta, dialect: Dialect) -> str {
+    if dialect == .Postgres { c.pg_type.clone() } else { c.sqlite_type.clone() }
+}
+
+priv fn query_column(model: ModelMeta, name: str, path: str) -> view ColumnMeta from { model } fails { QueryError } {
+    for c in model.columns {
+        if c.name == name { return c }
+    }
+    fail query_error(path, "unknown column ${name}")
+}
+
+priv fn query_source(model: ModelMeta, dialect: Dialect, path: str) -> str fails { QueryError } {
+    match model.kind {
+        .Table { name } => ddl_quote_ident(name),
+        .View { name, .. } => ddl_quote_ident(name),
+        .Subquery { postgres, sqlite } => {
+            let sql = if dialect == .Postgres { postgres.trim() } else { sqlite.trim() }
+            let end = if sql.ends_with(";") { sql.len() - 1 } else { sql.len() }
+            if end == 0 { fail query_error(path, "empty subquery") }
+            "(\n${sql[0..end]}\n) AS \"subquery\""
+        },
+        .Fragment => fail query_error(path, "a fragment has no query source"),
+    }
+}
+
+priv fn order_sql(
+    model: ModelMeta, terms: [OrderTerm], dialect: Dialect, path: str, limits: QueryLimits,
+) -> str fails { QueryError } {
+    if terms.len() > limits.max_order_terms { fail query_error(path, "too many order terms") }
+    let parts: Vec<str> = []
+    let names: Vec<str> = []
+    for term in terms {
+        let c = query_column(model, term.column, path)?
+        if !c.orderable { fail query_error(path, "cannot order by ${c.name}") }
+        names.push(c.name.clone())
+        parts.push(order_column(c, term.direction, dialect))
+    }
+    let ties = if model.tiebreaker.is_empty() { ddl_pk_columns(model) } else { model.tiebreaker.clone() }
+    for name in ties {
+        if names.contains(name) { continue }
+        let c = query_column(model, name, path)?
+        names.push(name.clone())
+        parts.push(order_column(c, .Asc, dialect))
+    }
+    if parts.is_empty() { return "" }
+    let list = std.text.join(parts, ", ")
+    " ORDER BY ${list}"
+}
+
+priv fn order_column(c: ColumnMeta, direction: Direction, dialect: Dialect) -> str {
+    let out = comparison_column(c, dialect)
+    if direction == .Asc {
+        out.push(if c.nullable { " ASC NULLS LAST" } else { " ASC" })
+    } else {
+        out.push(if c.nullable { " DESC NULLS FIRST" } else { " DESC" })
+    }
+    out
+}
+
+priv fn comparison_column(c: ColumnMeta, dialect: Dialect) -> str {
+    let name = ddl_quote_ident(c.name)
+    if sqlite_scale(c, dialect) is .Some(scale) { return decimal_column(name, scale) }
+    name
+}
+
+/// Render a standalone SELECT. Only explicit limits apply. Use QueryGraph.plan for includes.
+pub fn TypedQuery.render<C: Queryable>(
+    q: TypedQuery<C>, dialect: Dialect, limits: QueryLimits = QueryLimits {},
+) -> RenderedQuery fails { QueryError } {
+    if !q.node.includes.is_empty() { fail query_error("q.include", "use QueryGraph.plan for includes") }
+    let graph = QueryGraph.new().add<C>()
+    let projection = query_projection(graph.sources[0].meta, q.node, "q")?
+    render_root(graph.sources[0], q.node, projection, dialect, limits, false)?
+}
+
+priv fn render_root(
+    source: QuerySource, node: QueryNode, projection: QueryProjection, dialect: Dialect,
+    limits: QueryLimits, apply_default: bool,
+) -> RenderedQuery fails { QueryError } {
+    let w = SqlWriter { dialect }
+    let from_sql = query_source(source.meta, dialect, "q")?
+    let columns = select_sql(projection)
+    let sql = "SELECT ${columns} FROM ${from_sql}"
+    if !node.filters.is_empty() {
+        sql.push(" WHERE ")
+        render_filters(mut sql, mut w, source, node.filters.view_of(), false, 0, limits, "q.filters")?
+    }
+    sql.push(order_sql(source.meta, node.order_by.view_of(), dialect, "q.order_by", limits)?)
+    let offset = node.offset ?? 0u32
+    if apply_default || node.limit.is_some() {
+        let limit = node.limit ?? std.num.min(limits.default_limit, limits.max_limit)
+        if limit > limits.max_limit { fail query_error("q.limit", "limit exceeded") }
+        sql.push(" LIMIT ${bind_page(mut w, limit.to_u64())}")
+    } else if dialect == .Sqlite && offset != 0 {
+        sql.push(" LIMIT -1")
+    }
+    if offset != 0 { sql.push(" OFFSET ${bind_page(mut w, offset.to_u64())}") }
+    RenderedQuery { sql, params: move w.params }
+}

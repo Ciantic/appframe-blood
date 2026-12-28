@@ -1,0 +1,64 @@
+namespace appframe
+
+@derive(Eq, Show)
+pub struct QueryError {
+    pub path: str,
+    pub message: str,
+}
+
+priv fn query_error(path: str, message: str) -> QueryError {
+    QueryError { path: path.clone(), message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryLimits {
+    pub default_limit: u32 = 50u32,
+    pub max_limit: u32 = 1000u32,
+    pub max_filter_depth: u64 = 8,
+    pub max_filter_nodes: u64 = 64,
+    pub max_order_terms: u64 = 16,
+    pub max_list_len: u64 = 100,
+    pub max_include_depth: u64 = 3,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Asc, Desc }
+
+@derive(Eq, Show)
+pub struct OrderTerm {
+    pub column: str,
+    pub direction: Direction,
+}
+
+/// A leaf keeps the exact JSON operand after validation with the column's Blood codec.
+@derive(Eq, Show)
+pub enum FilterNode {
+    Leaf { column: str, operator: str, value_json: str },
+    And { children: Vec<FilterNode> },
+    Or { children: Vec<FilterNode> },
+}
+
+/// The root has no incoming edge. Children retain both sets of join keys for planning.
+@derive(Eq, Show)
+pub struct QueryNode {
+    pub model: str,
+    pub relation: Option<RelationMeta> = .None,
+    pub select: Option<Vec<str>> = .None,
+    pub includes: Vec<QueryNode> = [],
+    pub filters: Vec<FilterNode> = [],
+    pub order_by: Vec<OrderTerm> = [],
+    pub limit: Option<u32> = .None,
+    pub offset: Option<u32> = .None,
+}
+
+pub struct TypedQuery<C> {
+    priv node: QueryNode,
+}
+
+pub fn TypedQuery.new<C: Queryable>() -> TypedQuery<C> {
+    TypedQuery<C> { node: QueryNode { model: Queryable.model_name<C>() } }
+}
+
+pub fn TypedQuery.raw<C>(q: TypedQuery<C>) -> view QueryNode {
+    q.node
+}

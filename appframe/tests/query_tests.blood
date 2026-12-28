@@ -1,0 +1,125 @@
+namespace appframe
+
+test "query graph validates using model codecs" {
+    let g = QueryGraph.new().add<TestOrder.Column>().add<TestCategory.Column>()
+    assert (try g.parse<TestOrder.Column>(r#"{"filters":{"net__gte":true}}"#)).is_err()
+    assert (try g.parse<TestOrder.Column>(r#"{"filters":{"net__gte":5}}"#)).is_ok()
+    assert TestOrder.query().raw().model == "TestOrder"
+}
+
+test "query parser walks declared relations" {
+    let graph = QueryGraph.new().add<TestOrder.Column>().add<TestCategory.Column>()
+    let query = graph.parse<TestOrder.Column>(r#"{"include":{"category":{"select":["name"]}},"filters":{"net__gte":10},"order_by":["created_at desc"]}"#)?
+    assert query.raw().includes[0].model == "TestCategory"
+    assert query.raw().order_by[0].direction == .Desc
+}
+
+test "typed query builds the wire tree" {
+    let g = QueryGraph.new().add<TestOrder.Column>().add<TestCategory.Column>()
+    let edge = g.relation<TestOrder.Column, TestCategory.Column>(TestOrder.relations().category)?
+    let fields = TestOrder.fields()
+    let q = TestOrder.query()
+        .select([.Id])
+        .filters([fields.net__gte.bind(TestAmount { value: 10 })])
+        .order_by([fields.created_at__order.desc()])
+        .include(edge, TestCategory.query().select([.Name]))?
+    let parsed = g.parse<TestOrder.Column>(r#"{"select":["id"],"include":{"category":{"select":["name"]}},"filters":{"net__gte":10},"order_by":["created_at desc"]}"#)?
+    assert q.raw() == parsed.raw()
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "test_search",
+    spec: """
+        primary_key: id
+        filters: {
+            id: [eq, any, not_any, between, not_between],
+            title: [eq, neq, like],
+            tags: [contains, not_contains, contains_all, not_contains_all, overlaps, not_overlaps],
+        }
+        order: [id]
+    """,
+)
+pub struct TestSearch {
+    pub id: i32,
+    pub title: Option<str> = .None,
+    @Model(pg_type: "text[]", sqlite_type: "text")
+    pub tags: Vec<str>,
+}
+
+test "query operand shapes and grouped conditions round trip" {
+    let f = TestSearch.fields()
+    let built = TestSearch.query().filters([
+        f.id__between.bind(1i32, 3i32),
+        f.tags__contains.bind("blue"),
+        f.tags__overlaps.bind(["green", "red"]),
+        Filter.any([
+            f.title.bind(.None),
+            f.title__like.bind("a%"),
+        ]),
+    ])
+    let query = parse_query<TestSearch.Column>(built.to_json()?)?
+    assert query.raw() == built.raw()
+    let other = parse_query<TestSearch.Column>(r#"{"select":["title","id","title"],"filters":{"or":[{"id":1,"title__neq":null},{"title__like":"b%"}]},"order_by":["id"],"limit":0,"offset":4}"#)?
+    assert other.raw().select == .Some(["title","id"])
+    assert other.raw().filters[0] is .Or { children } && children[0] is .And { .. }
+    assert other.raw().limit == .Some(0u32)
+    assert other.raw().offset == .Some(4u32)
+    assert parse_query<TestSearch.Column>(other.to_json()?)?.raw() == other.raw()
+    let repeated = TestSearch.query().filters([f.title__like.bind("a%"), f.title__like.bind("%b")])
+    let parsed = parse_query<TestSearch.Column>(repeated.to_json()?)?
+    assert parsed.raw().filters[0] is .And { children } && children.len() == 2
+}
+
+test "query rejects forbidden fields malformed operands and ambiguous JSON" {
+    let inputs: Vec<str> = [
+        "",
+        r#"{"limit":1,"limit":2}"#, r#"{"limit":1,"\u006cimit":2}"#,
+        r#"{"filter":{}}"#, r#"{"select":["unknown"]}"#,
+        r#"{"order_by":["title"]}"#, r#"{"order_by":["id desc extra"]}"#, r#"{"order_by":["id drop"]}"#,
+        r#"{"filters":{"id":1,"id":2}}"#, r#"{"filters":{"id":null}}"#,
+        r#"{"filters":{"id":2147483648}}"#, r#"{"filters":{"id":"3"}}"#,
+        r#"{"filters":{"id__any":[]}}"#, r#"{"filters":{"id__any":[1,"two"]}}"#,
+        r#"{"filters":{"id__between":[1]}}"#, r#"{"filters":{"title__eq":null}}"#,
+        r#"{"filters":{"id__like":"x"}}"#, r#"{"filters":{"title__is_null":false}}"#,
+        r#"{"filters":{"tags__contains":["x"]}}"#, r#"{"filters":{"tags__contains_all":[5]}}"#,
+        r#"{"filters":{"and":[]}}"#, r#"{"filters":{"or":[{}]}}"#, r#"{"filters":{"or":[1]}}"#,
+        r#"{"filters":{"id__wat":1}}"#, r#"{"filters":{"unknown":true}}"#,
+        r#"{"limit":1001}"#, r#"{"limit":-1}"#, r#"{"offset":4294967296}"#, r#"{"offset":2.5}"#,
+        r#"{"include":[]}"#, r#"{"include":{"missing":{}}}"#, r#"{} {}"#,
+    ]
+    for json in inputs {
+        assert (try parse_query<TestSearch.Column>(json)).is_err()
+    }
+}
+
+test "query enforces configured limits and route defaults" {
+    let g = QueryGraph.new().add<TestSearch.Column>()
+    let limits = QueryLimits {
+        max_limit: 10, max_order_terms: 1, max_filter_nodes: 2, max_filter_depth: 1, max_list_len: 2,
+    }
+    assert g.parse_param<TestSearch.Column>(.None, limits)?.raw().limit == .Some(10u32)
+    assert g.parse_param<TestSearch.Column>(.Some("  "))?.raw().limit == .Some(50u32)
+    assert g.parse<TestSearch.Column>("{}")?.raw().limit.is_none()
+    assert (try g.parse_param<TestSearch.Column>(.Some("%%%"))).is_err()
+    let encoded = std.enc.base64_str(r#"{"filters":{"id__any":[1,2]}}"#, .Standard)
+    let query = g.parse_param<TestSearch.Column>(.Some(move encoded), limits)?
+    assert query.raw().filters[0] is .Leaf { operator: "any", .. }
+    let inputs: Vec<str> = [
+        r#"{"limit":11}"#, r#"{"filters":{"id__any":[1,2,3]}}"#,
+        r#"{"order_by":["id","id desc"]}"#, r#"{"filters":{"or":[{"id":1},{"id":2}]}}"#,
+        r#"{"filters":{"or":[{"and":[{"id":1}]}]}}"#,
+    ]
+    for json in inputs { assert (try g.parse<TestSearch.Column>(json, limits)).is_err() }
+}
+
+test "query rejects hidden unregistered and mismatched relations" {
+    let g = QueryGraph.new().add<TestOrder.Column>().add<TestCategory.Column>()
+    assert (try g.relation<TestOrder.Column, TestOrder.Column>(TestOrder.relations().category)).is_err()
+    assert (try g.parse<TestOrder.Column>(r#"{"include":{"category_hidden":{}}}"#)).is_err()
+    assert (try parse_query<TestOrder.Column>(r#"{"include":{"category":{}}}"#)).is_err()
+    assert (try g.parse<TestOrder.Column>(r#"{"include":{"category":{"select":["net"]}}}"#)).is_err()
+    assert (try g.parse<TestOrder.Column>(r#"{"include":{"category":{},"category":{}}}"#)).is_err()
+    let rel = g.relation<TestOrder.Column, TestCategory.Column>(TestOrder.relations().category)?
+    assert (try TestOrder.query().include(rel, TestCategory.query().limit(2))).is_err()
+}

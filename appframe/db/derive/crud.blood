@@ -1,7 +1,7 @@
 /// Comptime CRUD companion-type derivers sharing `@appframe.Model(...)` metadata.
 ///
 /// Granular derives:
-/// - `appframe.Query`  -> `{T}.Column` (+ `sql_name`, `from_name`, `all`, `Eq`, `Show`) & `{T}.Select`
+/// - `appframe.Query`  -> `{T}.Column`, `{T}.Select`, `{T}.query()`, `{T}.fields()`, `{T}.relations()`
 /// - `appframe.Insert` -> `{T}.Insert`
 /// - `appframe.Patch`  -> `{T}.Patch`
 /// - `appframe.Delete` -> `{T}.Key` & `{T}.Delete`
@@ -21,10 +21,23 @@ namespace appframe
         "impl std.Eq for {T}.Column",
         "impl std.Show for {T}.Column",
         "struct {T}.Select",
+        "impl appframe.Queryable for {T}.Column",
+        "fn {T}.query",
+        "struct {T}.Fields",
+        "fn {T}.fields",
+        "struct {T}.Relations",
+        "fn {T}.relations",
     ],
     forward_derives: ["{T}.Select"],
     uses: [
+        ModelMeta, ModelKind, AutoIncrement, OnAction, Cardinality,
+        ColumnMeta, ForeignKeyMeta, UniqueMeta, IndexMeta, RelationMeta,
+        make_model, make_column, make_fk, make_unique, make_index, make_relation,
+        new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
+        push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
+        Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
     ],
@@ -69,6 +82,12 @@ pub trait Delete {}
         "impl std.Eq for {T}.Column",
         "impl std.Show for {T}.Column",
         "struct {T}.Select",
+        "impl appframe.Queryable for {T}.Column",
+        "fn {T}.query",
+        "struct {T}.Fields",
+        "fn {T}.fields",
+        "struct {T}.Relations",
+        "fn {T}.relations",
         "struct {T}.Insert",
         "struct {T}.Patch",
         "struct {T}.Key",
@@ -82,6 +101,8 @@ pub trait Delete {}
         new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
+        Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.FieldPatch, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
     ],
@@ -246,7 +267,56 @@ priv fn dm_emit_query_items(
         fields: sel_fields,
     }
 
-    [item_col_enum, item_sql_name, item_from_name, item_all, item_eq, item_show, item_select]
+    let queryable = std.meta.declared_use(s, "appframe.Queryable")?
+    let validator = std.meta.declared_use(s, "appframe.accepts_json")?
+    let query = std.meta.declared_use(s, "appframe.TypedQuery")?
+    let new_query = std.meta.declared_use(s, "appframe.TypedQuery.new")?
+    let meta = if base_idx == 1u64 {
+        dm_call(mut b, std.meta.emitted_def(0u64), [])
+    } else {
+        let std.meta.Item.Fn { body, .. } = dm_emit_meta_fn(mut b, s, plan)? else {
+            fail dm_refuse("", "missing model metadata")
+        }
+        body
+    }
+    let accepts = dm_bool(mut b, false)
+    for c in plan.columns {
+        let check = dm_call_typed(mut b, validator, [c.inner_ty], [dm_read(std.meta.param(mut b, 1u32))])
+        if dq_element(b, s, c) is .Some(elem) {
+            check = std.meta.push_expr(mut b, std.meta.ExprNode.If {
+                cond: std.meta.param(mut b, 2u32),
+                then_branch: dm_call_typed(mut b, validator, [elem], [dm_read(std.meta.param(mut b, 1u32))]),
+                else_branch: check,
+            })
+        }
+        accepts = std.meta.push_expr(mut b, std.meta.ExprNode.If {
+            cond: dm_call(mut b, u_str_eq, [dm_read(std.meta.param(mut b, 0u32)), dm_read(dm_str(mut b, c.name))]),
+            then_branch: check,
+            else_branch: accepts,
+        })
+    }
+    let item_queryable = std.meta.Item.Impl {
+        trait_def: queryable,
+        self_type: col_ty,
+        fns: [
+            std.meta.ImplFn { name: "query_meta", overflow: .Default, body: meta },
+            std.meta.ImplFn { name: "model_name", overflow: .Default, body: dm_str(mut b, plan.short_name) },
+            std.meta.ImplFn { name: "column_name", overflow: .Default, body: dm_call(mut b, sql_name_def, [dm_read(std.meta.param(mut b, 0u32))]) },
+            std.meta.ImplFn { name: "accepts", overflow: .Default, body: accepts },
+        ],
+    }
+    let item_query = std.meta.Item.Fn {
+        name: "${plan.short_name}.query",
+        params: [],
+        return_type: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: query, args: [col_ty] }),
+        needs: [],
+        overflow: .Default,
+        body: dm_call_typed(mut b, new_query, [col_ty], []),
+    }
+    let items: Vec<std.meta.Item> = [item_col_enum, item_sql_name, item_from_name, item_all, item_eq, item_show, item_select, item_queryable, item_query]
+    let index = base_idx + items.len()
+    for item in move dq_fields(mut b, s, plan, col_ty, index)? { items.push(move item) }
+    items
 }
 
 priv fn dm_emit_insert_item(

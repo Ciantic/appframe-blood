@@ -1,0 +1,40 @@
+namespace appframe
+
+/// The invoice models store fixed-point decimals as text. Up to 18 digits fit in
+/// SQLite's signed integer type, avoiding precision loss from a cast to REAL.
+priv fn sqlite_scale(c: ColumnMeta, dialect: Dialect) -> Option<u64> {
+    if dialect != .Sqlite || c.sqlite_type != "text" || !c.pg_type.starts_with("numeric(") || !c.pg_type.ends_with(")") {
+        return .None
+    }
+    let parts = c.pg_type[8..c.pg_type.len() - 1].clone().split(",")
+    if parts.len() != 2 { return .None }
+    let precision = (try std.num.parse_u64(parts[0].trim())).ok()?
+    let scale = (try std.num.parse_u64(parts[1].trim())).ok()?
+    if precision > 18 || scale > precision { return .None }
+    .Some(scale)
+}
+
+priv fn decimal_column(name: str, scale: u64) -> str {
+    let zeros = "000000000000000000"[0..scale]
+    let dot = "instr(${name}, '.')"
+    let padded = "CASE WHEN ${dot} > 0 THEN substr(${name} || '${zeros}', 1, ${dot} + ${scale}) ELSE ${name} || '${zeros}' END"
+    "CAST(replace(${padded}, '.', '') AS INTEGER)"
+}
+
+priv fn decimal_units(value: std.json.DocNode, scale: u64, path: str) -> i64 fails { QueryError } {
+    let text = value.as_str() ?? value.encode()
+    let parts = text.split(".")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() || parts[0] == "-" {
+        fail query_error(path, "invalid decimal")
+    }
+    if parts.len() == 2 && parts[1].is_empty() { fail query_error(path, "invalid decimal") }
+    let digits = parts[0].clone()
+    let fraction = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if fraction.len() > scale { fail query_error(path, "too many fractional digits") }
+    digits.push(fraction)
+    for _ in fraction.len()..scale { digits.push("0") }
+    try { std.num.parse_i64(digits)? } catch {
+        std.Malformed { .. } => fail query_error(path, "invalid decimal"),
+        std.Overflow { .. } => fail query_error(path, "decimal out of range"),
+    }
+}

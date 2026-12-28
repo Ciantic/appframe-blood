@@ -1,0 +1,63 @@
+namespace appframe
+
+/// Supply tuples in relation.local_keys order. A NULL component cannot match a child.
+/// Deduplicate before chunking so a row can never appear in two successive batches.
+pub fn PlannedInclude.batches(
+    plan: PlannedInclude, keys: [Vec<std.json.Value>], sqlite_bind_limit: u64 = 900,
+) -> Vec<RenderedQuery> fails { QueryError } {
+    let width = plan.key_types.len()
+    let unique: Vec<u64> = []
+    let seen = Set.new<str>()
+    let validate = plan.validate
+    for i in 0u64..keys.len() {
+        let row: view Vec<std.json.Value> = keys[i]
+        if row.len() != width { fail query_error(plan.path, "wrong parent key width") }
+        let missing = for j in 0u64..width {
+            if row[j].is_null() { break true }
+            let name = plan.relation.target_keys[j]
+            if !validate(name, row[j].encode(), false) { fail query_error(plan.path, "invalid parent key for ${name}") }
+        } else { false }
+        if !missing && seen.insert(std.json.encode(row)) { unique.push(i) }
+    }
+    let out: Vec<RenderedQuery> = []
+    if unique.is_empty() { return out }
+    if plan.dialect == .Postgres {
+        let params: Vec<SqlParam> = []
+        for j in 0u64..width {
+            let values: Vec<std.json.Value> = []
+            for index in unique { values.push(keys[index][j].clone()) }
+            params.push(SqlParam {
+                sql_type: "${plan.key_types[j]}[]",
+                value: std.json.Value.List { items: move values.items },
+            })
+        }
+        for param in plan.params { params.push(param.clone()) }
+        out.push(RenderedQuery { sql: plan.sql.clone(), params })
+        return out
+    }
+    if sqlite_bind_limit < plan.params.len() + width {
+        fail query_error(plan.path, "SQLite bind limit cannot accommodate one parent key")
+    }
+    let chunk = (sqlite_bind_limit - plan.params.len()) / width
+    let tuple = sqlite_tuple(width)
+    let start: u64 = 0
+    while start < unique.len() {
+        let end = start + std.num.min(chunk, unique.len() - start)
+        let sql = plan.sql[0..plan.key_end].clone()
+        let params: Vec<SqlParam> = []
+        for i in start..end {
+            if i != start { sql.push(", ${tuple}") }
+            for j in 0u64..width {
+                params.push(SqlParam {
+                    sql_type: plan.key_types[j].clone(),
+                    value: keys[unique[i]][j].clone(),
+                })
+            }
+        }
+        sql.push(plan.sql[plan.key_end..plan.sql.len()])
+        for param in plan.params { params.push(param.clone()) }
+        out.push(RenderedQuery { sql, params })
+        start = end
+    }
+    out
+}

@@ -1,0 +1,111 @@
+namespace appframe
+
+/// The HTTP layer handles percent decoding. Both JSON and Base64(URL) are accepted in q.
+pub fn QueryGraph.parse_param<C: Queryable>(
+    graph: QueryGraph, q: Option<str>, limits: QueryLimits = QueryLimits {},
+) -> TypedQuery<C> fails { QueryError } {
+    let text = (q ?? "").trim()
+    let json = if text.is_empty() {
+        "{}"
+    } else if text.starts_with("{") {
+        text.clone()
+    } else {
+        let alphabet: std.enc.Base64 = if text.ends_with("=") { .Url } else { .UrlNoPad }
+        try {
+            let bytes = std.enc.base64_decode_vec(text.replace("+", "-").replace("/", "_"), alphabet)?
+            std.text.from_utf8(bytes)?
+        } catch {
+            std.Malformed { .. } => fail query_error("q", "expected JSON or Base64-encoded UTF-8"),
+        }
+    }
+    let query = graph.parse<C>(json, limits)?
+    if query.node.limit.is_none() {
+        query.node.limit = .Some(std.num.min(limits.default_limit, limits.max_limit))
+    }
+    query
+}
+
+pub fn TypedQuery.to_json<C>(query: TypedQuery<C>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    write_query(mut w, query.node)?
+    w.finish()
+}
+
+priv fn write_query(mut w: std.json.Writer, q: QueryNode) fails { std.json.Bad } {
+    w.begin_object()
+    if q.select is .Some(columns) { w.field("select", columns) }
+    if !q.includes.is_empty() {
+        w.key("include")
+        w.begin_object()
+        for child in q.includes {
+            if child.relation is .Some(edge) {
+                w.key(edge.name)
+                write_query(mut w, child)?
+            }
+        }
+        w.end_object()
+    }
+    if !q.filters.is_empty() {
+        w.key("filters")
+        w.begin_object()
+        let seen = Set.new<str>()
+        let repeated = false
+        for filter in q.filters {
+            if !seen.insert(filter_key_name(filter)) { repeated = true }
+        }
+        // A JSON object cannot express two predicates with the same key.
+        if repeated {
+            write_group(mut w, "and", q.filters.view_of())?
+        } else {
+            for filter in q.filters { write_filter(mut w, filter)? }
+        }
+        w.end_object()
+    }
+    if !q.order_by.is_empty() {
+        w.key("order_by")
+        w.begin_array()
+        for term in q.order_by {
+            if term.direction == .Desc { w.str("${term.column} desc") }
+            else { w.str(term.column) }
+        }
+        w.end_array()
+    }
+    w.field_opt("limit", q.limit)
+    w.field_opt("offset", q.offset)
+    w.end_object()
+}
+
+priv fn filter_key_name(filter: FilterNode) -> str {
+    match filter {
+        .And { .. } => "and",
+        .Or { .. } => "or",
+        .Leaf { column, operator, value_json } => {
+            if operator == "eq" || (value_json == "null" && operator == "is_null") {
+                column.clone()
+            } else if value_json == "null" && operator == "is_not_null" {
+                "${column}__neq"
+            } else {
+                "${column}__${operator}"
+            }
+        },
+    }
+}
+
+priv fn write_group(mut w: std.json.Writer, key: str, children: [FilterNode]) fails { std.json.Bad } {
+    w.key(key)
+    w.begin_array()
+    for child in children {
+        w.begin_object()
+        write_filter(mut w, child)?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_filter(mut w: std.json.Writer, filter: FilterNode) fails { std.json.Bad } {
+    match filter {
+        .Leaf { value_json, .. } => w.field_raw(filter_key_name(filter), value_json)?,
+        .And { children } => write_group(mut w, "and", children.view_of())?,
+        .Or { children } => write_group(mut w, "or", children.view_of())?,
+    }
+}

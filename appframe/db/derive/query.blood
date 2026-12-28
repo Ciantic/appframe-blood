@@ -1,0 +1,105 @@
+namespace appframe
+
+priv fn dq_element(b: std.meta.Builder, s: std.meta.Schema, c: ParsedCol) -> Option<std.meta.Ty> {
+    if c.pg_type.ends_with("[]") {
+        if b.types[c.inner_ty.id] is std.meta.TyNode.Named { def, args } {
+            let info = std.meta.def_info(s, def)
+            if args.len() == 1 && (info.path == "std.Vec" || info.name == "Vec" || info.name == "std.Vec") {
+                return .Some(args[0])
+            }
+        }
+    }
+    .None
+}
+
+priv fn dq_fields(
+    mut b: std.meta.Builder, s: std.meta.Schema, plan: PlannedModel, col_ty: std.meta.Ty, index: u64,
+) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    let filter_ty = std.meta.declared_use(s, "appframe.FilterKey")?
+    let range_ty = std.meta.declared_use(s, "appframe.RangeKey")?
+    let range_fn = std.meta.declared_use(s, "appframe.range_key")?
+    let order_ty = std.meta.declared_use(s, "appframe.OrderKey")?
+    let filter_fn = std.meta.declared_use(s, "appframe.filter_key")?
+    let order_fn = std.meta.declared_use(s, "appframe.order_key")?
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let fields: Vec<std.meta.StructField> = []
+    let values: Vec<std.meta.FieldInit> = []
+    for c in plan.columns {
+        for op in c.query_ops {
+            let name = if op == "eq" { c.name.clone() } else { "${c.name}__${op}" }
+            let range = op == "between" || op == "not_between"
+            let arg = if op == "eq" || op == "neq" {
+                c.field_ty
+            } else if op == "any" || op == "not_any" {
+                std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [c.inner_ty] })
+            } else if op == "is_null" || op == "is_not_null" {
+                std.meta.push_ty(mut b, std.meta.TyNode.Bool)
+            } else if op == "contains" || op == "not_contains" {
+                dq_element(b, s, c) ?? c.inner_ty
+            } else {
+                c.inner_ty
+            }
+            fields.push(std.meta.StructField {
+                name: name.clone(),
+                ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: if range { range_ty } else { filter_ty }, args: [col_ty, arg] }),
+            })
+            values.push(std.meta.FieldInit {
+                name,
+                value: dm_call_typed(mut b, if range { range_fn } else { filter_fn }, [col_ty, arg], [
+                    dm_read(dm_str(mut b, c.name)), dm_read(dm_str(mut b, op)),
+                ]),
+            })
+        }
+        if c.orderable {
+            let name = "${c.name}__order"
+            fields.push(std.meta.StructField {
+                name: name.clone(),
+                ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: order_ty, args: [col_ty] }),
+            })
+            values.push(std.meta.FieldInit {
+                name,
+                value: dm_call_typed(mut b, order_fn, [col_ty], [dm_read(dm_str(mut b, c.name))]),
+            })
+        }
+    }
+    let items = dq_handles(mut b, plan.short_name, "Fields", "fields", index, move fields, move values)
+    let relation_ty = std.meta.declared_use(s, "appframe.RelationKey")?
+    let relation_fn = std.meta.declared_use(s, "appframe.relation_key")?
+    let keys: Vec<std.meta.StructField> = []
+    let relations: Vec<std.meta.FieldInit> = []
+    for edge in plan.relations {
+        if !edge.includable { continue }
+        keys.push(std.meta.StructField {
+            name: edge.name.clone(),
+            ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: relation_ty, args: [col_ty] }),
+        })
+        relations.push(std.meta.FieldInit {
+            name: edge.name.clone(),
+            value: dm_call_typed(mut b, relation_fn, [col_ty], [dm_read(dm_str(mut b, edge.name))]),
+        })
+    }
+    let next = index + items.len()
+    for item in move dq_handles(mut b, plan.short_name, "Relations", "relations", next, move keys, move relations) {
+        items.push(move item)
+    }
+    items
+}
+
+priv fn dq_handles(
+    mut b: std.meta.Builder, model: str, record: str, constructor: str, index: u64,
+    move fields: Vec<std.meta.StructField>, move values: Vec<std.meta.FieldInit>,
+) -> Vec<std.meta.Item> {
+    [
+        std.meta.Item.Struct { name: "${model}.${record}", fields },
+        std.meta.Item.Fn {
+            name: "${model}.${constructor}",
+            params: [],
+            return_type: std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: index }),
+            needs: [],
+            overflow: .Default,
+            body: std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+                ty: std.meta.emitted_def(index), type_args: [], fields: values,
+            }),
+        },
+    ]
+}
