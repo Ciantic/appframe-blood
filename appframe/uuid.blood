@@ -1,0 +1,76 @@
+namespace appframe
+
+/// RFC 9562 UUIDv7, stored as a UUID and encoded as a canonical JSON string.
+@derive(Copy, Eq, Ord, Hash, DbType)
+@Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct UuidV7 { priv value: std.Uuid }
+
+/// Blood-side generator for the uuidv7 database default.
+pub fn uuidv7() -> UuidV7 needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    UuidV7 { value: std.Uuid.v7()? }
+}
+
+pub fn UuidV7.parse(s: str) -> UuidV7 fails { std.Malformed } {
+    let value = std.Uuid.parse(s)?
+    if value.version() != 7u8 { fail std.Malformed { at: 14 } }
+    // RFC 9562 reserves the high two bits of the low word for variant 10.
+    if (value.lo >> 62) != 2u64 {
+        fail std.Malformed { at: 19 }
+    }
+    UuidV7 { value }
+}
+
+pub fn UuidV7.text(id: UuidV7) -> str {
+    id.value.text()
+}
+
+impl Show for UuidV7 {
+    fn show(x: Self, mut s: str) {
+        x.value.push_text(mut s)
+    }
+}
+
+impl std.Json for UuidV7 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.text())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> UuidV7 fails { std.json.Bad } {
+        std.Json.from_json_at<UuidV7>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> UuidV7 fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try { UuidV7.parse(s)? } catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "UUIDv7", found: .Str },
+        }
+    }
+
+    fn absent() -> UuidV7 fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "UUIDv7", found: .Missing }
+    }
+}
+
+test "UUIDv7 generation and database defaults" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let id = uuidv7()?
+        assert id.text().starts_with("00000000-0000-7")
+        assert UuidV7.parse(id.text())? == id
+    }
+    let dt = UuidV7.db_type()
+    assert dt.pg_type == "uuid" && dt.sqlite_type == "text"
+    assert dt.pg_default == "uuidv7()" && dt.default_fn == "uuidv7"
+}
+
+test "UUIDv7 canonical text and checked JSON" {
+    let id = UuidV7.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F")?
+    assert "$id" == "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let json = std.json.encode(id)
+    assert json == "\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\""
+    assert std.json.decode<UuidV7>(json)? == id
+    assert (try UuidV7.parse("bad")) is .Err(_)
+    assert (try UuidV7.parse("017f22e2-79b0-4cc3-98c4-dc0c0c07398f")) is .Err(_)
+    assert (try UuidV7.parse("017f22e2-79b0-7cc3-cc4d-dc0c0c07398f")) is .Err(_)
+    assert (try std.json.decode<UuidV7>("\"bad\"")) is .Err(_)
+}

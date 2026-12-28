@@ -2,40 +2,40 @@ namespace invoice_service
 
 // ── Reusable DbType value types ─────────────────────────────────────────────────────────────
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct TenantId { pub value: str }
+pub struct TenantId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct SellerId { pub value: str }
+pub struct SellerId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct CustomerId { pub value: str }
+pub struct CustomerId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct InvoiceId { pub value: str }
+pub struct InvoiceId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct InvoiceRowId { pub value: str }
+pub struct InvoiceRowId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct InvoiceSentId { pub value: str }
+pub struct InvoiceSentId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct InvoiceRowSentId { pub value: str }
+pub struct InvoiceRowSentId { pub value: appframe.UuidV7 }
 
 @derive(Eq, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
@@ -337,7 +337,7 @@ pub struct InvoiceRowSent {
     pub total_amount: Money,
 }
 
-@derive(Eq, Show, std.Json, appframe.Model, appframe.Query)
+@derive(Copy, Eq, Show, std.Json, appframe.Model, appframe.Query)
 @appframe.Model(
     subquery_pg: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
     subquery_sqlite: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
@@ -421,9 +421,11 @@ test "invoice generated companion CRUD types" {
     assert Invoice.Column.sql_name(Invoice.Column.CustomerId) == "customer_id"
     assert Invoice.Column.from_name("total_amount") == .Some(Invoice.Column.TotalAmount)
 
-    // net_amount, tax_amount (readonly) and total_amount (virtual) are omitted from Invoice.Insert
+    let tenant_id = TenantId { value: appframe.UuidV7.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")? }
+    let id = InvoiceId { value: appframe.UuidV7.parse("017f22e2-79b1-7cc3-98c4-dc0c0c073990")? }
+    // Readonly and virtual amounts are omitted from Invoice.Insert.
     let ins = Invoice.Insert {
-        tenant_id: TenantId { value: "t-1" },
+        tenant_id,
     }
     assert ins.id is .None
     assert ins.customer_id is .None
@@ -431,7 +433,7 @@ test "invoice generated companion CRUD types" {
     let ins_json = std.json.encode<Invoice.Insert>(ins)
     assert std.json.decode<Invoice.Insert>(ins_json)? == ins
 
-    let patch = std.json.decode<Invoice.Patch>("{\"id\":\"inv-1\",\"tenant_id\":\"t-1\",\"version\":2,\"notes\":null,\"number\":\"INV-100\"}")?
+    let patch = std.json.decode<Invoice.Patch>("{\"id\":\"${id.value}\",\"tenant_id\":\"${tenant_id.value}\",\"version\":2,\"notes\":null,\"number\":\"INV-100\"}")?
     assert patch.notes is std.FieldPatch.Clear
     assert patch.number == std.FieldPatch.Set { value: "INV-100" }
     assert patch.customer_id is std.FieldPatch.Unchanged
@@ -440,12 +442,12 @@ test "invoice generated companion CRUD types" {
     assert sel.tenant_id.is_absent()
     assert sel.invoice_count.into_option() == .Some(4i64)
 
-    let key = Invoice.Key { id: InvoiceId { value: "inv-1" } }
+    let key = Invoice.Key { id }
     assert std.json.decode<Invoice.Key>(std.json.encode<Invoice.Key>(key))? == key
 
     let del = Invoice.Delete {
-        id: InvoiceId { value: "inv-1" },
-        tenant_id: TenantId { value: "t-1" },
+        id,
+        tenant_id,
         version: RowVersion { value: 2i64 },
     }
     assert std.json.decode<Invoice.Delete>(std.json.encode<Invoice.Delete>(del))? == del
