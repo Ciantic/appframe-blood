@@ -1,0 +1,155 @@
+namespace appframe
+
+/// String equality helper for generated `Column.from_name` and `Eq` impls.
+pub fn str_eq(a: str, b: str) -> bool { a == b }
+
+/// String append helper for generated `Show` impls.
+pub fn str_push(mut s: str, text: str) { s.push(text) }
+
+/// Splits a comma-separated identifier list (`"a, b"`) into trimmed non-empty names.
+pub fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw.byte(i) == 44u8 {
+            let part: str = raw[start..i].trim().clone()
+            if !part.is_empty() {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Helper for constructing `ColumnMeta` inside generated `@derive(appframe.Model)` code.
+pub fn make_column(
+    name: str,
+    pg_type: str,
+    sqlite_type: str,
+    nullable: bool,
+    primary_key: bool,
+    version: bool,
+    created_at: bool,
+    updated_at: bool,
+    tenant: bool,
+    unique: bool,
+    auto_increment: AutoIncrement,
+    pg_default: str,
+    sqlite_default: str,
+    default_fn: str,
+    orderable: bool,
+    move query_ops: Vec<str>,
+    readonly: bool = false,
+    virtual_pg: str = "",
+    virtual_sqlite: str = "",
+) -> ColumnMeta {
+    ColumnMeta {
+        name: name.clone(),
+        pg_type: pg_type.clone(),
+        sqlite_type: sqlite_type.clone(),
+        nullable,
+        primary_key,
+        version,
+        created_at,
+        updated_at,
+        tenant,
+        unique,
+        auto_increment,
+        pg_default: pg_default.clone(),
+        sqlite_default: sqlite_default.clone(),
+        default_fn: default_fn.clone(),
+        orderable,
+        query_ops,
+        readonly,
+        virtual_pg: virtual_pg.clone(),
+        virtual_sqlite: virtual_sqlite.clone(),
+    }
+}
+
+pub fn make_fk(
+    column: str,
+    scope: str,
+    target_table: str,
+    target_column: str,
+    on_delete: OnAction,
+    on_update: OnAction,
+) -> ForeignKeyMeta {
+    ForeignKeyMeta {
+        column: column.clone(),
+        scope: scope.clone(),
+        target_table: target_table.clone(),
+        target_column: target_column.clone(),
+        on_delete,
+        on_update,
+    }
+}
+
+pub fn make_unique(columns_csv: str) -> UniqueMeta {
+    UniqueMeta { columns: split_csv(columns_csv) }
+}
+
+pub fn make_index(name: str, columns_csv: str) -> IndexMeta {
+    IndexMeta { name: name.clone(), columns: split_csv(columns_csv) }
+}
+
+pub fn make_relation(
+    name: str,
+    target: str,
+    cardinality: Cardinality,
+    local_keys_csv: str,
+    target_keys_csv: str,
+    includable: bool,
+) -> RelationMeta {
+    RelationMeta {
+        name: name.clone(),
+        target: target.clone(),
+        cardinality,
+        local_keys: split_csv(local_keys_csv),
+        target_keys: split_csv(target_keys_csv),
+        includable,
+    }
+}
+
+pub fn make_model(
+    model_name: str,
+    move kind: ModelKind,
+    move columns: Vec<ColumnMeta>,
+    move foreign_keys: Vec<ForeignKeyMeta>,
+    move uniques: Vec<UniqueMeta>,
+    move indexes: Vec<IndexMeta>,
+    move relations: Vec<RelationMeta>,
+    pg_triggers: str = "",
+    sqlite_triggers: str = "",
+    move tiebreaker: Vec<str> = [],
+    move permissions: Vec<str> = [],
+) -> ModelMeta {
+    ModelMeta {
+        model_name: model_name.clone(),
+        kind,
+        columns,
+        foreign_keys,
+        uniques,
+        indexes,
+        relations,
+        pg_triggers: pg_triggers.clone(),
+        sqlite_triggers: sqlite_triggers.clone(),
+        tiebreaker,
+        permissions,
+    }
+}
+
+pub fn push_col(mut v: Vec<ColumnMeta>, move c: ColumnMeta) { v.push(move c) }
+pub fn push_fk(mut v: Vec<ForeignKeyMeta>, move fk: ForeignKeyMeta) { v.push(move fk) }
+pub fn push_unique(mut v: Vec<UniqueMeta>, move u: UniqueMeta) { v.push(move u) }
+pub fn push_index(mut v: Vec<IndexMeta>, move idx: IndexMeta) { v.push(move idx) }
+pub fn push_relation(mut v: Vec<RelationMeta>, move r: RelationMeta) { v.push(move r) }
+pub fn push_str(mut v: Vec<str>, s: str) { v.push(s.clone()) }
+pub fn new_cols() -> Vec<ColumnMeta> { [] }
+pub fn new_fks() -> Vec<ForeignKeyMeta> { [] }
+pub fn new_uniques() -> Vec<UniqueMeta> { [] }
+pub fn new_indexes() -> Vec<IndexMeta> { [] }
+pub fn new_relations() -> Vec<RelationMeta> { [] }
+pub fn new_strs() -> Vec<str> { [] }

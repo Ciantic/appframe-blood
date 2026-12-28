@@ -1,0 +1,124 @@
+namespace example_web_server
+
+pub fn open_todo_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    let ddl: str = todo_schema().ddl(appframe.Dialect.Sqlite)
+    let _ = db.exec(ddl)?
+    db
+}
+
+priv fn map_db_err(err: bsqlite.Error) -> TodoError {
+    TodoError.Db { message: bsqlite.error_text(err) }
+}
+
+priv fn todo_from_row(rows: bsqlite.RowSet, row: u64) -> Option<Todo> {
+    let id_v: view bsqlite.OwnedVal = rows.cell(row, 0u64)?
+    let title_v: view bsqlite.OwnedVal = rows.cell(row, 1u64)?
+    let done_v: view bsqlite.OwnedVal = rows.cell(row, 2u64)?
+    let id: i64 = id_v.as_i64()?
+    let title: str = title_v.as_str()?
+    let done_i: i64 = done_v.as_i64()?
+    .Some(Todo { id, title, done: done_i != 0i64 })
+}
+
+priv fn db_list_todos(mut db: bsqlite.Database) -> Vec<Todo> needs { std.sys.Fs } fails { TodoError } {
+    let rows: bsqlite.RowSet = try {
+        db.query("SELECT id, title, done FROM todos ORDER BY id;")?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    let todos: Vec<Todo> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if todo_from_row(rows, i) is .Some(t) {
+            todos.push(move t)
+        }
+        i = i + 1u64
+    }
+    todos
+}
+
+priv fn db_get_todo(mut db: bsqlite.Database, id: i64) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT id, title, done FROM todos WHERE id = ?;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.NotFound
+    }
+}
+
+priv fn db_create_todo(mut db: bsqlite.Database, body: CreateTodo) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    if body.title.trim().is_empty() {
+        fail TodoError.InvalidTitle
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(body.title)]
+    let rows: bsqlite.RowSet = try {
+        db.returning_params(
+            "INSERT INTO todos (title, done) VALUES (?, 0) RETURNING id, title, done;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.Db { message: "insert returned no row" }
+    }
+}
+
+priv fn db_update_todo(mut db: bsqlite.Database, id: i64, body: UpdateTodo) -> Todo needs { std.sys.Fs } fails { TodoError } {
+    let current: Todo = db_get_todo(mut db, id)?
+    let new_title: str = match body.title {
+        .Some(t) => {
+            if t.trim().is_empty() {
+                fail TodoError.InvalidTitle
+            }
+            t.clone()
+        },
+        .None => move current.title,
+    }
+    let new_done: bool = body.done ?? current.done
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(new_title),
+        bsqlite.OwnedVal.bool(new_done),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let rows: bsqlite.RowSet = try {
+        db.returning_params(
+            "UPDATE todos SET title = ?, done = ? WHERE id = ? RETURNING id, title, done;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if todo_from_row(rows, 0u64) is .Some(t) {
+        t
+    } else {
+        fail TodoError.NotFound
+    }
+}
+
+priv fn db_delete_todo(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { TodoError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let changed: i64 = try {
+        db.exec_params(
+            "DELETE FROM todos WHERE id = ?;",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail map_db_err(e),
+    }
+    if changed == 0i64 {
+        fail TodoError.NotFound
+    }
+}

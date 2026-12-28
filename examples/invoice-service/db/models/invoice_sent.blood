@@ -1,0 +1,55 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct InvoiceSentId { pub value: appframe.UuidV7 }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "invoice_sent",
+    spec: """
+        primary_key: id
+        write_guards: tenant_id
+        foreign_keys: {
+            tenant_id -> tenant(id),
+            invoice_id -> invoice(id) [scope = tenant_id],
+            customer_id -> customer(id) [scope = tenant_id],
+            seller_id -> seller(id) [scope = tenant_id],
+        }
+        unique: [(tenant_id, id)]
+        relations: {
+            invoice: Invoice on (tenant_id, invoice_id) = (tenant_id, id),
+            customer: Option<Customer> on (tenant_id, customer_id) = (tenant_id, id),
+            seller: Option<Seller> on (tenant_id, seller_id) = (tenant_id, id),
+            rows: Vec<InvoiceRowSent> on (tenant_id, id) = (tenant_id, invoice_sent_id),
+        }
+    """,
+)
+pub struct InvoiceSent {
+    @appframe.Model(inherit_default: true)
+    pub id: InvoiceSentId,
+    pub tenant_id: TenantId,
+    pub invoice_id: InvoiceId,
+    pub sent_at: Timestamp,
+    pub number: str,
+    pub customer_id: Option<CustomerId> = .None,
+    pub customer_name: str,
+    pub customer_email: str,
+    pub customer_address: str,
+    pub customer_business_id: str,
+    pub customer_e_invoice_address: Option<str> = .None,
+    pub customer_e_invoice_operator: Option<str> = .None,
+    pub seller_id: Option<SellerId> = .None,
+    pub seller_name: str,
+    pub seller_business_id: str,
+    pub seller_e_invoice_address: Option<str> = .None,
+    pub seller_e_invoice_operator: Option<str> = .None,
+    pub language: str,
+    pub issue_date: Timestamp,
+    pub due_date: Timestamp,
+    pub notes: str,
+    pub net_amount: Money,
+    pub tax_amount: Money,
+    pub total_amount: Money,
+}

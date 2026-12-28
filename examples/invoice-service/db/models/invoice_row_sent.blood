@@ -1,0 +1,39 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct InvoiceRowSentId { pub value: appframe.UuidV7 }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "invoice_row_sent",
+    spec: """
+        primary_key: id
+        write_guards: tenant_id
+        foreign_keys: {
+            tenant_id -> tenant(id),
+            invoice_sent_id -> invoice_sent(id) [scope = tenant_id, on_delete = cascade],
+        }
+        indexes: [
+            invoice_row_sent_invoice_sent_id_idx: (invoice_sent_id),
+        ]
+    """,
+)
+pub struct InvoiceRowSent {
+    @appframe.Model(inherit_default: true)
+    pub id: InvoiceRowSentId,
+    pub tenant_id: TenantId,
+    pub invoice_sent_id: InvoiceSentId,
+    pub description: str,
+    pub quantity: Quantity,
+    pub unit: str,
+    pub unit_price: Money,
+    pub tax_rate: TaxRate,
+    @appframe.Model(inherit_default: true)
+    pub net_amount: Money,
+    @appframe.Model(inherit_default: true)
+    pub tax_amount: Money,
+    @appframe.Model(inherit_default: true)
+    pub total_amount: Money,
+}

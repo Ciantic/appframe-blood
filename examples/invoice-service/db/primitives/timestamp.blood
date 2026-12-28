@@ -1,0 +1,6 @@
+namespace invoice_service
+
+@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+pub struct Timestamp { pub value: str }

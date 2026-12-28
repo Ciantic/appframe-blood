@@ -1,0 +1,38 @@
+namespace invoice_service
+
+test "invoice generated companion CRUD types" {
+    assert Invoice.Column.all().len() == 16u64
+    assert Invoice.Column.sql_name(Invoice.Column.CustomerId) == "customer_id"
+    assert Invoice.Column.from_name("total_amount") == .Some(Invoice.Column.TotalAmount)
+
+    let tenant_id = TenantId { value: appframe.UuidV7.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")? }
+    let id = InvoiceId { value: appframe.UuidV7.parse("017f22e2-79b1-7cc3-98c4-dc0c0c073990")? }
+    // Readonly and virtual amounts are omitted from Invoice.Insert.
+    let ins = Invoice.Insert {
+        tenant_id,
+    }
+    assert ins.id is .None
+    assert ins.customer_id is .None
+    assert ins.notes is .None
+    let ins_json = std.json.encode<Invoice.Insert>(ins)
+    assert std.json.decode<Invoice.Insert>(ins_json)? == ins
+
+    let patch = std.json.decode<Invoice.Patch>("{\"id\":\"${id.value}\",\"tenant_id\":\"${tenant_id.value}\",\"version\":2,\"notes\":null,\"number\":\"INV-100\"}")?
+    assert patch.notes is std.FieldPatch.Clear
+    assert patch.number == std.FieldPatch.Set { value: "INV-100" }
+    assert patch.customer_id is std.FieldPatch.Unchanged
+
+    let sel = CustomerInvoiceSummary.Select { invoice_count: appframe.Selected.Present { value: 4i64 } }
+    assert sel.tenant_id.is_absent()
+    assert sel.invoice_count.into_option() == .Some(4i64)
+
+    let key = Invoice.Key { id }
+    assert std.json.decode<Invoice.Key>(std.json.encode<Invoice.Key>(key))? == key
+
+    let del = Invoice.Delete {
+        id,
+        tenant_id,
+        version: RowVersion { value: 2i64 },
+    }
+    assert std.json.decode<Invoice.Delete>(std.json.encode<Invoice.Delete>(del))? == del
+}

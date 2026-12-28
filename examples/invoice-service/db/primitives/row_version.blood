@@ -1,0 +1,6 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
+pub struct RowVersion { pub value: i64 }

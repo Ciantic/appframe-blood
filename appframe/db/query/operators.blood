@@ -1,0 +1,31 @@
+namespace appframe
+
+/// Returns `true` when `op` is in the canonical `appframe` query operator allowlist.
+pub fn is_valid_query_op(op: str) -> bool {
+    op == "eq"
+        || op == "neq"
+        || op == "any"
+        || op == "not_any"
+        || op == "gt"
+        || op == "gte"
+        || op == "lt"
+        || op == "lte"
+        || op == "between"
+        || op == "not_between"
+        || op == "like"
+        || op == "not_like"
+        || op == "ilike"
+        || op == "not_ilike"
+        || op == "starts_with"
+        || op == "not_starts_with"
+        || op == "ends_with"
+        || op == "not_ends_with"
+        || op == "contains"
+        || op == "not_contains"
+        || op == "overlaps"
+        || op == "not_overlaps"
+        || op == "contains_all"
+        || op == "not_contains_all"
+        || op == "is_null"
+        || op == "is_not_null"
+}

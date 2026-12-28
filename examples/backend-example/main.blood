@@ -15,15 +15,3 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, appframe.SchemaEr
 
     std.sys.Stdio.write_out("-- SQLite schema\n${sqlite_sql}\n\n-- PostgreSQL schema\n${pg_sql}\n")?
 }
-
-test "backend_example emits invoice_service sql" {
-    let sqlite_sql = schema_sql(appframe.Dialect.Sqlite)
-    assert sqlite_sql.contains("CREATE TABLE \"customer\"")
-    assert sqlite_sql.contains("CREATE TABLE \"invoice\"")
-    assert sqlite_sql.contains("CREATE TABLE \"invoice_row\"")
-
-    let pg_sql = schema_sql(appframe.Dialect.Postgres)
-    assert pg_sql.contains("\"id\" uuid")
-    assert pg_sql.contains("timestamptz NOT NULL DEFAULT now()")
-    assert pg_sql.contains("GENERATED ALWAYS AS")
-}

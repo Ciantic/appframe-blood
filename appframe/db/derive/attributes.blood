@@ -1,0 +1,237 @@
+namespace appframe
+
+/// Attribute keys accepted inside `@appframe.Model(...)` on structs, `DbType` newtypes, and fields.
+pub struct ModelAttrs {
+    // ── Struct-level shape ──────────────────────────────────────────────────────────────────
+    /// Table name for a table model.
+    pub table: str = "",
+    /// Read-only subquery SQL for PostgreSQL and SQLite.
+    pub subquery_pg: str = "",
+    pub subquery_sqlite: str = "",
+    /// Database view name and SQL for PostgreSQL and SQLite.
+    pub view: str = "",
+    pub view_pg: str = "",
+    pub view_sqlite: str = "",
+    /// Marks a reusable column fragment spliced in via `@appframe.Model(flatten: true)`.
+    pub fragment: bool = false,
+    /// Optional `db_model!`-style table/subquery/view specification block.
+    pub spec: str = "",
+    /// Semicolon-separated composite unique constraints: `"tenant_id, id; ..."`.
+    pub uniques: str = "",
+    /// Semicolon-separated indexes: `"idx_name: col1, col2; ..."`.
+    pub indexes: str = "",
+    /// Semicolon-separated navigation relations:
+    /// `"invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; ..."`.
+    pub relations: str = "",
+    /// Raw PostgreSQL trigger DDL emitted after `CREATE TABLE` / `CREATE INDEX`.
+    pub pg_triggers: str = "",
+    /// Raw SQLite trigger DDL emitted after `CREATE TABLE` / `CREATE INDEX`.
+    pub sqlite_triggers: str = "",
+
+    // ── Field-level and DbType metadata ─────────────────────────────────────────────────────
+    pub primary_key: bool = false,
+    pub version: bool = false,
+    pub created_at: bool = false,
+    pub updated_at: bool = false,
+    pub tenant: bool = false,
+    pub unique: bool = false,
+    pub orderable: bool = false,
+    pub readonly: bool = false,
+    pub flatten: bool = false,
+    pub inherit_default: bool = false,
+    /// Auto-increment identity mode (`.None`, `.ByDefault`, or `.Always`).
+    pub auto_increment: AutoIncrement = AutoIncrement.None,
+    pub pg_type: str = "",
+    pub sqlite_type: str = "",
+    pub pg_default: str = "",
+    pub sqlite_default: str = "",
+    /// Blood-side default generator name (e.g. `"uuidv7"`) applied on insert when no SQL default is used.
+    pub default_fn: str = "",
+    /// Virtual generated column SQL expressions for PostgreSQL and SQLite.
+    pub virtual_pg: str = "",
+    pub virtual_sqlite: str = "",
+    /// Comma-separated allowed query operators: `"eq, any, gte"`.
+    pub query_ops: str = "",
+    /// Foreign key target.
+    pub fk_table: str = "",
+    pub fk_column: str = "",
+    pub fk_scope: str = "",
+    pub fk_on_delete: OnAction = OnAction.NoAction,
+    pub fk_on_update: OnAction = OnAction.NoAction,
+}
+
+priv fn dm_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn dm_short_name(full: str) -> str {
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < full.len() {
+        if full.byte(i) == '.' { last_dot = .Some(i) }
+        i = i + 1u64
+    }
+    match last_dot {
+        .Some(idx) => full[idx + 1u64..full.len()].clone(),
+        .None => full.clone(),
+    }
+}
+
+priv fn dm_split_sep(raw: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == sep {
+            let part: str = raw[start..i].trim().clone()
+            if !part.is_empty() {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn dm_find_byte(s: str, ch: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == ch { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn dm_expect_str(owner: str, arg: std.meta.AttrArg) -> str fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Str { value } => value.clone(),
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be a string literal"),
+    }
+}
+
+priv fn dm_expect_bool(owner: str, arg: std.meta.AttrArg) -> bool fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Bool { value } => value,
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be a boolean literal"),
+    }
+}
+
+priv fn dm_parse_on_action(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw.is_empty() || raw == "no_action" || raw == "NoAction" { ParsedVariant { variant: "NoAction" } }
+    else if raw == "restrict" || raw == "Restrict" { ParsedVariant { variant: "Restrict" } }
+    else if raw == "cascade" || raw == "Cascade" { ParsedVariant { variant: "Cascade" } }
+    else if raw == "set_null" || raw == "SetNull" { ParsedVariant { variant: "SetNull" } }
+    else if raw == "set_default" || raw == "SetDefault" { ParsedVariant { variant: "SetDefault" } }
+    else {
+        fail dm_refuse(owner, "unknown foreign key action `${raw}`; expected `no_action`, `restrict`, `cascade`, `set_null`, or `set_default`")
+    }
+}
+
+priv fn dm_parse_on_action_arg(owner: str, arg: std.meta.AttrArg) -> ParsedVariant fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Variant { name } => dm_parse_on_action(owner, name)?,
+        std.meta.AttrValue.Str { value } => dm_parse_on_action(owner, value)?,
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be an `OnAction` variant (e.g. `.Cascade`)"),
+    }
+}
+
+priv fn dm_parse_cardinality(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw == "One" || raw == "one" { ParsedVariant { variant: "One" } }
+    else if raw == "OptionalOne" || raw == "optional_one" { ParsedVariant { variant: "OptionalOne" } }
+    else if raw == "Many" || raw == "many" { ParsedVariant { variant: "Many" } }
+    else {
+        fail dm_refuse(owner, "unknown cardinality `${raw}`; expected `One`, `OptionalOne`, or `Many`")
+    }
+}
+
+priv fn dm_parse_autoinc(owner: str, raw: str) -> ParsedVariant fails { std.meta.Refused } {
+    if raw.is_empty() || raw == "None" || raw == "none" { ParsedVariant { variant: "None" } }
+    else if raw == "by_default" || raw == "ByDefault" { ParsedVariant { variant: "ByDefault" } }
+    else if raw == "always" || raw == "Always" { ParsedVariant { variant: "Always" } }
+    else {
+        fail dm_refuse(owner, "unknown `auto_increment` mode `${raw}`; expected `.ByDefault` or `.Always`")
+    }
+}
+
+priv fn dm_parse_autoinc_arg(owner: str, arg: std.meta.AttrArg) -> ParsedVariant fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Variant { name } => dm_parse_autoinc(owner, name)?,
+        std.meta.AttrValue.Str { value } => dm_parse_autoinc(owner, value)?,
+        _ => fail dm_refuse(owner, "attribute key `${arg.key}` must be an `AutoIncrement` variant (e.g. `.ByDefault`)"),
+    }
+}
+
+priv fn dm_snake_to_pascal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap: bool = true
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            cap = true
+        } else if cap && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+            cap = false
+        } else {
+            out.push_byte(b)
+            cap = false
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn dm_parse_relation_entry(entry: str) -> ParsedRelation fails { std.meta.Refused } {
+    let .Some(colon) = dm_find_byte(entry, ':') else {
+        fail dm_refuse("", "relation entry `${entry}` must start with `name: ...`")
+    }
+    let rel_name: str = entry[0u64..colon].trim().clone()
+    let spec: str = entry[colon + 1u64..entry.len()].trim().clone()
+    let bar1: Option<u64> = .None
+    let bar2: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < spec.len() {
+        if spec.byte(i) == '|' {
+            if bar1 is .None { bar1 = .Some(i) }
+            else if bar2 is .None { bar2 = .Some(i) }
+        }
+        i = i + 1u64
+    }
+    let .Some(b1) = bar1 else {
+        fail dm_refuse("", "relation `${rel_name}` must be `Target | Cardinality | local_keys -> target_keys`")
+    }
+    let .Some(b2) = bar2 else {
+        fail dm_refuse("", "relation `${rel_name}` must be `Target | Cardinality | local_keys -> target_keys`")
+    }
+    let target: str = dm_short_name(spec[0u64..b1].trim().clone())
+    let card_raw: str = spec[b1 + 1u64..b2].trim().clone()
+    let keys_raw: str = spec[b2 + 1u64..spec.len()].trim().clone()
+    let card = dm_parse_cardinality("", card_raw)?
+
+    let arrow: Option<u64> = .None
+    let j: u64 = 0u64
+    while j + 1u64 < keys_raw.len() {
+        if keys_raw.byte(j) == '-' && keys_raw.byte(j + 1u64) == '>' {
+            arrow = .Some(j)
+            break
+        }
+        j = j + 1u64
+    }
+    let .Some(ar) = arrow else {
+        fail dm_refuse("", "relation `${rel_name}` keys must contain `->`: `local_keys -> target_keys`")
+    }
+    let lkeys: str = keys_raw[0u64..ar].trim().clone()
+    let tkeys: str = keys_raw[ar + 2u64..keys_raw.len()].trim().clone()
+    if rel_name.is_empty() || target.is_empty() || lkeys.is_empty() || tkeys.is_empty() {
+        fail dm_refuse("", "relation `${rel_name}` has empty name, target, or keys")
+    }
+    ParsedRelation {
+        name: rel_name,
+        target,
+        cardinality: move card.variant,
+        local_keys_csv: lkeys,
+        target_keys_csv: tkeys,
+        includable: true,
+    }
+}

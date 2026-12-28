@@ -1,0 +1,85 @@
+namespace example_web_server
+
+test "websocket json-rpc 2.0 lifecycle via @ws_op" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            // @ws_op derives method names from the service fn names by default
+            let root_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"root\"}")
+            assert root_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"hello from example_web_server\\n\"}")
+
+            let echo_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":\"e1\",\"method\":\"echo_get\",\"params\":{\"msg\":\"hi ws\"}}")
+            assert echo_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":\"e1\",\"result\":\"hi ws\"}")
+
+            // CRUD via JSON-RPC 2.0
+            let empty_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"list_todos\"}")
+            assert empty_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[]}")
+
+            let created_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"create_todo\",\"params\":{\"body\":{\"title\":\"WS Todo\"}}}")
+            assert created_res is .Some(_)
+            let created_doc = std.json.decode<std.json.Value>(created_res ?? "")?
+            let created_todo_v = created_doc.get_view("result") ?? fail std.Malformed { at: 0u64 }
+            let created_todo = std.json.decode<Todo>(std.json.encode<std.json.Value>(created_todo_v))?
+            assert created_todo.id == 1i64 && created_todo.title == "WS Todo" && !created_todo.done
+
+            let updated_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"update_todo\",\"params\":{\"id\":1,\"body\":{\"done\":true}}}")
+            let updated_doc = std.json.decode<std.json.Value>(updated_res ?? "")?
+            let updated_todo_v = updated_doc.get_view("result") ?? fail std.Malformed { at: 0u64 }
+            let updated_todo = std.json.decode<Todo>(std.json.encode<std.json.Value>(updated_todo_v))?
+            assert updated_todo.done
+
+            let del_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"delete_todo\",\"params\":{\"id\":1}}")
+            assert del_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}")
+
+            // Missing todo returns JSON-RPC error
+            let missing_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"get_todo\",\"params\":{\"id\":99}}")
+            assert missing_res is .Some(_)
+            let missing_doc = std.json.decode<std.json.Value>(missing_res ?? "")?
+            assert missing_doc.get_view("error") is .Some(_)
+
+            // Notification (no id) returns None
+            let notif_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"method\":\"create_todo\",\"params\":{\"body\":{\"title\":\"Notify\"}}}")
+            assert notif_res is .None
+            assert TodoService.list_todos()?.len() == 1u64
+        }
+    }
+}
+
+test "websocket json-rpc 2.0 error codes and frame round-trip" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            let parse_err = std.json.decode<std.json.Value>(handle_ws_text("{bad json") ?? "")?
+            let parse_code = (parse_err.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(parse_code) == "-32700"
+
+            let inv_req = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"root\"}") ?? "")?
+            let inv_code = (inv_req.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(inv_code) == "-32600"
+
+            let nf = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"no.such\"}") ?? "")?
+            let nf_code = (nf.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(nf_code) == "-32601"
+
+            let ip = std.json.decode<std.json.Value>(handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_todo\",\"params\":{}}") ?? "")?
+            let ip_code = (ip.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
+            assert std.json.encode<std.json.Value>(ip_code) == "-32602"
+
+            // Frame encode/decode round-trip (masked client frame -> handle_ws_text -> unmasked server frame)
+            let req_text: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"echo_get\",\"params\":{\"msg\":\"framed\"}}"
+            let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+            let wire = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(req_text).view_of(), .Some(mask))
+            match http.ws_decode_frame(wire.view_of(), WS_MAX_PAYLOAD) {
+                http.WsDecoded.Frame { frame, consumed: _ } => {
+                    assert frame.masked && frame.opcode == http.WS_OPCODE_TEXT
+                    let text = std.bytes.to_str(frame.payload.view_of())?
+                    let reply = handle_ws_text(text) ?? ""
+                    assert reply == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"framed\"}"
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

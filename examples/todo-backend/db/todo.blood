@@ -1,0 +1,25 @@
+namespace example_web_server
+
+@derive(std.Json, Eq, Show, appframe.Table)
+@appframe.Model(
+    table: "todos",
+    spec: """
+        primary_key: id
+        filters: {
+            id: [eq, any],
+            title: [eq, neq, like],
+            done: [eq],
+        }
+    """,
+)
+pub struct Todo {
+    @appframe.Model(auto_increment: .ByDefault)
+    pub id: i64,
+    pub title: str,
+    @appframe.Model(pg_default: "false", sqlite_default: "0")
+    pub done: bool,
+}
+
+pub fn todo_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("todos").add_model(Todo.meta())
+}

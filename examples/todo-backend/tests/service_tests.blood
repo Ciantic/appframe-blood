@@ -1,0 +1,121 @@
+namespace example_web_server
+
+priv fn test_store() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = open_todo_db()?
+    std.sync.Shared.new_mutex(move db)
+}
+
+priv fn close_test_store(move store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move store) { move db =>
+        bsqlite.Database.close(move db)
+    }
+}
+
+test "root greeting" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
+            http.call(http.Method.Get, "/")
+        }
+        assert res.status == 200u16
+        assert std.bytes.to_str(res.body.as_bytes())? == "hello from example_web_server\n"
+    }
+}
+
+test "get echo" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
+            http.call(http.Method.Get, "/echo/hello")
+        }
+        assert res.status == 200u16
+        assert std.bytes.to_str(res.body.as_bytes())? == "hello"
+    }
+}
+
+test "todos crud lifecycle via generated http.App" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store), TodoService.Http.App } {
+            let empty_res = http.call(http.Method.Get, "/todos")
+            assert empty_res.status == 200u16
+            assert std.bytes.to_str(empty_res.body.as_bytes())? == "[]"
+
+            let created = http.call(
+                http.Method.Post,
+                "/todos",
+                "Content-Type: application/json\r\n",
+                "{\"title\":\"Try Blood\"}",
+            )
+            assert created.status == 201u16
+            let c: Todo = std.json.decode<Todo>(std.bytes.to_str(created.body.as_bytes())?)?
+            assert c.id == 1i64
+            assert c.title == "Try Blood"
+            assert !c.done
+
+            let fetched = http.call(http.Method.Get, "/todos/1")
+            assert fetched.status == 200u16
+            let f: Todo = std.json.decode<Todo>(std.bytes.to_str(fetched.body.as_bytes())?)?
+            assert f == c
+
+            let patched = http.call(
+                http.Method.Patch,
+                "/todos/1",
+                "Content-Type: application/json\r\n",
+                "{\"done\":true}",
+            )
+            assert patched.status == 200u16
+            let p: Todo = std.json.decode<Todo>(std.bytes.to_str(patched.body.as_bytes())?)?
+            assert p.id == 1i64
+            assert p.title == "Try Blood"
+            assert p.done
+
+            let deleted = http.call(http.Method.Delete, "/todos/1")
+            assert deleted.status == 204u16
+
+            let missing = http.call(http.Method.Get, "/todos/1")
+            assert missing.status == 404u16
+        }
+    }
+}
+
+test "todos crud via direct service call (no http)" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoServiceLive(store) } {
+            let c = TodoService.create_todo(CreateTodo { title: "Transport agnostic" })?
+            assert c.id == 1i64 && !c.done
+            let u = TodoService.update_todo(c.id, UpdateTodo { done: .Some(true) })?
+            assert u.title == "Transport agnostic" && u.done
+            let list = TodoService.list_todos()?
+            assert list.len() == 1u64
+            TodoService.delete_todo(c.id)?
+            assert TodoService.list_todos()?.is_empty()
+        }
+    }
+}
+
+test "todo generated companion CRUD types" {
+    assert Todo.Column.all().len() == 3u64
+    assert Todo.Column.sql_name(Todo.Column.Title) == "title"
+    assert Todo.Column.from_name("done") == .Some(Todo.Column.Done)
+
+    let ins = Todo.Insert { title: "Ship Blood" }
+    assert ins.id is .None
+    assert ins.done is .None
+    let ins_rt = std.json.decode<Todo.Insert>(std.json.encode<Todo.Insert>(ins))?
+    assert ins_rt == ins
+
+    let patch = std.json.decode<Todo.Patch>("{\"id\":1,\"done\":true}")?
+    assert patch.title is std.FieldPatch.Unchanged
+    assert patch.done == std.FieldPatch.Set { value: true }
+
+    let key = Todo.Key { id: 1i64 }
+    let del = Todo.Delete { id: 1i64 }
+    assert std.json.decode<Todo.Key>(std.json.encode<Todo.Key>(key))? == key
+    assert std.json.decode<Todo.Delete>(std.json.encode<Todo.Delete>(del))? == del
+}

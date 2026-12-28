@@ -1,0 +1,86 @@
+namespace invoice_service
+
+test "invoice schema metadata and relations" {
+    let seller_dt = SellerId.db_type()
+    assert seller_dt.pg_type == "uuid" && seller_dt.default_fn == "uuidv7"
+
+    let seller = Seller.meta()
+    assert seller.model_name == "Seller"
+    assert seller.columns.len() == 10u64
+    assert seller.columns[0].default_fn == "uuidv7"
+    assert seller.columns[0].pg_default == "uuidv7()"
+    assert seller.columns[0].sqlite_default == ""
+    assert seller.columns[0].is_insert_optional(appframe.Dialect.Sqlite)
+    assert seller.columns[0].is_insert_optional(appframe.Dialect.Postgres)
+    assert !seller.columns[1].is_insert_optional(appframe.Dialect.Postgres)
+    assert seller.columns[7].created_at && seller.columns[8].updated_at && seller.columns[9].version
+
+    let cust = Customer.meta()
+    assert cust.model_name == "Customer"
+    assert cust.columns.len() == 12u64
+    assert cust.relations.len() == 2u64
+    assert cust.relations[0].name == "invoices"
+    assert cust.relations[0].cardinality == appframe.Cardinality.Many
+
+    let inv = Invoice.meta()
+    assert inv.foreign_keys.len() == 3u64
+    assert inv.foreign_keys[1].scope == "tenant_id"
+    assert inv.foreign_keys[2].target_table == "seller"
+    assert inv.indexes.len() == 1u64
+    assert inv.relations.len() == 3u64
+    assert inv.columns[8].readonly && inv.columns[9].readonly
+    assert inv.columns[10].name == "total_amount" && inv.columns[10].is_generated()
+
+    let sent = InvoiceSent.meta()
+    assert sent.foreign_keys.len() == 4u64
+    assert sent.relations.len() == 4u64
+
+    let summary = CustomerInvoiceSummary.meta()
+    assert summary.kind is appframe.ModelKind.Subquery { .. }
+    assert summary.tiebreaker.len() == 2u64
+    assert summary.permissions.len() == 2u64
+    assert summary.ddl(appframe.Dialect.Sqlite) == ""
+}
+
+test "invoice schema validates and emits sqlite/postgres ddl" {
+    let schema = invoice_schema()
+    schema.validate(["tenant"])?
+
+    let sqlite_ddl = schema.ddl(appframe.Dialect.Sqlite)
+    assert sqlite_ddl.contains("CREATE TABLE \"seller\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"customer\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice_row\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice_sent\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"invoice_row_sent\"")
+    assert sqlite_ddl.contains("GENERATED ALWAYS AS (printf(")
+    assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"customer_id\") REFERENCES \"customer\" (\"tenant_id\", \"id\")")
+    assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"seller_id\") REFERENCES \"seller\" (\"tenant_id\", \"id\")")
+    assert sqlite_ddl.contains("FOREIGN KEY (\"tenant_id\", \"invoice_sent_id\") REFERENCES \"invoice_sent\" (\"tenant_id\", \"id\") ON DELETE CASCADE")
+    assert sqlite_ddl.contains("CREATE INDEX \"invoice_customer_id_idx\" ON \"invoice\" (\"customer_id\");")
+    assert sqlite_ddl.contains("CREATE INDEX \"invoice_row_sent_invoice_sent_id_idx\" ON \"invoice_row_sent\" (\"invoice_sent_id\");")
+    assert sqlite_ddl.contains("CREATE TRIGGER \"invoice_row_totals_delete\"")
+    assert !sqlite_ddl.contains("DEFAULT uuidv7()")
+
+    let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
+    assert pg_ddl.contains("\"id\" uuid NOT NULL DEFAULT uuidv7()")
+    assert pg_ddl.contains("timestamptz NOT NULL DEFAULT now()")
+    assert pg_ddl.contains("numeric(16,2)")
+    assert pg_ddl.contains("\"total_amount\" numeric(16,2) GENERATED ALWAYS AS (\"net_amount\" + \"tax_amount\") VIRTUAL NOT NULL")
+    assert pg_ddl.contains("CREATE TRIGGER \"invoice_row_totals\"")
+}
+
+test "invoice schema validation catches missing external fk table" {
+    let schema = invoice_schema()
+    let failed: bool = false
+    try {
+        schema.validate([])?
+    } catch {
+        appframe.SchemaError.MissingFkTable { target_table, .. } => {
+            assert target_table == "tenant"
+            failed = true
+        },
+        _ => assert false,
+    }
+    assert failed
+}

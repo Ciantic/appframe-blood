@@ -1,0 +1,25 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Show, std.Json, appframe.Model, appframe.Query)
+@appframe.Model(
+    subquery_pg: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
+    subquery_sqlite: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
+    spec: """
+        write_guards: tenant_id
+        tiebreaker: (tenant_id, customer_id)
+        permissions: ["invoice:read", "customer:read"]
+        relations: {
+            customer: Customer on (tenant_id, customer_id) = (tenant_id, id),
+        }
+        filters: {
+            tenant_id: [eq, any],
+            customer_id: [eq, any],
+        }
+        order: [invoice_count]
+    """,
+)
+pub struct CustomerInvoiceSummary {
+    pub tenant_id: TenantId,
+    pub customer_id: CustomerId,
+    pub invoice_count: i64,
+}

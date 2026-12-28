@@ -1,0 +1,203 @@
+namespace appframe
+
+/// Errors reported by [[ServiceSchema.validate]].
+@derive(Eq, Show)
+pub enum SchemaError {
+    DuplicateTable { name: str },
+    DuplicateColumn { model: str, column: str },
+    MissingLocalColumn { model: str, column: str },
+    MissingFkTable { model: str, column: str, target_table: str },
+    MissingFkColumn { model: str, column: str, target_table: str, target_column: str },
+    MissingRelationTarget { model: str, relation: str, target: str },
+    MissingSubqueryDep { subquery: str, table: str },
+}
+
+/// Collection of schema models belonging to one service.
+@derive(Eq, Show)
+pub struct ServiceSchema {
+    pub name: str,
+    pub models: Vec<ModelMeta> = [],
+    pub dependencies: Vec<str> = [],
+    pub subquery_deps: Vec<(str, str)> = [],
+}
+
+pub fn ServiceSchema.new(name: str) -> ServiceSchema {
+    ServiceSchema {
+        name: name.clone(),
+        models: [],
+        dependencies: [],
+        subquery_deps: [],
+    }
+}
+
+pub fn ServiceSchema.add_model(move s: ServiceSchema, move model: ModelMeta) -> ServiceSchema {
+    let models = move s.models
+    models.push(move model)
+    ServiceSchema {
+        name: move s.name,
+        models,
+        dependencies: move s.dependencies,
+        subquery_deps: move s.subquery_deps,
+    }
+}
+
+pub fn ServiceSchema.add_dependency(move s: ServiceSchema, dep: str) -> ServiceSchema {
+    let dependencies = move s.dependencies
+    dependencies.push(dep.clone())
+    ServiceSchema {
+        name: move s.name,
+        models: move s.models,
+        dependencies,
+        subquery_deps: move s.subquery_deps,
+    }
+}
+
+pub fn ServiceSchema.add_subquery_dep(move s: ServiceSchema, subquery: str, table: str) -> ServiceSchema {
+    let subquery_deps = move s.subquery_deps
+    subquery_deps.push((subquery.clone(), table.clone()))
+    ServiceSchema {
+        name: move s.name,
+        models: move s.models,
+        dependencies: move s.dependencies,
+        subquery_deps,
+    }
+}
+
+priv fn model_has_column(m: ModelMeta, col: str) -> bool {
+    for c in m.columns {
+        if c.name == col { return true }
+    }
+    false
+}
+
+priv fn find_table_index(models: [ModelMeta], table: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].kind is ModelKind.Table { name } {
+            if name == table { return .Some(i) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_model_index(models: [ModelMeta], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].model_name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Validates table/column uniqueness, foreign key targets, unique/index/tiebreaker columns,
+/// relation targets and keys, and subquery deps.
+///
+/// Foreign keys targeting tables declared in external service dependencies (`external_tables`)
+/// are accepted without error.
+pub fn ServiceSchema.validate(s: ServiceSchema, external_tables: [str] = []) fails { SchemaError } {
+    let seen_tables: Vec<str> = []
+    for m in s.models {
+        if m.kind is ModelKind.Table { name } {
+            for t in seen_tables {
+                if t == name {
+                    fail SchemaError.DuplicateTable { name: name.clone() }
+                }
+            }
+            seen_tables.push(name.clone())
+        }
+        let seen_cols: Vec<str> = []
+        for c in m.columns {
+            for prev in seen_cols {
+                if prev == c.name {
+                    fail SchemaError.DuplicateColumn { model: m.model_name.clone(), column: c.name.clone() }
+                }
+            }
+            seen_cols.push(c.name.clone())
+        }
+    }
+
+    for m in s.models {
+        for u in m.uniques {
+            for col in u.columns {
+                if !model_has_column(m, col) {
+                    fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: col.clone() }
+                }
+            }
+        }
+        for idx in m.indexes {
+            for col in idx.columns {
+                if !model_has_column(m, col) {
+                    fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: col.clone() }
+                }
+            }
+        }
+        for tb in m.tiebreaker {
+            if !model_has_column(m, tb) {
+                fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: tb.clone() }
+            }
+        }
+        for fk in m.foreign_keys {
+            if !model_has_column(m, fk.column) {
+                fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: fk.column.clone() }
+            }
+            if !fk.scope.is_empty() && !model_has_column(m, fk.scope) {
+                fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: fk.scope.clone() }
+            }
+            let is_external: bool = false
+            for ext in external_tables {
+                if ext == fk.target_table { is_external = true }
+            }
+            if !is_external {
+                let .Some(ti) = find_table_index(s.models.view_of(), fk.target_table) else {
+                    fail SchemaError.MissingFkTable {
+                        model: m.model_name.clone(),
+                        column: fk.column.clone(),
+                        target_table: fk.target_table.clone(),
+                    }
+                }
+                if !model_has_column(s.models[ti], fk.target_column) {
+                    fail SchemaError.MissingFkColumn {
+                        model: m.model_name.clone(),
+                        column: fk.column.clone(),
+                        target_table: fk.target_table.clone(),
+                        target_column: fk.target_column.clone(),
+                    }
+                }
+                if !fk.scope.is_empty() && !model_has_column(s.models[ti], fk.scope) {
+                    fail SchemaError.MissingFkColumn {
+                        model: m.model_name.clone(),
+                        column: fk.scope.clone(),
+                        target_table: fk.target_table.clone(),
+                        target_column: fk.scope.clone(),
+                    }
+                }
+            }
+        }
+        for rel in m.relations {
+            for col in rel.local_keys {
+                if !model_has_column(m, col) {
+                    fail SchemaError.MissingLocalColumn { model: m.model_name.clone(), column: col.clone() }
+                }
+            }
+            let .Some(rmi) = find_model_index(s.models.view_of(), rel.target) else {
+                fail SchemaError.MissingRelationTarget {
+                    model: m.model_name.clone(),
+                    relation: rel.name.clone(),
+                    target: rel.target.clone(),
+                }
+            }
+            for tcol in rel.target_keys {
+                if !model_has_column(s.models[rmi], tcol) {
+                    fail SchemaError.MissingLocalColumn { model: rel.target.clone(), column: tcol.clone() }
+                }
+            }
+        }
+    }
+
+    for (sq, tbl) in s.subquery_deps {
+        if find_table_index(s.models.view_of(), tbl) is .None {
+            fail SchemaError.MissingSubqueryDep { subquery: sq.clone(), table: tbl.clone() }
+        }
+    }
+}

@@ -1,0 +1,95 @@
+namespace appframe
+
+priv fn dm_unwrap_option(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> (bool, std.meta.Ty) {
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if args.len() == 1u64 && (info.path == "std.Option" || info.name == "std.Option" || (info.name == "Option" && info.path.is_empty())) {
+                (true, args[0])
+            } else {
+                (false, ty)
+            }
+        },
+        _ => (false, ty),
+    }
+}
+
+priv fn dm_builtin_sql_type(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> Option<(str, str)> {
+    match b.types[ty.id] {
+        std.meta.TyNode.Str => .Some(("text", "text")),
+        std.meta.TyNode.Bool => .Some(("boolean", "integer")),
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.I16 => .Some(("smallint", "integer")),
+            std.meta.Scalar.I32 => .Some(("integer", "integer")),
+            std.meta.Scalar.I64 => .Some(("bigint", "integer")),
+            std.meta.Scalar.F32 => .Some(("real", "real")),
+            std.meta.Scalar.F64 => .Some(("double precision", "real")),
+            _ => .None,
+        },
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if args.len() == 1u64 && (info.path == "std.Vec" || info.name == "std.Vec" || (info.name == "Vec" && info.path.is_empty())) {
+                match b.types[args[0].id] {
+                    std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 } => .Some(("bytea", "blob")),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv struct ResolvedDbType {
+    priv pg_type: str,
+    priv sqlite_type: str,
+    priv pg_default: str,
+    priv sqlite_default: str,
+    priv default_fn: str,
+}
+
+priv fn dm_lookup_db_type(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> Option<ResolvedDbType> fails { std.meta.Refused } {
+    let std.meta.TyNode.Named { def, .. } = b.types[ty.id] else {
+        return .None
+    }
+    let attrs = std.meta.def_attrs(s, def)
+    if attrs.is_empty() {
+        return .None
+    }
+    let pg_type: str = ""
+    let sqlite_type: str = ""
+    let pg_default: str = ""
+    let sqlite_default: str = ""
+    let default_fn: str = ""
+    for arg in attrs {
+        if arg.key == "pg_type" { pg_type = dm_expect_str("", arg)? }
+        else if arg.key == "sqlite_type" { sqlite_type = dm_expect_str("", arg)? }
+        else if arg.key == "pg_default" { pg_default = dm_expect_str("", arg)? }
+        else if arg.key == "sqlite_default" { sqlite_default = dm_expect_str("", arg)? }
+        else if arg.key == "default_fn" { default_fn = dm_expect_str("", arg)? }
+    }
+    if pg_type.is_empty() && sqlite_type.is_empty() {
+        return .None
+    }
+    if pg_type.is_empty() || sqlite_type.is_empty() {
+        let info = std.meta.def_info(s, def)
+        fail dm_refuse(info.name, "DbType `${info.name}` requires both `pg_type` and `sqlite_type`")
+    }
+    .Some(ResolvedDbType {
+        pg_type,
+        sqlite_type,
+        pg_default,
+        sqlite_default,
+        default_fn,
+    })
+}
+
+priv fn dm_def_is_fragment(s: std.meta.Schema, def: std.meta.Def) -> bool fails { std.meta.Refused } {
+    for arg in std.meta.def_attrs(s, def) {
+        if arg.key == "fragment" {
+            return dm_expect_bool("", arg)?
+        }
+    }
+    false
+}

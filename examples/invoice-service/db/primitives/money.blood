@@ -1,0 +1,6 @@
+namespace invoice_service
+
+@derive(Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
+pub struct Money { pub value: str }

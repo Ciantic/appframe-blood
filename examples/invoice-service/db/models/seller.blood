@@ -1,0 +1,35 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct SellerId { pub value: appframe.UuidV7 }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "seller",
+    spec: """
+        primary_key: id
+        write_guards: tenant_id
+        foreign_keys: {
+            tenant_id -> tenant(id),
+        }
+        unique: [(tenant_id, id)]
+        filters: {
+            id: [eq, any],
+            tenant_id: [eq, any],
+        }
+    """,
+)
+pub struct Seller {
+    @appframe.Model(inherit_default: true)
+    pub id: SellerId,
+    pub tenant_id: TenantId,
+    pub name: str,
+    pub business_id: str,
+    pub e_invoice_address: Option<str> = .None,
+    pub e_invoice_operator: Option<str> = .None,
+    pub language: Option<str> = .None,
+    @appframe.Model(flatten: true)
+    pub audit: AuditFields,
+}

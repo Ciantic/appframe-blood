@@ -1,0 +1,36 @@
+namespace example_web_server
+
+pub layer TodoExchange: http.Exchange needs { TodoService, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = TodoService.Http.Routes.register(mut b, 0u32)?
+        b.add(http.Method.Get, "/ws", WS_ROUTE_ID, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == WS_ROUTE_ID {
+            let key: str = match req.header("Sec-WebSocket-Key") {
+                .Some(k) => k,
+                .None => return http.Outcome.Reply(http.Response.text(400u16, "missing Sec-WebSocket-Key")),
+            }
+            let accept: str = http.websocket_accept_key(key)
+            if accept.is_empty() {
+                return http.Outcome.Reply(http.Response.text(400u16, "invalid Sec-WebSocket-Key"))
+            }
+            let h: http.ResponseHead = http.ResponseHead.new(101u16)
+            let _ = try h.headers.set("Upgrade", "websocket")
+            let _ = try h.headers.set("Connection", "Upgrade")
+            let _ = try h.headers.set("Sec-WebSocket-Accept", accept)
+            return http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(meta.route_id.to_u64()) }
+        }
+        let routes_tbl = TodoService.Http.Routes {}
+        let at_req = http.At.new(move req, routes_tbl)
+        let res: http.Response = TodoService.Http.handle(mut at_req)
+        req = http.At.into_request(move at_req)
+        http.Outcome.Reply(move res)
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        run_ws_conn(move detached)
+        .None
+    }
+}

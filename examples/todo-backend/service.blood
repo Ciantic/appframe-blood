@@ -1,0 +1,105 @@
+namespace example_web_server
+
+@derive(std.Json)
+pub struct CreateTodo {
+    title: str,
+}
+
+@derive(std.Json)
+pub struct UpdateTodo {
+    title: Option<str> = .None,
+    done: Option<bool> = .None,
+}
+
+@derive(Eq, Show)
+pub enum TodoError {
+    NotFound,
+    InvalidTitle,
+    Db { message: str },
+}
+
+impl http.Status for TodoError {
+    fn status(e: Self) -> u16 {
+        match e {
+            TodoError.NotFound => 404u16,
+            TodoError.InvalidTitle => 400u16,
+            TodoError.Db { .. } => 500u16,
+        }
+    }
+}
+
+/// Transport-agnostic service contract.
+/// `@derive(http.Api, ws_api.WsApi)` generates `TodoService.Http.App`, `TodoService.Http.Client`,
+/// `TodoService.Http.Url`, `TodoService.Http.Route`, `TodoService.Http.Routes`, and `TodoService.ws_dispatch`,
+/// keeping the layer itself pure Blood that backs both HTTP REST and WebSocket JSON-RPC 2.0.
+@derive(http.Api, ws_api.WsApi)
+@http.Api(description: "Echo and Todos API")
+pub service TodoService {
+    @http.get(path: "/")
+    @ws_api.ws_op
+    fn root() -> str
+
+    @http.get(path: "/echo/{msg}")
+    @ws_api.ws_op
+    fn echo_get(msg: str) -> str
+
+    @http.get(path: "/todos")
+    @ws_api.ws_op
+    fn list_todos() -> Vec<Todo> fails { TodoError }
+
+    @http.post(path: "/todos", status: 201)
+    @ws_api.ws_op
+    fn create_todo(body: CreateTodo) -> Todo fails { TodoError }
+
+    @http.get(path: "/todos/{id}")
+    @ws_api.ws_op
+    fn get_todo(id: i64) -> Todo fails { TodoError }
+
+    @http.patch(path: "/todos/{id}")
+    @ws_api.ws_op
+    fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError }
+
+    @http.delete(path: "/todos/{id}", status: 204)
+    @ws_api.ws_op
+    fn delete_todo(id: i64) -> () fails { TodoError }
+}
+
+pub layer TodoServiceLive(store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): TodoService needs { std.sys.Fs } {
+    fn root() -> str {
+        "hello from example_web_server\n"
+    }
+
+    fn echo_get(msg: str) -> str {
+        msg.clone()
+    }
+
+    fn list_todos() -> Vec<Todo> fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_list_todos(mut db)?
+        }
+    }
+
+    fn create_todo(body: CreateTodo) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_create_todo(mut db, body)?
+        }
+    }
+
+    fn get_todo(id: i64) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_get_todo(mut db, id)?
+        }
+    }
+
+    fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_update_todo(mut db, id, body)?
+        }
+    }
+
+    fn delete_todo(id: i64) -> () fails { TodoError } {
+        std.sync.Shared.with_mutex(store) { mut db =>
+            db_delete_todo(mut db, id)?
+        }
+    }
+}

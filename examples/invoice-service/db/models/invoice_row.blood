@@ -1,0 +1,52 @@
+namespace invoice_service
+
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct InvoiceRowId { pub value: appframe.UuidV7 }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "invoice_row",
+    spec: """
+        primary_key: id
+        write_guards: tenant_id
+        foreign_keys: {
+            tenant_id -> tenant(id),
+            invoice_id -> invoice(id) [scope = tenant_id, on_delete = cascade],
+        }
+        indexes: [
+            invoice_row_invoice_id_idx: (invoice_id),
+        ]
+        relations: {
+            invoice: Invoice on (tenant_id, invoice_id) = (tenant_id, id),
+        }
+        filters: {
+            id: [eq, any],
+            tenant_id: [eq, any],
+            invoice_id: [eq, any],
+        }
+        order: [total_amount]
+    """,
+    pg_triggers: "CREATE TRIGGER \"invoice_row_totals\" AFTER INSERT OR UPDATE OR DELETE ON \"invoice_row\" FOR EACH ROW EXECUTE FUNCTION invoice_row_totals();",
+    sqlite_triggers: "CREATE TRIGGER \"invoice_row_totals_delete\" AFTER DELETE ON \"invoice_row\" BEGIN UPDATE \"invoice\" SET \"updated_at\" = CURRENT_TIMESTAMP, \"version\" = \"version\" + 1 WHERE \"id\" = OLD.\"invoice_id\" AND \"tenant_id\" = OLD.\"tenant_id\"; END;",
+)
+pub struct InvoiceRow {
+    @appframe.Model(inherit_default: true)
+    pub id: InvoiceRowId,
+    pub tenant_id: TenantId,
+    pub invoice_id: InvoiceId,
+    pub description: Option<str> = .None,
+    pub quantity: Option<Quantity> = .None,
+    pub unit: Option<str> = .None,
+    pub unit_price: Option<Money> = .None,
+    pub tax_rate: Option<TaxRate> = .None,
+    @appframe.Model(readonly: true, inherit_default: true)
+    pub net_amount: Money,
+    @appframe.Model(readonly: true, inherit_default: true)
+    pub tax_amount: Money,
+    @appframe.Model(readonly: true, inherit_default: true)
+    pub total_amount: Money,
+    @appframe.Model(flatten: true)
+    pub audit: AuditFields,
+}

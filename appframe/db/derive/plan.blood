@@ -1,0 +1,375 @@
+namespace appframe
+
+priv struct ParsedVariant {
+    priv variant: str,
+}
+
+priv struct ParsedIndex {
+    priv name: str,
+    priv columns_csv: str,
+}
+
+priv struct ParsedRelation {
+    priv name: str,
+    priv target: str,
+    priv cardinality: str,
+    priv local_keys_csv: str,
+    priv target_keys_csv: str,
+    priv includable: bool,
+}
+
+priv struct ParsedFk {
+    priv column: str,
+    priv scope: str,
+    priv target_table: str,
+    priv target_column: str,
+    priv on_delete: str,
+    priv on_update: str,
+}
+
+priv struct ParsedCol {
+    priv name: str,
+    priv field_ty: std.meta.Ty,
+    priv inner_ty: std.meta.Ty,
+    priv pg_type: str,
+    priv sqlite_type: str,
+    priv nullable: bool,
+    priv primary_key: bool,
+    priv version: bool,
+    priv created_at: bool,
+    priv updated_at: bool,
+    priv tenant: bool,
+    priv unique: bool,
+    priv auto_increment: str,
+    priv pg_default: str,
+    priv sqlite_default: str,
+    priv default_fn: str,
+    priv orderable: bool,
+    priv readonly: bool,
+    priv virtual_pg: str,
+    priv virtual_sqlite: str,
+    priv query_ops: Vec<str>,
+    priv explicit_created_at: bool,
+    priv explicit_updated_at: bool,
+    priv explicit_version: bool,
+}
+
+priv enum PlannedKind {
+    Table { name: str },
+    Subquery { postgres: str, sqlite: str },
+    View { name: str, postgres: str, sqlite: str },
+    Fragment,
+}
+
+priv struct PlannedModel {
+    priv short_name: str,
+    priv kind: PlannedKind,
+    priv columns: Vec<ParsedCol>,
+    priv foreign_keys: Vec<ParsedFk>,
+    priv uniques: Vec<str>,
+    priv indexes: Vec<ParsedIndex>,
+    priv relations: Vec<ParsedRelation>,
+    priv pg_triggers: str,
+    priv sqlite_triggers: str,
+    priv tiebreaker: Vec<str>,
+    priv permissions: Vec<str>,
+}
+
+priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedModel fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "appframe.Model")?
+    let std.meta.DefInfo { name: full_name, shape, .. } = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { linear, fields } = shape else {
+        fail dm_refuse("", "`@derive(appframe.*)` can only be applied to a `struct`")
+    }
+    if linear {
+        fail dm_refuse("", "`@derive(appframe.*)` cannot be applied to a `linear` struct")
+    }
+    let short: str = dm_short_name(full_name)
+
+    // Parse struct-level @appframe.Model(...) attributes
+    let table_name: str = ""
+    let subquery_pg: str = ""
+    let subquery_sq: str = ""
+    let view_name: str = ""
+    let view_pg: str = ""
+    let view_sq: str = ""
+    let is_fragment: bool = false
+    let spec_raw: str = ""
+    let uniques_raw: str = ""
+    let indexes_raw: str = ""
+    let relations_raw: str = ""
+    let pg_triggers: str = ""
+    let sqlite_triggers: str = ""
+
+    let header_attrs = std.meta.def_attrs(s, s.target)
+    for arg in header_attrs {
+        if arg.key == "table" { table_name = dm_expect_str("", arg)? }
+        else if arg.key == "subquery_pg" { subquery_pg = dm_expect_str("", arg)? }
+        else if arg.key == "subquery_sqlite" { subquery_sq = dm_expect_str("", arg)? }
+        else if arg.key == "view" { view_name = dm_expect_str("", arg)? }
+        else if arg.key == "view_pg" { view_pg = dm_expect_str("", arg)? }
+        else if arg.key == "view_sqlite" { view_sq = dm_expect_str("", arg)? }
+        else if arg.key == "fragment" { is_fragment = dm_expect_bool("", arg)? }
+        else if arg.key == "spec" { spec_raw = dm_expect_str("", arg)? }
+        else if arg.key == "uniques" { uniques_raw = dm_expect_str("", arg)? }
+        else if arg.key == "indexes" { indexes_raw = dm_expect_str("", arg)? }
+        else if arg.key == "relations" { relations_raw = dm_expect_str("", arg)? }
+        else if arg.key == "pg_triggers" { pg_triggers = dm_expect_str("", arg)? }
+        else if arg.key == "sqlite_triggers" { sqlite_triggers = dm_expect_str("", arg)? }
+        else { fail dm_refuse("", "unexpected struct-level `@appframe.Model` key `${arg.key}`") }
+    }
+
+    let is_table: bool = !table_name.is_empty()
+    let is_subquery: bool = !subquery_pg.is_empty() || !subquery_sq.is_empty()
+    let is_view: bool = !view_name.is_empty() || !view_pg.is_empty() || !view_sq.is_empty()
+    let kind_count: u64 = (if is_table { 1u64 } else { 0u64 })
+        + (if is_subquery { 1u64 } else { 0u64 })
+        + (if is_view { 1u64 } else { 0u64 })
+        + (if is_fragment { 1u64 } else { 0u64 })
+    if kind_count != 1u64 {
+        fail dm_refuse("", "`@appframe.Model` on `${short}` requires exactly one of `table`, `subquery_pg`/`subquery_sqlite`, `view`/`view_pg`/`view_sqlite`, or `fragment: true`")
+    }
+    if is_subquery && (subquery_pg.is_empty() || subquery_sq.is_empty()) {
+        fail dm_refuse("", "subquery model `${short}` requires both `subquery_pg` and `subquery_sqlite`")
+    }
+    if is_view && (view_name.is_empty() || view_pg.is_empty() || view_sq.is_empty()) {
+        fail dm_refuse("", "view model `${short}` requires `view`, `view_pg`, and `view_sqlite`")
+    }
+
+    let uniques: Vec<str> = dm_split_sep(uniques_raw, ';')
+    let indexes: Vec<ParsedIndex> = []
+    for entry in dm_split_sep(indexes_raw, ';') {
+        match dm_find_byte(entry, ':') {
+            .Some(colon) => {
+                let iname: str = entry[0u64..colon].trim().clone()
+                let cols_csv: str = entry[colon + 1u64..entry.len()].trim().clone()
+                indexes.push(ParsedIndex { name: iname, columns_csv: cols_csv })
+            },
+            .None => indexes.push(ParsedIndex { name: "", columns_csv: entry.clone() }),
+        }
+    }
+    let rels: Vec<ParsedRelation> = []
+    for entry in dm_split_sep(relations_raw, ';') {
+        rels.push(dm_parse_relation_entry(entry)?)
+    }
+
+    // Recursively collect direct + flattened fragment fields
+    let seen_defs: Vec<u64> = [s.target.id]
+    let cols: Vec<ParsedCol> = []
+    let fks: Vec<ParsedFk> = []
+    dm_collect_fields(mut b, s, fields, mut seen_defs, mut cols, mut fks)?
+
+    // Parse optional spec block and merge into columns / model metadata
+    let tiebreaker: Vec<str> = []
+    let permissions: Vec<str> = []
+    let spec_set_created_at: bool = false
+    let spec_set_updated_at: bool = false
+    let spec_set_version: bool = false
+
+    if !spec_raw.is_empty() {
+        let sp = dm_parse_spec(spec_raw)?
+        if sp.has_primary_key {
+            for col_name in sp.primary_key {
+                let idx = dm_require_col(cols.view_of(), col_name, "`primary_key`")?
+                cols[idx].primary_key = true
+            }
+        }
+        if sp.has_write_guards {
+            for col_name in sp.write_guards {
+                let idx = dm_require_col(cols.view_of(), col_name, "`write_guards`")?
+                cols[idx].tenant = true
+            }
+        }
+        match sp.created_at {
+            SpecRole.Unset => (),
+            SpecRole.None => {
+                spec_set_created_at = true
+                for col in mut cols { col.created_at = false }
+            },
+            SpecRole.Column { name } => {
+                spec_set_created_at = true
+                let idx = dm_require_col(cols.view_of(), name, "`created_at`")?
+                for col in mut cols { col.created_at = false }
+                cols[idx].created_at = true
+            },
+        }
+        match sp.updated_at {
+            SpecRole.Unset => (),
+            SpecRole.None => {
+                spec_set_updated_at = true
+                for col in mut cols { col.updated_at = false }
+            },
+            SpecRole.Column { name } => {
+                spec_set_updated_at = true
+                let idx = dm_require_col(cols.view_of(), name, "`updated_at`")?
+                for col in mut cols { col.updated_at = false }
+                cols[idx].updated_at = true
+            },
+        }
+        match sp.version {
+            SpecRole.Unset => (),
+            SpecRole.None => {
+                spec_set_version = true
+                for col in mut cols { col.version = false }
+            },
+            SpecRole.Column { name } => {
+                spec_set_version = true
+                let idx = dm_require_col(cols.view_of(), name, "`version`")?
+                for col in mut cols { col.version = false }
+                cols[idx].version = true
+            },
+        }
+        if sp.has_tiebreaker {
+            for col_name in sp.tiebreaker {
+                let _ = dm_require_col(cols.view_of(), col_name, "`tiebreaker`")?
+                tiebreaker.push(col_name.clone())
+            }
+        }
+        if sp.has_permissions {
+            for perm in sp.permissions {
+                permissions.push(perm.clone())
+            }
+        }
+        for fk in move sp.foreign_keys {
+            fks.push(move fk)
+        }
+        for group in sp.uniques {
+            if group.len() == 1u64 {
+                let idx = dm_require_col(cols.view_of(), group[0], "`unique`")?
+                cols[idx].unique = true
+            } else {
+                uniques.push(sc_join_csv(group))
+            }
+        }
+        for idx in move sp.indexes {
+            indexes.push(move idx)
+        }
+        for rel in move sp.relations {
+            rels.push(move rel)
+        }
+        for flt in sp.filters {
+            let idx = dm_require_col(cols.view_of(), flt.column, "`filters`")?
+            for op in flt.ops {
+                dm_push_unique_op(mut cols[idx].query_ops, op)
+            }
+        }
+        for ord_col in sp.order {
+            let idx = dm_require_col(cols.view_of(), ord_col, "`order`")?
+            cols[idx].orderable = true
+        }
+    }
+
+    // Auto-infer created_at / updated_at / version roles on tables unless explicitly set or disabled
+    if is_table {
+        let has_explicit_created: bool = spec_set_created_at
+        let has_explicit_updated: bool = spec_set_updated_at
+        let has_explicit_version: bool = spec_set_version
+        for c in cols {
+            if c.explicit_created_at { has_explicit_created = true }
+            if c.explicit_updated_at { has_explicit_updated = true }
+            if c.explicit_version { has_explicit_version = true }
+        }
+        if !has_explicit_created {
+            if dm_find_col(cols.view_of(), "created_at") is .Some(i) {
+                cols[i].created_at = true
+            }
+        }
+        if !has_explicit_updated {
+            if dm_find_col(cols.view_of(), "updated_at") is .Some(i) {
+                cols[i].updated_at = true
+            }
+        }
+        if !has_explicit_version {
+            if dm_find_col(cols.view_of(), "version") is .Some(i) {
+                cols[i].version = true
+            }
+        }
+    }
+
+    // Validate column roles, PKs, references, and PascalCase Column variant uniqueness
+    let pk_count: u64 = 0u64
+    let created_count: u64 = 0u64
+    let updated_count: u64 = 0u64
+    let version_count: u64 = 0u64
+    let seen_variants: Vec<str> = []
+
+    for c in cols {
+        if c.primary_key {
+            if c.nullable { fail dm_refuse(c.name, "`primary_key` field `${c.name}` cannot be `Option`") }
+            if c.readonly || dm_col_is_generated(c) {
+                fail dm_refuse(c.name, "`primary_key` field `${c.name}` cannot be `readonly` or generated")
+            }
+            pk_count = pk_count + 1u64
+        }
+        if c.created_at { created_count = created_count + 1u64 }
+        if c.updated_at { updated_count = updated_count + 1u64 }
+        if c.version { version_count = version_count + 1u64 }
+
+        let vname = dm_snake_to_pascal(c.name)
+        for prev in seen_variants {
+            if prev == vname {
+                fail dm_refuse(c.name, "column `${c.name}` collides with another column's `Column` variant `${vname}`")
+            }
+        }
+        seen_variants.push(move vname)
+    }
+
+    if is_table && pk_count == 0u64 {
+        fail dm_refuse("", "table model `${short}` requires at least one `primary_key` column")
+    }
+    if created_count > 1u64 {
+        fail dm_refuse("", "model `${short}` may declare at most one `created_at` column")
+    }
+    if updated_count > 1u64 {
+        fail dm_refuse("", "model `${short}` may declare at most one `updated_at` column")
+    }
+    if version_count > 1u64 {
+        fail dm_refuse("", "model `${short}` may declare at most one `version` column")
+    }
+
+    for fk in fks {
+        let _ = dm_require_col(cols.view_of(), fk.column, "`foreign_keys`")?
+        if !fk.scope.is_empty() {
+            let _ = dm_require_col(cols.view_of(), fk.scope, "`foreign_keys` `scope`")?
+        }
+    }
+    for u_csv in uniques {
+        for cname in split_csv(u_csv) {
+            let _ = dm_require_col(cols.view_of(), cname, "`unique`")?
+        }
+    }
+    for idx in indexes {
+        for cname in split_csv(idx.columns_csv) {
+            let _ = dm_require_col(cols.view_of(), cname, "`indexes`")?
+        }
+    }
+    for rel in rels {
+        for cname in split_csv(rel.local_keys_csv) {
+            let _ = dm_require_col(cols.view_of(), cname, "relation `${rel.name}`")?
+        }
+    }
+
+    let kind: PlannedKind = if is_table {
+        PlannedKind.Table { name: table_name }
+    } else if is_subquery {
+        PlannedKind.Subquery { postgres: subquery_pg, sqlite: subquery_sq }
+    } else if is_view {
+        PlannedKind.View { name: view_name, postgres: view_pg, sqlite: view_sq }
+    } else {
+        PlannedKind.Fragment
+    }
+
+    PlannedModel {
+        short_name: short,
+        kind,
+        columns: cols,
+        foreign_keys: fks,
+        uniques,
+        indexes,
+        relations: rels,
+        pg_triggers,
+        sqlite_triggers,
+        tiebreaker,
+        permissions,
+    }
+}

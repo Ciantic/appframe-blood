@@ -1,0 +1,8 @@
+namespace appframe
+
+/// Target SQL dialect for DDL generation.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}

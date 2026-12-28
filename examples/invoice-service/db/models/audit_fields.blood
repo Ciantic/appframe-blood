@@ -1,0 +1,12 @@
+namespace invoice_service
+
+@derive(Eq, Show, std.Json, appframe.Model)
+@appframe.Model(fragment: true)
+pub struct AuditFields {
+    @appframe.Model(inherit_default: true)
+    pub created_at: Timestamp,
+    @appframe.Model(inherit_default: true)
+    pub updated_at: Timestamp,
+    @appframe.Model(inherit_default: true)
+    pub version: RowVersion,
+}

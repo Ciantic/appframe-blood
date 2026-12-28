@@ -1,0 +1,24 @@
+namespace appframe
+
+test "UUIDv7 generation and database defaults" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let id = uuidv7()?
+        assert id.text().starts_with("00000000-0000-7")
+        assert UuidV7.parse(id.text())? == id
+    }
+    let dt = UuidV7.db_type()
+    assert dt.pg_type == "uuid" && dt.sqlite_type == "text"
+    assert dt.pg_default == "uuidv7()" && dt.default_fn == "uuidv7"
+}
+
+test "UUIDv7 canonical text and checked JSON" {
+    let id = UuidV7.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F")?
+    assert "$id" == "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let json = std.json.encode(id)
+    assert json == "\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\""
+    assert std.json.decode<UuidV7>(json)? == id
+    assert (try UuidV7.parse("bad")) is .Err(_)
+    assert (try UuidV7.parse("017f22e2-79b0-4cc3-98c4-dc0c0c07398f")) is .Err(_)
+    assert (try UuidV7.parse("017f22e2-79b0-7cc3-cc4d-dc0c0c07398f")) is .Err(_)
+    assert (try std.json.decode<UuidV7>("\"bad\"")) is .Err(_)
+}

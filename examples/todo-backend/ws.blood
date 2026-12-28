@@ -1,0 +1,113 @@
+namespace example_web_server
+
+priv const WS_ROUTE_ID: u32 = 9000u32
+priv const WS_MAX_PAYLOAD: u64 = 1_048_576u64
+
+/// Dispatches a single JSON-RPC 2.0 text frame against `TodoService`.
+/// Returns `Option.None` for notifications (requests without an `id`).
+pub fn handle_ws_text(raw: str) -> Option<str> needs { TodoService } {
+    let req: ws_api.JsonRpcRequest = match ws_api.ws_parse_jsonrpc(raw) {
+        .Ok(r) => r,
+        .Err(err_json) => return .Some(err_json),
+    }
+    let resp: str = TodoService.ws_dispatch(req.method, req.params_json, req.id_json)
+    if req.is_notification {
+        .None
+    } else {
+        .Some(resp)
+    }
+}
+
+priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let (nd, flow) = http.Duplex.write(move d, data[off..data.len()])
+        d = move nd
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0u64 { return (move d, false) }
+                off = off + n
+            },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => return (move d, false),
+            http.DuplexFlow.Failed { error: _ } => return (move d, false),
+        }
+    }
+    (move d, true)
+}
+
+priv fn run_ws_conn(move detached: http.DetachedConn) needs { TodoService, std.sys.Net } {
+    let d: http.Duplex = http.Duplex.from_detached(move detached)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buffered = d.buffered_view()
+    if buffered.len() > 0u64 {
+        rx.push_bytes(buffered)
+    }
+    let open: bool = true
+    while open {
+        let (nd, flow) = http.Duplex.read(move d, mut rx, 4096u64)
+        d = move nd
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0u64 {
+                    open = false
+                }
+            },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => { open = false },
+            http.DuplexFlow.Failed { error: _ } => { open = false },
+        }
+        while open {
+            match http.ws_decode_frame(rx.view_of(), WS_MAX_PAYLOAD) {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.TooLarge { len: _, max: _ } => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Malformed => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Frame { frame, consumed } => {
+                    let rem = rx.len() - consumed
+                    let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+                    if rem > 0u64 {
+                        next_rx.push_bytes(rx.view_of()[consumed..rx.len()])
+                    }
+                    rx = move next_rx
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                        let (nd2, _) = duplex_write_all(move d, reply.view_of())
+                        d = move nd2
+                        open = false
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        let (nd2, ok) = duplex_write_all(move d, pong.view_of())
+                        d = move nd2
+                        if !ok { open = false }
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text: str = try {
+                            std.bytes.to_str(frame.payload.view_of())?
+                        } catch {
+                            _ => {
+                                open = false
+                                continue
+                            },
+                        }
+                        if handle_ws_text(text) is .Some(resp_json) {
+                            let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(resp_json).view_of(), .None)
+                            let (nd2, ok) = duplex_write_all(move d, out.view_of())
+                            d = move nd2
+                            if !ok { open = false }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    http.Duplex.close(move d)
+}

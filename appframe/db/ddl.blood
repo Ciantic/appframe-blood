@@ -1,0 +1,88 @@
+namespace appframe
+
+/// Joins quoted SQL identifiers with `", "` (shared by dialect DDL generators).
+pub fn ddl_join_quoted(cols: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"${cols[i]}\"")
+        i = i + 1u64
+    }
+    out
+}
+
+/// Returns the primary key column names of `m` in declaration order.
+pub fn ddl_pk_columns(m: ModelMeta) -> Vec<str> {
+    let pk_cols: Vec<str> = []
+    for c in m.columns {
+        if c.primary_key { pk_cols.push(c.name.clone()) }
+    }
+    pk_cols
+}
+
+/// Appends composite `UNIQUE (...)` clauses for `m`.
+pub fn ddl_append_uniques(mut out: str, m: ModelMeta) {
+    for u in m.uniques {
+        out.push(",\n    UNIQUE (${ddl_join_quoted(u.columns.view_of())})")
+    }
+}
+
+/// Appends `FOREIGN KEY (...) REFERENCES ...` clauses for `m`.
+pub fn ddl_append_foreign_keys(mut out: str, m: ModelMeta) {
+    for fk in m.foreign_keys {
+        let local_cols: str = if fk.scope.is_empty() {
+            "\"${fk.column}\""
+        } else {
+            "\"${fk.scope}\", \"${fk.column}\""
+        }
+        let target_cols: str = if fk.scope.is_empty() {
+            "\"${fk.target_column}\""
+        } else {
+            "\"${fk.scope}\", \"${fk.target_column}\""
+        }
+        out.push(",\n    FOREIGN KEY (${local_cols}) REFERENCES \"${fk.target_table}\" (${target_cols})")
+        if fk.on_delete != OnAction.NoAction {
+            out.push(" ON DELETE ${OnAction.to_sql(fk.on_delete)}")
+        }
+        if fk.on_update != OnAction.NoAction {
+            out.push(" ON UPDATE ${OnAction.to_sql(fk.on_update)}")
+        }
+    }
+}
+
+/// Appends `CREATE INDEX ...` statements for `m`.
+pub fn ddl_append_indexes(mut out: str, table_name: str, m: ModelMeta) {
+    for idx in m.indexes {
+        let idx_name: str = if !idx.name.is_empty() {
+            idx.name.clone()
+        } else {
+            let built: str = table_name.clone()
+            for col in idx.columns {
+                built.push("_${col}")
+            }
+            built.push("_idx")
+            built
+        }
+        out.push("\nCREATE INDEX \"${idx_name}\" ON \"${table_name}\" (${ddl_join_quoted(idx.columns.view_of())});")
+    }
+}
+
+/// Renders DDL for a single model (`CREATE TABLE` + `CREATE INDEX` for tables, `CREATE VIEW` for views).
+/// Subqueries and fragments produce an empty string.
+pub fn ModelMeta.ddl(m: ModelMeta, dialect: Dialect) -> str {
+    match dialect {
+        Dialect.Sqlite => ddl_sqlite_model(m),
+        Dialect.Postgres => ddl_postgres_model(m),
+    }
+}
+
+/// Renders DDL for all tables and views in `s`.
+pub fn ServiceSchema.ddl(s: ServiceSchema, dialect: Dialect) -> str {
+    match dialect {
+        Dialect.Sqlite => ddl_sqlite_schema(s),
+        Dialect.Postgres => ddl_postgres_schema(s),
+    }
+}
