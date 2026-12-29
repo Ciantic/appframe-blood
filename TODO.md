@@ -16,7 +16,7 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [ ] Derive inverse relations by swapping the declared join keys and validating both endpoints
 
 ## Queryability and generated CRUD types
-- [x] Enforce per-column `query_ops` and `orderable` through generated field handles and JSON validation
+- [x] Enforce per-column `query_ops` and `orderable` through generated field handles and database value validation
 - [x] Parse and encode SDK queries with projections, reference and collection includes, filter groups, sorting, pagination and configurable limits
 - [x] Decode the HTTP `q` parameter as JSON or Base64, with a default page size and model-specific operand validation
 - [x] Generate companion types from model annotations via `@derive` / `std.meta` (`appframe.Table`, `appframe.Query`, `appframe.Insert`, `appframe.Patch`, `appframe.Delete`):
@@ -42,8 +42,10 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 
 ## Query execution and routes
 - [x] Add SQLite adapter (`appframe_sqlite`) that binds `SqlParam` values and decodes model primitives, including UUIDs, timestamps, decimals, arrays and blobs (PostgreSQL adapter pending)
+- [x] Bind typed filters and mutation inputs and decode `DbType` wrappers without round trips through JSON text
 - [x] Generate full-row (`FromRow`) and `<Model>.Select` (`FromSelectRow`) decoders that distinguish omitted fields from SQL NULL and report malformed rows
 - [x] Execute root and child statements in one consistent database session (`DbSession` / `QueryPlan.execute` / `execute_typed`), collect join keys and assemble nested projections without exposing hidden columns
+- [x] [Project and decode nested DTOs](appframe/Projections.md) with `@derive(appframe.Dto)`, `QueryGraph.project`, `ProjectedRow.decode` and `execute_into` on trusted and authorized plans
 - [x] Check `One` and `OptionalOne` cardinalities, preserve collection order and return empty collections for missing children
 - [x] Check root and nested permissions before executing user queries with `QueryGraph.authorize` and an application-provided `QueryAuthorizer`
 - [x] Bind the authenticated tenant on every scoped SELECT before pagination and test nested includes, hostile filters and explicit global access against two SQLite tenants

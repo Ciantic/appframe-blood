@@ -21,8 +21,12 @@ priv fn decimal_column(name: str, scale: u64) -> str {
     "CAST(replace(${padded}, '.', '') AS INTEGER)"
 }
 
-priv fn decimal_units(value: std.json.DocNode, scale: u64, path: str) -> i64 fails { QueryError } {
-    let text = value.as_str() ?? value.encode()
+priv fn decimal_units(value: std.json.Value, scale: u64, path: str) -> i64 fails { QueryError } {
+    let text = match value {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => fail query_error(path, "invalid decimal"),
+    }
     let parts = text.split(".")
     if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() || parts[0] == "-" {
         fail query_error(path, "invalid decimal")

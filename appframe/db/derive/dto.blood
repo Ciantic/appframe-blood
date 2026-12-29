@@ -1,0 +1,314 @@
+/// Generate projection metadata and a native row decoder.
+namespace appframe
+
+/// Attribute keys accepted inside `@appframe.Dto(...)` on DTO structs and fields.
+pub struct DtoAttrs {
+    /// Target model name for the DTO (struct-level, required non-empty string).
+    pub model: str = "",
+    /// Marks a field as a nested relation DTO (field-level boolean).
+    pub relation: bool = false,
+}
+
+/// A fixed projection and a decoder for its visible cells and batched relations.
+@deriver(
+    derive_dto,
+    attrs: DtoAttrs,
+    uses: [
+        DtoMeta, DbRowSet, DbError, DtoChildren,
+        decode_cell, decode_array_cell, decode_opt_array_cell, dto_one, dto_optional, dto_many,
+        DtoRelation,
+        Cardinality,
+        make_dto_meta,
+        make_dto_relation,
+        new_dto_relations,
+        push_dto_relation,
+        new_strs,
+        push_str,
+        std.Vec,
+    ],
+)
+pub trait Dto {
+    fn dto_meta() -> DtoMeta
+    fn decode_dto(rs: DbRowSet, row: u64, children: Vec<DtoChildren>) -> Self from {} fails { DbError }
+}
+
+/// Helper for constructing `DtoRelation` inside generated `@derive(appframe.Dto)` code.
+pub fn make_dto_relation(name: str, cardinality: Cardinality, move child: DtoMeta) -> DtoRelation {
+    DtoRelation { name: name.clone(), cardinality, child }
+}
+
+/// Helper for constructing `DtoMeta` inside generated `@derive(appframe.Dto)` code.
+pub fn make_dto_meta(model: str, move columns: Vec<str>, move relations: Vec<DtoRelation>) -> DtoMeta {
+    DtoMeta { model: model.clone(), columns, relations }
+}
+
+pub fn new_dto_relations() -> Vec<DtoRelation> { [] }
+pub fn push_dto_relation(mut v: Vec<DtoRelation>, move r: DtoRelation) { v.push(move r) }
+
+priv const DTO_MAX_RELATION_DEPTH: u64 = 64u64
+
+priv struct PlannedDtoRel {
+    priv name: str,
+    priv cardinality: str,
+    priv child_def: std.meta.Def,
+    priv child_ty: std.meta.Ty,
+}
+
+priv fn ddto_is_named(s: std.meta.Schema, def: std.meta.Def, full: str, short: str) -> bool {
+    let info = std.meta.def_info(s, def)
+    info.path == full || info.name == full || (info.name == short && info.path.is_empty())
+}
+
+priv fn ddto_unwrap_rel_ty(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> (str, std.meta.Ty) {
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() == 1u64 {
+                if ddto_is_named(s, def, "std.Vec", "Vec") {
+                    ("Many", args[0])
+                } else if ddto_is_named(s, def, "std.Option", "Option") {
+                    ("OptionalOne", args[0])
+                } else {
+                    ("One", ty)
+                }
+            } else {
+                ("One", ty)
+            }
+        },
+        _ => ("One", ty),
+    }
+}
+
+priv fn ddto_validate_rel_field(
+    b: std.meta.Builder,
+    s: std.meta.Schema,
+    fname: str,
+    fty: std.meta.Ty,
+) -> PlannedDtoRel fails { std.meta.Refused } {
+    let (card, child_ty) = ddto_unwrap_rel_ty(b, s, fty)
+    let std.meta.TyNode.Named { def: child_def, args: child_args } = b.types[child_ty.id] else {
+        fail dm_refuse(fname, "relation field `${fname}` must be a DTO struct, `Option<ChildDto>`, or `Vec<ChildDto>`")
+    }
+    if ddto_is_named(s, child_def, "std.Vec", "Vec") || ddto_is_named(s, child_def, "std.Option", "Option") {
+        fail dm_refuse(fname, "relation field `${fname}` cannot nest `Option`/`Vec` wrappers")
+    }
+    let child_info = std.meta.def_info(s, child_def)
+    if !child_args.is_empty() || !child_info.generic_path.is_empty() || !child_info.type_args.is_empty() {
+        fail dm_refuse(fname, "relation field `${fname}` target `${child_info.name}` must be a non-generic DTO struct")
+    }
+    match child_info.shape {
+        std.meta.DefShape.Struct { linear, .. } => {
+            if linear {
+                fail dm_refuse(fname, "relation field `${fname}` target `${child_info.name}` cannot be a `linear` struct")
+            }
+        },
+        _ => fail dm_refuse(fname, "relation field `${fname}` target `${child_info.name}` must be a struct DTO"),
+    }
+    PlannedDtoRel {
+        name: fname.clone(),
+        cardinality: card,
+        child_def,
+        child_ty,
+    }
+}
+
+priv fn ddto_contains_id(ids: [u64], id: u64) -> bool {
+    for prev in ids {
+        if prev == id { return true }
+    }
+    false
+}
+
+priv fn ddto_field_is_relation(fname: str, attrs: Vec<std.meta.AttrArg>) -> bool fails { std.meta.Refused } {
+    let is_rel: bool = false
+    for arg in attrs {
+        if arg.key == "relation" {
+            is_rel = dm_expect_bool(fname, arg)?
+        } else {
+            fail dm_refuse(fname, "unexpected field-level `@appframe.Dto` key `${arg.key}`; only `relation` is allowed")
+        }
+    }
+    is_rel
+}
+
+priv fn ddto_check_cycles(
+    b: std.meta.Builder,
+    s: std.meta.Schema,
+    def: std.meta.Def,
+    field_name: str,
+    mut stack: Vec<u64>,
+    mut done: Vec<u64>,
+    path: str,
+) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let short = dm_short_name(info.name)
+    let next_path: str = if path.is_empty() { short.clone() } else { "${path} -> ${short}" }
+    if ddto_contains_id(stack.view_of(), def.id) {
+        fail dm_refuse(field_name, "cyclic `@appframe.Dto(relation: true)` graph: ${next_path}")
+    }
+    if ddto_contains_id(done.view_of(), def.id) {
+        return
+    }
+    if stack.len() >= DTO_MAX_RELATION_DEPTH {
+        fail dm_refuse(field_name, "DTO relation nesting exceeds maximum depth ${DTO_MAX_RELATION_DEPTH}: ${next_path}")
+    }
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+        return
+    }
+    stack.push(def.id)
+    for f in fields {
+        let is_rel: bool = false
+        for arg in f.attrs {
+            if arg.key == "relation" {
+                is_rel = match arg.value {
+                    std.meta.AttrValue.Bool { value } => value,
+                    _ => false,
+                }
+            }
+        }
+        if !is_rel { continue }
+        let (_, child_ty) = ddto_unwrap_rel_ty(b, s, f.ty)
+        match b.types[child_ty.id] {
+            std.meta.TyNode.Named { def: child_def, args } => {
+                if args.is_empty() {
+                    ddto_check_cycles(b, s, child_def, f.name, mut stack, mut done, next_path)?
+                }
+            },
+            _ => (),
+        }
+    }
+    let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+    done.push(def.id)
+}
+
+priv fn ddto_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "appframe.Dto")?
+    let std.meta.DefInfo { name: full_name, shape, .. } = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { linear, fields } = shape else {
+        fail dm_refuse("", "`@derive(appframe.Dto)` can only be applied to a `struct`")
+    }
+    if linear {
+        fail dm_refuse("", "`@derive(appframe.Dto)` cannot be applied to a `linear` struct")
+    }
+    let short: str = dm_short_name(full_name)
+
+    let model_name: str = ""
+    for arg in std.meta.def_attrs(s, s.target) {
+        if arg.key == "model" {
+            model_name = dm_expect_str(short, arg)?
+        } else {
+            fail dm_refuse(short, "unexpected struct-level `@appframe.Dto` key `${arg.key}`; only `model` is allowed")
+        }
+    }
+    if model_name.trim().is_empty() {
+        fail dm_refuse(short, "`@derive(appframe.Dto)` on `${short}` requires a non-empty `@appframe.Dto(model: \"...\")`")
+    }
+
+    let b = std.meta.builder(s)
+    let scalar = std.meta.declared_use(s, "appframe.decode_cell")?
+    let array = std.meta.declared_use(s, "appframe.decode_array_cell")?
+    let opt_array = std.meta.declared_use(s, "appframe.decode_opt_array_cell")?
+    let one = std.meta.declared_use(s, "appframe.dto_one")?
+    let optional = std.meta.declared_use(s, "appframe.dto_optional")?
+    let many = std.meta.declared_use(s, "appframe.dto_many")?
+    let inits: Vec<std.meta.FieldInit> = []
+    let columns: Vec<str> = []
+    let rels: Vec<PlannedDtoRel> = []
+    for f in fields {
+        let is_rel = ddto_field_is_relation(f.name, f.attrs)?
+        let (decoder, arg, source) = if is_rel {
+            let rel = ddto_validate_rel_field(b, s, f.name, f.ty)?
+            let loader = if rel.cardinality == "Many" { many } else if rel.cardinality == "OptionalOne" { optional } else { one }
+            let child_ty = rel.child_ty
+            rels.push(move rel)
+            (loader, child_ty, 2u32)
+        } else {
+            columns.push(f.name.clone())
+            let (nullable, inner) = dm_unwrap_option(b, s, f.ty)
+            let (wrapper, elem) = ddto_unwrap_rel_ty(b, s, inner)
+            let is_array = wrapper == "Many" && !(b.types[elem.id] is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 })
+            let decoder = if !is_array { scalar } else if nullable { opt_array } else { array }
+            let arg = if is_array { elem } else { f.ty }
+            (decoder, arg, 0u32)
+        }
+        let call = dm_call_typed(mut b, decoder, [arg], [
+            dm_read(std.meta.param(mut b, source)),
+            dm_read(std.meta.param(mut b, 1u32)),
+            dm_read(dm_str(mut b, f.name)),
+        ])
+        let value = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    if columns.is_empty() {
+        fail dm_refuse(short, "`@derive(appframe.Dto)` on `${short}` requires at least one scalar column")
+    }
+
+    // Reject self- and mutual-recursion through `@appframe.Dto(relation: true)` fields visible in Schema.
+    let stack: Vec<u64> = [s.target.id]
+    let done: Vec<u64> = []
+    for rel in rels {
+        ddto_check_cycles(b, s, rel.child_def, rel.name, mut stack, mut done, short)?
+    }
+
+    let ty_card = std.meta.declared_use(s, "appframe.Cardinality")?
+    let ty_dto_rel = std.meta.declared_use(s, "appframe.DtoRelation")?
+    let ty_vec = std.meta.declared_use(s, "std.Vec")?
+    let fn_make_meta = std.meta.declared_use(s, "appframe.make_dto_meta")?
+    let fn_make_rel = std.meta.declared_use(s, "appframe.make_dto_relation")?
+    let fn_new_rels = std.meta.declared_use(s, "appframe.new_dto_relations")?
+    let fn_push_rel = std.meta.declared_use(s, "appframe.push_dto_relation")?
+    let fn_new_strs = std.meta.declared_use(s, "appframe.new_strs")?
+    let fn_push_str = std.meta.declared_use(s, "appframe.push_str")?
+
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let vec_str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [str_ty] })
+    let rel_t = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_dto_rel, args: [] })
+    let vec_rel_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_vec, args: [rel_t] })
+
+    let body: std.meta.Expr = dm_call(mut b, fn_make_meta, [
+        dm_read(dm_str(mut b, model_name)),
+        dm_move(std.meta.local(mut b, "_dto_cols")),
+        dm_move(std.meta.local(mut b, "_dto_rels")),
+    ])
+
+    let ri: u64 = rels.len()
+    while ri > 0u64 {
+        let r = rels[ri - 1u64]
+        let child_meta = std.meta.trait_call_typed(mut b, s.trait_def, "dto_meta", [r.child_ty], [])
+        let rv = dm_call(mut b, fn_make_rel, [
+            dm_read(dm_str(mut b, r.name)),
+            dm_read(dm_enum(mut b, ty_card, r.cardinality, [])),
+            dm_move(child_meta),
+        ])
+        body = dm_seq(mut b, dm_call(mut b, fn_push_rel, [dm_inout(std.meta.local(mut b, "_dto_rels")), dm_move(rv)]), body)
+        ri = ri - 1u64
+    }
+
+    let ci: u64 = columns.len()
+    while ci > 0u64 {
+        let col_name = columns[ci - 1u64]
+        body = dm_seq(mut b, dm_call(mut b, fn_push_str, [dm_inout(std.meta.local(mut b, "_dto_cols")), dm_read(dm_str(mut b, col_name))]), body)
+        ci = ci - 1u64
+    }
+
+    body = dm_let(mut b, "_dto_rels", vec_rel_ty, dm_call(mut b, fn_new_rels, []), body)
+    body = dm_let(mut b, "_dto_cols", vec_str_ty, dm_call(mut b, fn_new_strs, []), body)
+
+    let decode = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: s.target, type_args: [], fields: inits,
+    })
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "decode_dto", overflow: .Default, body: decode },
+        std.meta.ImplFn { name: "dto_meta", overflow: .Default, body },
+    ]
+    std.meta.emit(b, fns)
+}
+
+/// Deriver entry point referenced by `@deriver(derive_dto, ...)` on [[Dto]].
+@budget(max_steps: 20000000)
+pub fn derive_dto(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        ddto_build_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

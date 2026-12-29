@@ -1,0 +1,17 @@
+namespace appframe
+
+/// Visible columns and nested includes requested by one DTO.
+@derive(Eq, Show)
+pub struct DtoMeta {
+    pub model: str,
+    pub columns: Vec<str> = [],
+    pub relations: Vec<DtoRelation> = [],
+}
+
+/// The graph resolves the actual join keys and verifies the target and cardinality.
+@derive(Eq, Show)
+pub struct DtoRelation {
+    pub name: str,
+    pub cardinality: Cardinality,
+    pub child: DtoMeta,
+}

@@ -21,8 +21,8 @@ pub trait Model {}
 @deriver(
     derive_db_type,
     attr_owner: appframe.Model,
-    outputs: ["fn {T}.db_type", "impl appframe.FromDbValue for {T}"],
-    uses: [DbTypeMeta, make_db_type, FromDbValue, DbValue, DbError, decode_db_type],
+    outputs: ["fn {T}.db_type", "impl appframe.FromDbValue for {T}", "impl appframe.ToDbParam for {T}"],
+    uses: [DbTypeMeta, make_db_type, FromDbValue, ToDbParam, DbValue, DbError, decode_db_type],
 )
 pub trait DbType {}
 
@@ -359,13 +359,25 @@ priv fn dt_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         body,
     }
     let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
-    let dec_call = dm_call_typed(mut b, fn_decode_dt, [self_ty], [
+    let field = fields[0]
+    let dec_call = dm_call_typed(mut b, fn_decode_dt, [field.ty], [
         dm_read(std.meta.param(mut b, 0u32)),
         dm_read(std.meta.param(mut b, 1u32)),
         dm_read(dm_str(mut b, pg_type)),
-        dm_read(dm_str(mut b, sqlite_type)),
     ])
-    let dec_body = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec_call })
+    let decoded = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec_call })
+    let dec_body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: s.target, type_args: [], fields: [std.meta.FieldInit { name: field.name.clone(), value: decoded }],
+    })
+    let to_param = std.meta.declared_use(s, "appframe.ToDbParam")?
+    let inner = std.meta.push_expr(mut b, std.meta.ExprNode.Field {
+        base: std.meta.param(mut b, 0u32), field: field.name.clone(),
+    })
+    let encode = std.meta.trait_call_typed(mut b, to_param, "to_db_param", [field.ty], [dm_read(inner)])
+    let param_impl = std.meta.Item.Impl {
+        trait_def: to_param, self_type: self_ty,
+        fns: [std.meta.ImplFn { name: "to_db_param", overflow: .Default, body: encode }],
+    }
     let item_impl = std.meta.Item.Impl {
         trait_def: tr_from_db,
         self_type: self_ty,
@@ -375,7 +387,7 @@ priv fn dt_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         types: b.types,
         pats: b.pats,
         exprs: b.exprs,
-        items: [item_fn, item_impl],
+        items: [item_fn, item_impl, param_impl],
     }
 }
 

@@ -6,17 +6,32 @@ pub trait Queryable {
     fn query_meta() -> ModelMeta
     fn model_name() -> str
     fn column_name(c: Self) -> str
-    fn accepts(column: str, json: [u8], element: bool) -> bool
+    fn accepts(column: str, value: std.json.Value, element: bool) -> bool
     fn decode_projected_json(rs: DbRowSet, row: u64, projection: QueryProjection) -> std.json.Value fails { DbError }
 }
 
-pub fn accepts_json<T: std.Json>(json: [u8]) -> bool {
-    (try std.json.decode_bytes<T>(json)).is_ok()
+pub fn accepts_param<T: FromDbValue + ToDbParam>(value: std.json.Value) -> bool {
+    let cell = try { param_cell("", value)? } catch { _ => return false }
+    let decoded = try { FromDbValue.from_db_value<T>("", cell)? } catch { _ => return false }
+    // Driver coercions (such as SQLite integers to bool) must not widen wire operands.
+    let normalized = ToDbParam.to_db_param<T>(decoded)
+    if value is .Number { .. } { return normalized is .Number { .. } }
+    normalized == value
+}
+
+pub fn accepts_array_param<T: FromDbValue + ToDbParam>(value: std.json.Value, element: bool) -> bool {
+    if element { return accepts_param<T>(value) }
+    if !value.is_array() { return false }
+    for i in 0u64..value.len() {
+        let .Some(item) = value.at_view(i) else { return false }
+        if !accepts_param<T>(item) { return false }
+    }
+    true
 }
 
 priv struct QuerySource {
     priv meta: ModelMeta,
-    priv validate: fn(str, [u8], bool) -> bool,
+    priv validate: fn(str, std.json.Value, bool) -> bool,
     priv decode: fn(DbRowSet, u64, QueryProjection) -> Result<std.json.Value, DbError>,
 }
 
@@ -31,7 +46,7 @@ pub fn QueryGraph.new() -> QueryGraph { QueryGraph {} }
 pub fn QueryGraph.add<C: Queryable>(move graph: QueryGraph) -> QueryGraph {
     graph.sources.push(QuerySource {
         meta: Queryable.query_meta<C>(),
-        validate: { (name: str, json: [u8], element: bool) -> bool => Queryable.accepts<C>(name, json, element) },
+        validate: { (name: str, value: std.json.Value, element: bool) -> bool => Queryable.accepts<C>(name, value, element) },
         decode: { (rs: DbRowSet, row: u64, proj: QueryProjection) -> Result<std.json.Value, DbError> =>
             try Queryable.decode_projected_json<C>(rs, row, proj)
         },

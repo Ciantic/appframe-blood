@@ -533,3 +533,68 @@ test "authorize enforces summary permission overrides directly and through inclu
         }
     }
 }
+
+@derive(Eq, Show, std.Json, appframe.Dto)
+@appframe.Dto(model: "InvoiceRow")
+pub struct InvoiceRowDto {
+    pub description: Option<str>,
+    pub total_amount: Money,
+}
+
+@derive(Eq, Show, std.Json, appframe.Dto)
+@appframe.Dto(model: "Invoice")
+pub struct InvoiceWithRowsDto {
+    pub id: InvoiceId,
+    pub number: Option<str>,
+    pub total_amount: Money,
+    @appframe.Dto(relation: true)
+    pub rows: Vec<InvoiceRowDto>,
+}
+
+test "invoice DTO projections preserve tenant scope, permissions and composite joins" {
+    let graph = invoice_query_graph()
+    let base = Invoice.query().order_by([Invoice.fields().created_at__order.asc()]).limit(2u32)
+    let query = graph.project<Invoice.Column, InvoiceWithRowsDto>(move base)?
+    provide { TestAuthorizer(tenant_scope(T1), ["invoice:read"]) } {
+        assert is_forbidden_for(graph, query, "invoice_row:read")?
+    }
+
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            provide { TestAuthorizer(tenant_scope(T1), all_read_perms()) } {
+                let invoices = graph.authorize(query, .Sqlite)?.execute_into<InvoiceWithRowsDto>()?
+                assert invoices.len() == 2u64
+                assert invoices[0].id.value.text() == T1_I1
+                assert invoices[0].number == .Some("T1-INV-1")
+                assert invoices[0].total_amount.value == "12.40"
+                assert invoices[0].rows.len() == 3u64
+                assert invoices[0].rows[0].description == .Some("T1-Small")
+                assert invoices[0].rows[0].total_amount.value == "6.20"
+                assert invoices[1].rows.is_empty()
+
+                // The same DTO can decode a hand-written projection.
+                let manual = graph.parse<Invoice.Column>(r#"{
+                    "select":["id","number","total_amount"],
+                    "include":{"rows":{"select":["description","total_amount"]}},
+                    "order_by":["created_at asc"],"limit":2
+                }"#)?
+                let raw = graph.authorize(manual, .Sqlite)?.execute()?
+                assert raw[0].decode<InvoiceWithRowsDto>()? == invoices[0]
+                assert raw[0].value.get_view("tenant_id").is_none()
+                let .Some(children) = raw[0].value.get_view("rows") else { assert false }
+                let .Some(first) = children.at_view(0u64) else { assert false }
+                assert first.get_view("tenant_id").is_none()
+                assert first.get_view("invoice_id").is_none()
+            }
+            provide { TestAuthorizer(tenant_scope(T2), all_read_perms()) } {
+                let invoices = graph.authorize(query, .Sqlite)?.execute_into<InvoiceWithRowsDto>()?
+                assert invoices.len() == 2u64
+                assert invoices[0].id.value.text() == T2_I1
+                assert invoices[0].rows[0].description == .Some("T2-Small")
+            }
+        }
+    }
+}

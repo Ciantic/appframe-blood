@@ -1,7 +1,6 @@
 namespace appframe
 
 priv fn write_projection<C: Queryable, M>(m: Mutation<C, M>, meta: ModelMeta) -> QueryProjection fails { DbError } {
-    if m.input_error is .Some(e) { fail e.clone() }
     let node = QueryNode { model: meta.model_name.clone(), select: m.columns.clone() }
     try { query_projection(meta, node, "returning")? } catch { e => fail map_query_err(e) }
 }
@@ -14,7 +13,7 @@ priv fn write_param(mut w: SqlWriter, col: ColumnMeta, v: std.json.Value) -> str
 }
 
 priv fn render_insert(
-    meta: ModelMeta, table: str, row: std.json.Value, dialect: Dialect, index: u64,
+    meta: ModelMeta, table: str, row: Map<str, std.json.Value>, dialect: Dialect, index: u64,
     returning: str, merge: bool,
 ) -> RenderedQuery fails { DbError } {
     let w = SqlWriter { dialect }
@@ -49,7 +48,7 @@ priv fn render_insert(
 }
 
 priv fn render_guarded(
-    meta: ModelMeta, table: str, row: std.json.Value, dialect: Dialect, index: u64,
+    meta: ModelMeta, table: str, row: Map<str, std.json.Value>, dialect: Dialect, index: u64,
     returning: str, kind: WriteKind,
 ) -> RenderedQuery fails { DbError } {
     let w = SqlWriter { dialect }
@@ -102,14 +101,13 @@ priv fn plan_write<C: Queryable, M>(
     let returning = ddl_join_quoted(projection.columns.view_of())
     let steps: Vec<MutationStep> = []
     for i in 0u64..m.entries.len() {
-        let row: view std.json.Value = m.entries[i]
-        if !(row is .Object { .. }) { fail write_error(i, "expected an object") }
+        let row: view Map<str, std.json.Value> = m.entries[i]
         let has_version = false
         let has_key = true
         for c in meta.columns {
             if c.version { has_version = true }
             if row.get_view(c.name) is .Some(value) && !value.is_null() {
-                if !Queryable.accepts<C>(c.name, value.encode(), false) {
+                if !Queryable.accepts<C>(c.name, value, false) {
                     fail write_error(i, "invalid value for ${c.name}")
                 }
             } else if c.primary_key { has_key = false }

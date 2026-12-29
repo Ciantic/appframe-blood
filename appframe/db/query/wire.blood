@@ -79,10 +79,10 @@ priv fn filter_key_name(filter: FilterNode) -> str {
     match filter {
         .And { .. } => "and",
         .Or { .. } => "or",
-        .Leaf { column, operator, value_json } => {
-            if operator == "eq" || (value_json == "null" && operator == "is_null") {
+        .Leaf { column, operator, value } => {
+            if operator == "eq" || (value.is_null() && operator == "is_null") {
                 column.clone()
-            } else if value_json == "null" && operator == "is_not_null" {
+            } else if value.is_null() && operator == "is_not_null" {
                 "${column}__neq"
             } else {
                 "${column}__${operator}"
@@ -104,7 +104,7 @@ priv fn write_group(mut w: std.json.Writer, key: str, children: [FilterNode]) fa
 
 priv fn write_filter(mut w: std.json.Writer, filter: FilterNode) fails { std.json.Bad } {
     match filter {
-        .Leaf { value_json, .. } => w.field_raw(filter_key_name(filter), value_json)?,
+        .Leaf { value, .. } => w.field(filter_key_name(filter), value),
         .And { children } => write_group(mut w, "and", children.view_of())?,
         .Or { children } => write_group(mut w, "or", children.view_of())?,
     }

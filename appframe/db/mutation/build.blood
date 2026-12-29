@@ -21,34 +21,33 @@ pub struct MutationStep {
 
 pub struct Mutation<C, M> {
     priv kind: WriteKind,
-    priv entries: Vec<std.json.Value>,
+    priv entries: Vec<Map<str, std.json.Value>>,
     priv columns: Option<Vec<str>> = .None,
-    priv input_error: Option<DbError> = .None,
 }
 
-/// Generated separately from std.Json because serializing FieldPatch.Unchanged
-/// as a standalone JSON field loses the distinction between omission and null.
+/// Collect bound fields directly. An omitted patch and a SQL NULL remain distinct.
 pub trait MutationInput {
-    fn write_fields(entry: Self, mut writer: std.json.Writer)
+    fn write_fields(entry: Self, mut writer: Map<str, std.json.Value>)
 }
 
-pub fn write_patch_field<T: std.Json>(mut writer: std.json.Writer, name: str, field: std.FieldPatch<T>) {
+pub fn write_field<T: ToDbParam>(mut writer: Map<str, std.json.Value>, name: str, value: T) {
+    writer.insert(name.clone(), ToDbParam.to_db_param<T>(value))
+}
+
+pub fn write_patch_field<T: ToDbParam>(mut writer: Map<str, std.json.Value>, name: str, field: std.FieldPatch<T>) {
     match field {
         .Unchanged => (),
-        .Clear => writer.field(name, std.json.Value.Null),
-        .Set { value } => writer.field(name, value),
+        .Clear => writer.insert(name.clone(), std.json.Value.Null),
+        .Set { value } => write_field<T>(mut writer, name, value),
     }
 }
 
 priv fn mutation_inputs<C, M, I: MutationInput>(kind: WriteKind, entries: [I]) -> Mutation<C, M> {
-    let rows: Vec<std.json.Value> = []
+    let rows: Vec<Map<str, std.json.Value>> = []
     for entry in entries {
-        let writer = projected_obj_new()
+        let writer = Map.new<str, std.json.Value>()
         MutationInput.write_fields<I>(entry, mut writer)
-        let row = try { projected_obj_finish(move writer)? } catch {
-            e => return Mutation<C, M> { kind, entries: [], input_error: .Some(e.clone()) },
-        }
-        rows.push(move row)
+        rows.push(move writer)
     }
     Mutation<C, M> { kind, entries: move rows }
 }
@@ -85,7 +84,7 @@ priv fn needs_generator(c: ColumnMeta, dialect: Dialect) -> bool {
     if dialect == .Sqlite { c.sqlite_default.is_empty() } else { c.pg_default.is_empty() }
 }
 
-priv fn has_expected_version(meta: ModelMeta, row: std.json.Value) -> bool {
+priv fn has_expected_version(meta: ModelMeta, row: Map<str, std.json.Value>) -> bool {
     for c in meta.columns {
         if c.version { return row.get_view(c.name) is .Some(v) && !v.is_null() }
     }
@@ -97,33 +96,18 @@ priv fn has_expected_version(meta: ModelMeta, row: std.json.Value) -> bool {
 pub fn Mutation.with_defaults<C: Queryable, M>(
     move m: Mutation<C, M>, dialect: Dialect,
 ) -> Mutation<C, M> needs { std.sys.Random, std.sys.Clock } fails { DbError } {
-    if m.input_error is .Some(e) { fail e.clone() }
     if m.kind != .Insert && m.kind != .Merge { return m }
     let meta = Queryable.query_meta<C>()
-    let rows: Vec<std.json.Value> = []
     for i in 0u64..m.entries.len() {
-        let row: view std.json.Value = m.entries[i]
-        if !(row is .Object { .. }) { fail write_error(i, "expected an object") }
-        // An expected version means update-only. Never generate a missing key
-        // or replace omitted columns with fresh values on that branch.
-        if m.kind == .Merge && has_expected_version(meta, row) {
-            rows.push(row.to_owned())
-            continue
-        }
-        let keys: Vec<str> = []
-        let values: Vec<std.json.Value> = []
-        let obj = std.json.ObjectBuilder { keys: move keys.items, values: move values.items }
+        // An expected version means update-only. Never generate a missing key on that branch.
+        if m.kind == .Merge && has_expected_version(meta, m.entries[i]) { continue }
         for c in meta.columns {
-            if row.get_view(c.name) is .Some(v) && !v.is_null() {
-                obj.push(c.name, v)
-            } else if !c.tenant && needs_generator(c, dialect) {
-                if c.default_fn != "uuidv7" { fail write_error(i, "unknown default for ${c.name}") }
-                let id = try { uuidv7()? } catch { _ => fail write_error(i, "UUID generation failed") }
-                obj.push(c.name, std.json.Value.Str(id.text()))
-            }
+            if c.tenant || !needs_generator(c, dialect) { continue }
+            if m.entries[i].get_view(c.name) is .Some(v) && !v.is_null() { continue }
+            if c.default_fn != "uuidv7" { fail write_error(i, "unknown default for ${c.name}") }
+            let id = try { uuidv7()? } catch { _ => fail write_error(i, "UUID generation failed") }
+            m.entries[i].insert(c.name.clone(), .Str(id.text()))
         }
-        rows.push(obj.finish())
     }
-    m.entries = move rows
     m
 }

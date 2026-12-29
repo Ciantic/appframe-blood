@@ -1,0 +1,95 @@
+namespace appframe
+
+/// Construct the in-memory parameter value directly, without invoking a wire codec.
+pub trait ToDbParam {
+    fn to_db_param(value: Self) -> std.json.Value
+}
+
+impl ToDbParam for str {
+    fn to_db_param(value: Self) -> std.json.Value { .Str(value.clone()) }
+}
+
+impl ToDbParam for bool {
+    fn to_db_param(value: Self) -> std.json.Value { .Bool { value } }
+}
+
+impl ToDbParam for std.json.Value {
+    fn to_db_param(value: Self) -> std.json.Value { value.clone() }
+}
+
+impl<T: ToDbParam> ToDbParam for Option<T> {
+    fn to_db_param(value: Self) -> std.json.Value {
+        match value {
+            .None => .Null,
+            .Some(item) => ToDbParam.to_db_param<T>(item),
+        }
+    }
+}
+
+impl<T: ToDbParam> ToDbParam for Vec<T> {
+    fn to_db_param(value: Self) -> std.json.Value {
+        let items = Vec.with_capacity<std.json.Value>(value.len())
+        for item in value { items.push(ToDbParam.to_db_param<T>(item)) }
+        .List { items: move items.items }
+    }
+}
+
+impl ToDbParam for i16 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_i64(value.to_i64()) }
+}
+
+impl ToDbParam for i32 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_i64(value.to_i64()) }
+}
+
+impl ToDbParam for i64 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_i64(value) }
+}
+
+impl ToDbParam for u8 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_u64(value.to_u64()) }
+}
+
+impl ToDbParam for u16 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_u64(value.to_u64()) }
+}
+
+impl ToDbParam for u32 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_u64(value.to_u64()) }
+}
+
+impl ToDbParam for u64 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_u64(value) }
+}
+
+impl ToDbParam for f32 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_f64(value.to_f64()) }
+}
+
+impl ToDbParam for f64 {
+    fn to_db_param(value: Self) -> std.json.Value { std.json.Value.from_f64(value) }
+}
+
+priv fn param_cell(column: str, value: std.json.Value) -> DbValue fails { DbError } {
+    match value {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Text { value: value.clone() },
+        .Number { .. } => {
+            if value.as_i64() is .Some(n) { return .Int { value: n } }
+            let .Some(n) = value.as_f64() else { fail decode_err(column, "invalid number") }
+            .Float { value: n }
+        },
+        _ => .Json { value: value.clone() },
+    }
+}
+
+priv fn decode_param_array<E: FromDbValue>(column: str, value: std.json.Value) -> Vec<E> fails { DbError } {
+    if !value.is_array() { fail decode_err(column, "expected array") }
+    let out = Vec.with_capacity<E>(value.len())
+    for i in 0u64..value.len() {
+        let .Some(item) = value.at_view(i) else { fail decode_err(column, "missing array element") }
+        out.push(FromDbValue.from_db_value<E>(column, param_cell(column, item)?)?)
+    }
+    out
+}

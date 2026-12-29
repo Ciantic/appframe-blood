@@ -213,6 +213,7 @@ impl FromDbValue for Vec<u8> {
     fn from_db_value(column: str, val: DbValue) -> Vec<u8> fails { DbError } {
         match val {
             DbValue.Blob { value } => value.clone(),
+            DbValue.Json { value } => decode_param_array<u8>(column, value)?,
             _ => fail decode_err(column, "expected blob"),
         }
     }
@@ -242,124 +243,55 @@ impl<T: FromDbValue> FromDbValue for Option<T> {
     }
 }
 
-priv fn decode_via_json<T: std.Json>(column: str, json: str) -> T fails { DbError } {
-    try { std.json.decode<T>(json)? } catch {
-        e => fail decode_err(column, "expected ${e.expected}"),
-    }
-}
-
-/// Decodes a `@derive(appframe.DbType)` newtype from a [[DbValue]] using its declared SQL types.
-pub fn decode_db_type<T: std.Json>(
-    column: str,
-    val: DbValue,
-    pg_type: str,
-    sqlite_type: str,
+/// Normalize driver representations before constructing the single-field DbType.
+pub fn decode_db_type<T: FromDbValue>(
+    column: str, val: DbValue, pg_type: str,
 ) -> T fails { DbError } {
-    if val is DbValue.Null {
-        fail decode_err(column, "unexpected NULL")
-    }
+    if val.is_null() { fail decode_err(column, "unexpected NULL") }
     let pg = ascii_lower(pg_type.trim())
-    let sq = ascii_lower(sqlite_type.trim())
-    let json = if pg == "uuid" {
-        match val {
-            DbValue.Text { value } => std.json.encode<str>(value),
-            DbValue.Blob { value } => {
-                let .Some(text) = format_uuid_blob(value.view_of()) else {
-                    fail decode_err(column, "expected 16-byte UUID blob")
-                }
-                std.json.encode<str>(text)
-            },
-            _ => fail decode_err(column, "expected UUID text or 16-byte blob"),
+    if pg == "uuid" && val is .Blob { value } {
+        let .Some(text) = format_uuid_blob(value.view_of()) else {
+            fail decode_err(column, "expected 16-byte UUID blob")
         }
-    } else if pg == "timestamptz" || pg.starts_with("timestamp") {
-        match val {
-            DbValue.Text { value } => std.json.encode<str>(normalize_sqlite_timestamp(value)),
-            _ => fail decode_err(column, "expected timestamp text"),
+        return FromDbValue.from_db_value<T>(column, DbValue.Text { value: text })?
+    }
+    if pg.starts_with("timestamp") || pg == "date" {
+        let .Text { value } = val else { fail decode_err(column, "expected date or timestamp text") }
+        let text = if pg == "date" { value.clone() } else { normalize_sqlite_timestamp(value) }
+        if pg == "date" {
+            if (try std.time.parse_date(text)).is_err() { fail decode_err(column, "invalid ISO date") }
+        } else if (try std.time.parse_rfc3339(text)).is_err() {
+            fail decode_err(column, "invalid RFC 3339 timestamp")
         }
-    } else if pg == "date" {
-        match val {
-            DbValue.Text { value } => std.json.encode<str>(value),
-            _ => fail decode_err(column, "expected date text"),
-        }
-    } else if pg.starts_with("numeric") || pg.starts_with("decimal") {
+        return FromDbValue.from_db_value<T>(column, DbValue.Text { value: text })?
+    }
+    if pg.starts_with("numeric") || pg.starts_with("decimal") {
         let text = match val {
-            DbValue.Text { value } => {
-                if !is_valid_decimal_text(value) {
-                    fail decode_err(column, "invalid decimal text")
-                }
+            .Text { value } => {
+                if !is_valid_decimal_text(value) { fail decode_err(column, "invalid decimal text") }
                 value.trim()
             },
-            DbValue.Int { value } => {
-                let s = ""
-                std.text.push_i64(mut s, value)
-                s
-            },
-            DbValue.Float { value } => std.text.show<f64>(value),
+            .Int { value } => std.text.show<i64>(value),
+            .Float { value } => std.text.show<f64>(value),
             _ => fail decode_err(column, "expected decimal text or number"),
         }
-        std.json.encode<str>(text)
-    } else if pg == "boolean" || pg == "bool" {
-        if decode_bool_val(column, val)? { "true" } else { "false" }
-    } else if pg == "smallint" || pg == "integer" || pg == "int" || pg == "bigint"
-        || pg == "int2" || pg == "int4" || pg == "int8"
-    {
-        match val {
-            DbValue.Int { value } => {
-                let s = ""
-                std.text.push_i64(mut s, value)
-                s
-            },
-            _ => fail decode_err(column, "expected integer"),
-        }
-    } else if pg == "real" || pg == "double precision" || pg == "float4" || pg == "float8" {
-        let f = decode_float_val(column, val)?
-        std.text.show<f64>(f)
-    } else if pg == "bytea" || sq == "blob" {
-        match val {
-            DbValue.Blob { value } => std.json.encode<Vec<u8>>(value),
-            _ => fail decode_err(column, "expected blob"),
-        }
-    } else if pg == "json" || pg == "jsonb" {
-        match val {
-            DbValue.Json { value } => value.encode(),
-            DbValue.Text { value } => {
-                let parsed = try { std.json.Value.parse(value)? } catch {
-                    e => fail decode_err(column, "invalid JSON value: ${e.expected}"),
-                }
-                parsed.encode()
-            },
-            _ => fail decode_err(column, "expected JSON value"),
-        }
-    } else {
-        match val {
-            DbValue.Text { value } => std.json.encode<str>(value),
-            _ => fail decode_err(column, "expected text"),
-        }
+        return FromDbValue.from_db_value<T>(column, DbValue.Text { value: text })?
     }
-    decode_via_json<T>(column, json)?
+    FromDbValue.from_db_value<T>(column, val)?
 }
 
-priv fn decode_array_value<E: std.Json>(column: str, val: DbValue) -> Vec<E> fails { DbError } {
-    let raw_json = match val {
-        DbValue.Json { value } => {
-            if !value.is_array() {
-                fail decode_err(column, "expected JSON array")
-            }
-            value.encode()
-        },
-        DbValue.Text { value } => {
+priv fn decode_array_value<E: FromDbValue>(column: str, val: DbValue) -> Vec<E> fails { DbError } {
+    match val {
+        .Json { value } => decode_param_array<E>(column, value)?,
+        .Text { value } => {
+            // SQLite stores array columns as JSON text. Parse the storage format once.
             let parsed = try { std.json.Value.parse(value)? } catch {
                 e => fail decode_err(column, "invalid JSON array: ${e.expected}"),
             }
-            if !parsed.is_array() {
-                fail decode_err(column, "expected JSON array")
-            }
-            value.clone()
+            decode_param_array<E>(column, parsed)?
         },
-        DbValue.Null => fail decode_err(column, "unexpected NULL for array column"),
-        _ => fail decode_err(column, "expected JSON array or JSON text"),
+        _ => fail decode_err(column, "expected array"),
     }
-    decode_via_json<Vec<E>>(column, raw_json)?
 }
 
 /// Decodes a visible cell by column name using `FromDbValue`.
@@ -371,7 +303,7 @@ pub fn decode_cell<T: FromDbValue>(rs: DbRowSet, row: u64, column: str) -> T fai
 }
 
 /// Decodes a non-null array cell stored as `DbValue.Json` or JSON text.
-pub fn decode_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str) -> Vec<E> fails { DbError } {
+pub fn decode_array_cell<E: FromDbValue>(rs: DbRowSet, row: u64, column: str) -> Vec<E> fails { DbError } {
     let .Some(cell) = rs.cell(row, column) else {
         fail decode_err(column, "missing column or row out of bounds")
     }
@@ -379,7 +311,7 @@ pub fn decode_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str) -> Ve
 }
 
 /// Decodes a nullable array cell stored as `DbValue.Null`, `DbValue.Json`, or JSON text.
-pub fn decode_opt_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str) -> Option<Vec<E>> fails { DbError } {
+pub fn decode_opt_array_cell<E: FromDbValue>(rs: DbRowSet, row: u64, column: str) -> Option<Vec<E>> fails { DbError } {
     let .Some(cell) = rs.cell(row, column) else {
         fail decode_err(column, "missing column or row out of bounds")
     }
@@ -402,7 +334,7 @@ pub fn decode_select_cell<T: FromDbValue>(rs: DbRowSet, row: u64, column: str) -
 }
 
 /// Decodes a non-null array column into `Selected<Vec<E>>`.
-pub fn decode_select_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str) -> Selected<Vec<E>> fails { DbError } {
+pub fn decode_select_array_cell<E: FromDbValue>(rs: DbRowSet, row: u64, column: str) -> Selected<Vec<E>> fails { DbError } {
     let .Some(idx) = rs.col_index(column) else {
         return Selected.Absent
     }
@@ -413,7 +345,7 @@ pub fn decode_select_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str
 }
 
 /// Decodes a nullable array column into `Selected<Option<Vec<E>>>`.
-pub fn decode_select_opt_array_cell<E: std.Json>(rs: DbRowSet, row: u64, column: str) -> Selected<Option<Vec<E>>> fails { DbError } {
+pub fn decode_select_opt_array_cell<E: FromDbValue>(rs: DbRowSet, row: u64, column: str) -> Selected<Option<Vec<E>>> fails { DbError } {
     let .Some(idx) = rs.col_index(column) else {
         return Selected.Absent
     }
@@ -431,22 +363,18 @@ pub fn projection_wants(projection: QueryProjection, column: str) -> bool {
     projection.columns.contains(column)
 }
 
-pub fn projected_obj_new() -> std.json.Writer {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w
+pub fn projected_obj_new() -> std.json.ObjectBuilder {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    std.json.ObjectBuilder { keys: move keys.items, values: move values.items }
 }
 
-pub fn projected_obj_field<T: std.Json>(mut w: std.json.Writer, name: str, val: T) {
-    w.field(name, val)
+pub fn projected_obj_field<T: ToDbParam>(mut w: std.json.ObjectBuilder, name: str, val: T) {
+    w.push(name, ToDbParam.to_db_param<T>(val))
 }
 
-pub fn projected_obj_finish(move w: std.json.Writer) -> std.json.Value fails { DbError } {
-    w.end_object()
-    let text = w.finish()
-    try { std.json.Value.parse(text)? } catch {
-        e => fail decode_err("", "failed to encode projected row JSON: ${e.expected}"),
-    }
+pub fn projected_obj_finish(move w: std.json.ObjectBuilder) -> std.json.Value {
+    w.finish()
 }
 
 /// Decodes every row in `rs` as `T: FromRow`.

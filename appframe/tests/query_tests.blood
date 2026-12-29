@@ -114,3 +114,16 @@ test "query rejects hidden unregistered and mismatched relations" {
     let rel = g.relation<TestOrder.Column, TestCategory.Column>(TestOrder.relations().category)?
     assert (try TestOrder.query().include(rel, TestCategory.query().limit(2))).is_err()
 }
+
+test "join tuples distinguish scalar kinds and composite boundaries without JSON text" {
+    let a = join_tuple([.Str("a,b"), .Str("c")])?
+    let b = join_tuple([.Str("a"), .Str("b,c")])?
+    let c = join_tuple([.Str("1")])?
+    let d = join_tuple([std.json.Value.from_i64(1)])?
+    let keys = Set.new<Vec<JoinPart>>()
+    assert keys.insert(move a)
+    assert keys.insert(move b)
+    assert keys.insert(move c)
+    assert keys.insert(move d)
+    assert !keys.insert(join_tuple([.Str("a,b"), .Str("c")])?)
+}

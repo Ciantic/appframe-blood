@@ -1,0 +1,289 @@
+namespace appframe
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "dto_proj_tag",
+    relations: "next: DtoProjTag | OptionalOne | next_id -> id",
+)
+pub struct DtoProjTag {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub next_id: Option<i64> = .None,
+    pub label: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "dto_proj_customer",
+    relations: "tag: DtoProjTag | OptionalOne | tag_id -> id",
+)
+pub struct DtoProjCustomer {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub tag_id: Option<i64> = .None,
+    pub name: str,
+    pub secret: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "dto_proj_line",
+    relations: "tag: DtoProjTag | OptionalOne | tag_id -> id",
+)
+pub struct DtoProjLine {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub invoice_id: i64,
+    pub tag_id: Option<i64> = .None,
+    pub sku: str,
+    pub qty: i32,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "dto_proj_invoice",
+    relations: "customer: DtoProjCustomer | One | customer_id -> id; lines: DtoProjLine | Many | id -> invoice_id; hidden_customer: DtoProjCustomer | One | customer_id -> id [includable = false]; bad_keys: DtoProjCustomer | One | customer_id -> missing_target_col; title: DtoProjCustomer | One | customer_id -> id",
+)
+pub struct DtoProjInvoice {
+    @Model(primary_key: true, orderable: true, query_ops: "eq, gte")
+    pub id: i64,
+    pub customer_id: i64,
+    @Model(orderable: true, query_ops: "eq")
+    pub title: str,
+    pub internal_note: str,
+}
+
+priv fn dto_proj_graph() -> QueryGraph {
+    QueryGraph.new()
+        .add<DtoProjInvoice.Column>()
+        .add<DtoProjCustomer.Column>()
+        .add<DtoProjLine.Column>()
+        .add<DtoProjTag.Column>()
+}
+
+priv fn assert_include_eq(a: PlannedInclude, b: PlannedInclude) {
+    assert a.path == b.path
+    assert a.relation == b.relation
+    assert a.projection == b.projection
+    assert a.sql == b.sql
+    assert a.key_types == b.key_types
+    assert a.params == b.params
+    assert a.includes.len() == b.includes.len()
+    for i in 0u64..a.includes.len() {
+        assert_include_eq(a.includes[i], b.includes[i])
+    }
+}
+
+priv fn assert_plan_eq(a: QueryPlan, b: QueryPlan) {
+    assert a.root == b.root
+    assert a.projection == b.projection
+    assert a.includes.len() == b.includes.len()
+    for i in 0u64..a.includes.len() {
+        assert_include_eq(a.includes[i], b.includes[i])
+    }
+}
+
+priv fn expect_query_err_path<T>(res: Result<T, QueryError>, expected_path: str) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.path == expected_path,
+    }
+}
+
+priv fn expect_query_err_contains<T>(res: Result<T, QueryError>, expected_path: str, needle: str) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.path == expected_path
+            assert err.message.contains(needle)
+        },
+    }
+}
+
+@derive(Dto)
+@Dto(model: "DtoProjTag")
+pub struct DtoProjTagView { pub label: str }
+
+@derive(Dto)
+@Dto(model: "DtoProjCustomer")
+pub struct DtoProjCustomerView {
+    pub name: str,
+    @Dto(relation: true)
+    pub tag: Option<DtoProjTagView>,
+}
+
+@derive(Dto)
+@Dto(model: "DtoProjLine")
+pub struct DtoProjLineView {
+    pub sku: str,
+    pub qty: i32,
+    @Dto(relation: true)
+    pub tag: Option<DtoProjTagView>,
+}
+
+@derive(Dto)
+@Dto(model: "DtoProjInvoice")
+pub struct DtoProjInvoiceView {
+    pub title: str,
+    @Dto(relation: true)
+    pub customer: DtoProjCustomerView,
+    @Dto(relation: true)
+    pub lines: Vec<DtoProjLineView>,
+}
+
+@derive(Dto)
+@Dto(model: "DtoProjInvoice")
+pub struct DtoProjFlatView { pub id: i64, pub title: str }
+
+test "QueryGraph.project matches manual nested queries on Postgres and SQLite" {
+    let g = dto_proj_graph()
+    let f = DtoProjInvoice.fields()
+    let base = DtoProjInvoice.query()
+        .filters([f.id__gte.bind(5i64), f.title.bind("Inv")])
+        .order_by([f.title__order.desc()])
+        .limit(10u32)
+        .offset(2u32)
+    let projected = g.project<DtoProjInvoice.Column, DtoProjInvoiceView>(move base)?
+
+    let rel_customer = g.relation<DtoProjInvoice.Column, DtoProjCustomer.Column>(DtoProjInvoice.relations().customer)?
+    let rel_customer_tag = g.relation<DtoProjCustomer.Column, DtoProjTag.Column>(DtoProjCustomer.relations().tag)?
+    let rel_lines = g.relation<DtoProjInvoice.Column, DtoProjLine.Column>(DtoProjInvoice.relations().lines)?
+    let rel_line_tag = g.relation<DtoProjLine.Column, DtoProjTag.Column>(DtoProjLine.relations().tag)?
+    let manual = DtoProjInvoice.query()
+        .select([.Title])
+        .filters([f.id__gte.bind(5i64), f.title.bind("Inv")])
+        .order_by([f.title__order.desc()])
+        .limit(10u32)
+        .offset(2u32)
+        .include(rel_customer, DtoProjCustomer.query()
+            .select([.Name])
+            .include(rel_customer_tag, DtoProjTag.query().select([.Label]))?)?
+        .include(rel_lines, DtoProjLine.query()
+            .select([.Sku, .Qty])
+            .include(rel_line_tag, DtoProjTag.query().select([.Label]))?)?
+
+    assert projected.raw() == manual.raw()
+    assert_plan_eq(g.plan(projected, .Postgres)?, g.plan(manual, .Postgres)?)
+    assert_plan_eq(g.plan(projected, .Sqlite)?, g.plan(manual, .Sqlite)?)
+
+    let flat_base = DtoProjInvoice.query()
+        .filters([f.title.bind("Flat")])
+        .order_by([f.id__order.asc()])
+        .limit(5u32)
+        .offset(1u32)
+    let flat_projected = g.project<DtoProjInvoice.Column, DtoProjFlatView>(move flat_base)?
+    let flat_manual = DtoProjInvoice.query()
+        .select([.Id, .Title])
+        .filters([f.title.bind("Flat")])
+        .order_by([f.id__order.asc()])
+        .limit(5u32)
+        .offset(1u32)
+    assert flat_projected.render(.Postgres)? == flat_manual.render(.Postgres)?
+    assert flat_projected.render(.Sqlite)? == flat_manual.render(.Sqlite)?
+}
+
+test "QueryGraph.project rejects preexisting select and includes" {
+    let g = dto_proj_graph()
+    let rel = g.relation<DtoProjInvoice.Column, DtoProjCustomer.Column>(DtoProjInvoice.relations().customer)?
+    expect_query_err_path(
+        try g.project<DtoProjInvoice.Column, DtoProjFlatView>(DtoProjInvoice.query().select([.Id])),
+        "q.select",
+    )
+    expect_query_err_path(
+        try g.project<DtoProjInvoice.Column, DtoProjFlatView>(DtoProjInvoice.query().select([])),
+        "q.select",
+    )
+    expect_query_err_path(
+        try g.project<DtoProjInvoice.Column, DtoProjFlatView>(
+            DtoProjInvoice.query().include(rel, DtoProjCustomer.query().select([.Name]))?,
+        ),
+        "q.include",
+    )
+}
+
+test "QueryGraph.project validates root names registration columns and collisions" {
+    let g = dto_proj_graph()
+    let empty_graph = QueryGraph.new()
+    expect_query_err_contains(
+        try empty_graph.project<DtoProjInvoice.Column, DtoProjFlatView>(DtoProjInvoice.query()),
+        "q", "unregistered",
+    )
+    let dup_root_graph = dto_proj_graph().add<DtoProjInvoice.Column>()
+    expect_query_err_contains(
+        try dup_root_graph.project<DtoProjInvoice.Column, DtoProjFlatView>(DtoProjInvoice.query()),
+        "q", "ambiguous",
+    )
+    expect_query_err_path(try g.project<DtoProjInvoice.Column, DtoProjCustomerView>(DtoProjInvoice.query()), "q")
+
+    // Manual Dto implementations can supply malformed descriptors.
+    let root = source_index(g, "DtoProjInvoice", "q")?
+    let dto = Dto.dto_meta<DtoProjInvoiceView>()
+    dto.columns = []
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.select", "empty")
+    dto.columns = [""]
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.select", "empty")
+    dto.columns = ["nope"]
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.select", "nope")
+    dto.columns = ["title", "title"]
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.select", "duplicate")
+    dto.columns = ["title"]
+    dto.relations[1].name = "customer"
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.customer", "duplicate")
+    dto.relations[1].name = "title"
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.title", "collides")
+    dto.relations[1].name = ""
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include", "empty")
+}
+
+test "QueryGraph.project validates edges registration cardinalities and nested DTOs" {
+    let g = dto_proj_graph()
+    let root = source_index(g, "DtoProjInvoice", "q")?
+    let dto = Dto.dto_meta<DtoProjInvoiceView>()
+    dto.relations[0].name = "hidden_customer"
+    expect_query_err_path(try project_dto_node(g, root, dto, "q"), "q.include.hidden_customer")
+    dto.relations[0].name = "missing"
+    expect_query_err_path(try project_dto_node(g, root, dto, "q"), "q.include.missing")
+    dto.relations[0].name = "bad_keys"
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.bad_keys", "relation key")
+    dto.relations[0].name = "customer"
+    dto.relations[0].child.relations[0].child.columns = ["oops"]
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.customer.include.tag.select", "oops")
+    dto.relations[0].child.relations[0].cardinality = .One
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.customer.include.tag", "cardinality")
+    dto.relations[0].child.columns = ["name", "name"]
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.customer.select", "duplicate")
+    dto.relations[0].child.model = "DtoProjLine"
+    expect_query_err_path(try project_dto_node(g, root, dto, "q"), "q.include.customer")
+    dto.relations[0].cardinality = .Many
+    expect_query_err_contains(try project_dto_node(g, root, dto, "q"), "q.include.customer", "cardinality")
+
+    let no_customer = QueryGraph.new().add<DtoProjInvoice.Column>()
+    expect_query_err_contains(
+        try no_customer.project<DtoProjInvoice.Column, DtoProjInvoiceView>(DtoProjInvoice.query()),
+        "q.include.customer", "unregistered",
+    )
+    let dup_customer = dto_proj_graph().add<DtoProjCustomer.Column>()
+    expect_query_err_contains(
+        try dup_customer.project<DtoProjInvoice.Column, DtoProjInvoiceView>(DtoProjInvoice.query()),
+        "q.include.customer", "ambiguous",
+    )
+    let no_tag = QueryGraph.new()
+        .add<DtoProjInvoice.Column>()
+        .add<DtoProjCustomer.Column>()
+        .add<DtoProjLine.Column>()
+    expect_query_err_contains(
+        try no_tag.project<DtoProjInvoice.Column, DtoProjInvoiceView>(DtoProjInvoice.query()),
+        "q.include.customer.include.tag", "unregistered",
+    )
+}
+
+test "QueryGraph.project leaves include depth enforcement to QueryGraph.plan" {
+    let g = dto_proj_graph()
+    let projected = g.project<DtoProjInvoice.Column, DtoProjInvoiceView>(DtoProjInvoice.query())?
+    expect_query_err_contains(
+        try g.plan(projected, .Postgres, QueryLimits { max_include_depth: 1 }),
+        "q.include.customer.include.tag",
+        "depth",
+    )
+    assert (try g.plan(projected, .Sqlite)).is_ok()
+}

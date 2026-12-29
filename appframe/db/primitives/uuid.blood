@@ -3,11 +3,11 @@ namespace appframe
 /// RFC 9562 UUIDv7, stored as a UUID and encoded as a canonical JSON string.
 @derive(Copy, Eq, Ord, Hash, DbType)
 @Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
-pub struct UuidV7 { priv value: std.Uuid }
+pub struct UuidV7 { priv value: UuidV7Bits }
 
 /// Blood-side generator for the uuidv7 database default.
 pub fn uuidv7() -> UuidV7 needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
-    UuidV7 { value: std.Uuid.v7()? }
+    UuidV7 { value: UuidV7Bits { uuid: std.Uuid.v7()? } }
 }
 
 pub fn UuidV7.parse(s: str) -> UuidV7 fails { std.Malformed } {
@@ -17,16 +17,16 @@ pub fn UuidV7.parse(s: str) -> UuidV7 fails { std.Malformed } {
     if (value.lo >> 62) != 2u64 {
         fail std.Malformed { at: 19 }
     }
-    UuidV7 { value }
+    UuidV7 { value: UuidV7Bits { uuid: value } }
 }
 
 pub fn UuidV7.text(id: UuidV7) -> str {
-    id.value.text()
+    id.value.uuid.text()
 }
 
 impl Show for UuidV7 {
     fn show(x: Self, mut s: str) {
-        x.value.push_text(mut s)
+        x.value.uuid.push_text(mut s)
     }
 }
 
@@ -50,4 +50,22 @@ impl std.Json for UuidV7 {
     fn absent() -> UuidV7 fails { std.json.Bad } {
         fail std.json.Bad { at: 0, expected: "UUIDv7", found: .Missing }
     }
+}
+
+// Keep the version invariant in the database codec independently of the wire decoder.
+@derive(Copy, Eq, Ord, Hash)
+priv struct UuidV7Bits { priv uuid: std.Uuid }
+
+impl FromDbValue for UuidV7Bits {
+    fn from_db_value(column: str, val: DbValue) -> Self fails { DbError } {
+        let text = FromDbValue.from_db_value<str>(column, val)?
+        let id = try { UuidV7.parse(text)? } catch {
+            _ => fail decode_err(column, "expected UUIDv7"),
+        }
+        id.value
+    }
+}
+
+impl ToDbParam for UuidV7Bits {
+    fn to_db_param(value: Self) -> std.json.Value { .Str(value.uuid.text()) }
 }

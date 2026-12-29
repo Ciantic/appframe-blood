@@ -39,12 +39,12 @@ namespace appframe
         new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
-        Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        Queryable, TypedQuery, TypedQuery.new, accepts_param, accepts_array_param,
         FromRow, FromSelectRow, DbRowSet, DbError, QueryProjection,
         decode_cell, decode_array_cell, decode_opt_array_cell,
         decode_select_cell, decode_select_array_cell, decode_select_opt_array_cell,
         projection_wants, projected_obj_new, projected_obj_field, projected_obj_finish,
-        std.json.Writer, std.json.Value,
+        std.json.ObjectBuilder, std.json.Value,
         FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
@@ -118,13 +118,13 @@ pub trait Delete {}
         new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
-        Queryable, TypedQuery, TypedQuery.new, accepts_json,
-        MutationInput, write_patch_field, Mutation, build_insert, build_patch, build_delete, build_merge,
+        Queryable, TypedQuery, TypedQuery.new, accepts_param, accepts_array_param,
+        MutationInput, write_field, write_patch_field, Mutation, build_insert, build_patch, build_delete, build_merge,
         FromRow, FromSelectRow, DbRowSet, DbError, QueryProjection,
         decode_cell, decode_array_cell, decode_opt_array_cell,
         decode_select_cell, decode_select_array_cell, decode_select_opt_array_cell,
         projection_wants, projected_obj_new, projected_obj_field, projected_obj_finish,
-        std.json.Writer, std.json.Value,
+        std.json.ObjectBuilder, std.json.Value,
         FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.FieldPatch, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
@@ -291,7 +291,8 @@ priv fn dm_emit_query_items(
     }
 
     let queryable = std.meta.declared_use(s, "appframe.Queryable")?
-    let validator = std.meta.declared_use(s, "appframe.accepts_json")?
+    let validator = std.meta.declared_use(s, "appframe.accepts_param")?
+    let array_validator = std.meta.declared_use(s, "appframe.accepts_array_param")?
     let query = std.meta.declared_use(s, "appframe.TypedQuery")?
     let new_query = std.meta.declared_use(s, "appframe.TypedQuery.new")?
     let meta = if base_idx == 1u64 {
@@ -304,13 +305,12 @@ priv fn dm_emit_query_items(
     }
     let accepts = dm_bool(mut b, false)
     for c in plan.columns {
-        let check = dm_call_typed(mut b, validator, [c.inner_ty], [dm_read(std.meta.param(mut b, 1u32))])
-        if dq_element(b, s, c) is .Some(elem) {
-            check = std.meta.push_expr(mut b, std.meta.ExprNode.If {
-                cond: std.meta.param(mut b, 2u32),
-                then_branch: dm_call_typed(mut b, validator, [elem], [dm_read(std.meta.param(mut b, 1u32))]),
-                else_branch: check,
-            })
+        let check = if dq_element(b, s, c) is .Some(elem) {
+            dm_call_typed(mut b, array_validator, [elem], [
+                dm_read(std.meta.param(mut b, 1u32)), dm_read(std.meta.param(mut b, 2u32)),
+            ])
+        } else {
+            dm_call_typed(mut b, validator, [c.inner_ty], [dm_read(std.meta.param(mut b, 1u32))])
         }
         accepts = std.meta.push_expr(mut b, std.meta.ExprNode.If {
             cond: dm_call(mut b, u_str_eq, [dm_read(std.meta.param(mut b, 0u32)), dm_read(dm_str(mut b, c.name))]),
@@ -330,13 +330,11 @@ priv fn dm_emit_query_items(
     let fn_proj_new = std.meta.declared_use(s, "appframe.projected_obj_new")?
     let fn_proj_field = std.meta.declared_use(s, "appframe.projected_obj_field")?
     let fn_proj_finish = std.meta.declared_use(s, "appframe.projected_obj_finish")?
-    let u_writer = std.meta.declared_use(s, "std.json.Writer")?
+    let u_writer = std.meta.declared_use(s, "std.json.ObjectBuilder")?
     let writer_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_writer, args: [] })
     let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
 
-    let proj_body: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate {
-        value: dm_call(mut b, fn_proj_finish, [dm_move(std.meta.local(mut b, "_dm_w"))]),
-    })
+    let proj_body: std.meta.Expr = dm_call(mut b, fn_proj_finish, [dm_move(std.meta.local(mut b, "_dm_w"))])
     let pi: u64 = plan.columns.len()
     while pi > 0u64 {
         let c = plan.columns[pi - 1u64]
@@ -620,7 +618,7 @@ priv fn dm_emit_mutation_input(
     mut b: std.meta.Builder, s: std.meta.Schema, plan: PlannedModel, ty: std.meta.Ty, kind: WriteKind,
 ) -> std.meta.Item fails { std.meta.Refused } {
     let input = std.meta.declared_use(s, "appframe.MutationInput")?
-    let field = std.meta.declared_use(s, "appframe.projected_obj_field")?
+    let field = std.meta.declared_use(s, "appframe.write_field")?
     let patch = std.meta.declared_use(s, "appframe.write_patch_field")?
     let option = std.meta.declared_use(s, "std.Option")?
     let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)

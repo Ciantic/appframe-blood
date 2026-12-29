@@ -384,3 +384,324 @@ test "authorized full-row reads reject partial projections and includes before S
     }
     assert std.sync.Shared.with_mutex(db.state) { mut s => s.queries.is_empty() }
 }
+
+@derive(Eq, Show, std.Json, Dto)
+@Dto(model: "ExecChild")
+priv struct ChildDto {
+    pub label: str,
+}
+
+@derive(Eq, Show, std.Json, Dto)
+@Dto(model: "ExecParent")
+priv struct ParentDto {
+    pub note: Option<str> = .None,
+    @Dto(relation: true)
+    pub opt_child: Option<ChildDto> = .None,
+    @Dto(relation: true)
+    pub children: Vec<ChildDto> = [],
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NestedNodeDto {
+    pub id: i64,
+    pub children: Vec<NestedNodeDto> = [],
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ExpectIntNoteDto {
+    pub note: Option<i64> = .None,
+}
+
+test "ProjectedRow.decode handles nested, empty, and nullable fields and reports byte offset" {
+    let val = std.json.decode<std.json.Value>(
+        r#"{"note":null,"opt_child":{"label":"one"},"children":[{"label":"a"},{"label":"b"}]}"#,
+    )?
+    let row = ProjectedRow { value: move val }
+    let decoded = row.decode<ParentDto>()?
+    assert decoded.note is .None
+    assert decoded.opt_child == .Some(ChildDto { label: "one" })
+    assert decoded.children == [ChildDto { label: "a" }, ChildDto { label: "b" }]
+
+    let empty_val = std.json.decode<std.json.Value>(
+        r#"{"note":"ok","opt_child":null,"children":[]}"#,
+    )?
+    let empty_row = ProjectedRow { value: move empty_val }
+    let empty_decoded = empty_row.decode<ParentDto>()?
+    assert empty_decoded.note == .Some("ok")
+    assert empty_decoded.opt_child is .None
+    assert empty_decoded.children.is_empty()
+
+    let bad_val = std.json.decode<std.json.Value>(r#"{"note":"oops"}"#)?
+    let bad_row = ProjectedRow { value: move bad_val }
+    // A required field cannot be omitted, even if other fields are present.
+    assert (try bad_row.decode<ChildDto>()).is_err()
+    let err = try bad_row.decode<ExpectIntNoteDto>()
+    match err {
+        .Err(DbError.Decode { message, .. }) => {
+            assert message.contains("expected")
+            assert message.contains("byte ")
+        },
+        _ => assert false,
+    }
+}
+
+test "QueryPlan.execute_into decodes nested and empty results in one execute call" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let q = graph.parse<ExecParent.Column>(r#"{
+        "select":["note"],
+        "include":{
+            "opt_child":{"select":["label"]},
+            "children":{"select":["label"],"order_by":["id asc"]}
+        }
+    }"#)?
+    let plan = graph.plan(q, Dialect.Sqlite)?
+    let db = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(
+                ["note", "child_id", "id"],
+                [
+                    [DbValue.Text { value: "first" }, DbValue.Int { value: 10i64 }, DbValue.Int { value: 1i64 }],
+                    [DbValue.Null, DbValue.Null, DbValue.Int { value: 2i64 }],
+                ],
+            ),
+            DbRowSet.new(["label", "id"], [[DbValue.Text { value: "only" }, DbValue.Int { value: 10i64 }]]),
+            DbRowSet.new(
+                ["label", "parent_id"],
+                [
+                    [DbValue.Text { value: "c1" }, DbValue.Int { value: 1i64 }],
+                    [DbValue.Text { value: "c2" }, DbValue.Int { value: 1i64 }],
+                ],
+            ),
+        ],
+    )
+    defer close_fake_db(move db)
+    let out = provide { FakeSession(db) } {
+        plan.execute_into<ParentDto>()?
+    }
+    assert out.len() == 2u64
+    assert out[0] == ParentDto {
+        note: .Some("first"),
+        opt_child: .Some(ChildDto { label: "only" }),
+        children: [ChildDto { label: "c1" }, ChildDto { label: "c2" }],
+    }
+    assert out[1] == ParentDto {
+        note: .None,
+        opt_child: .None,
+        children: [],
+    }
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 1u64 && s.rollbacks == 0u64
+        assert s.queries.len() == 3u64
+    }
+
+    // Empty root result returns empty Vec without querying includes.
+    let empty_plan = graph.plan(q, Dialect.Sqlite)?
+    let db_empty = new_fake_db(Dialect.Sqlite, [DbRowSet.new(["note", "child_id", "id"], [])])
+    defer close_fake_db(move db_empty)
+    let empty_out = provide { FakeSession(db_empty) } {
+        empty_plan.execute_into<ParentDto>()?
+    }
+    assert empty_out.is_empty()
+    std.sync.Shared.with_mutex(db_empty.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 1u64 && s.queries.len() == 1u64
+    }
+
+    // Two-level recursive nested include with empty leaf list.
+    let node_graph = QueryGraph.new().add<ScopedNode.Column>()
+    let node_q = node_graph.parse<ScopedNode.Column>(r#"{
+        "select":["id"],
+        "include":{"children":{"select":["id"],"include":{"children":{"select":["id"]}}}}
+    }"#)?
+    let node_plan = node_graph.plan(node_q, Dialect.Sqlite)?
+    let db_nodes = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(["id"], [[DbValue.Int { value: 1i64 }]]),
+            DbRowSet.new(["id", "parent_id"], [[DbValue.Int { value: 2i64 }, DbValue.Int { value: 1i64 }]]),
+            DbRowSet.new(["id", "parent_id"], [[DbValue.Int { value: 3i64 }, DbValue.Int { value: 2i64 }]]),
+            DbRowSet.new(["id", "parent_id"], []),
+        ],
+    )
+    defer close_fake_db(move db_nodes)
+    let nodes = provide { FakeSession(db_nodes) } {
+        node_plan.execute_json_into<NestedNodeDto>()?
+    }
+    assert nodes == [
+        NestedNodeDto {
+            id: 1i64,
+            children: [
+                NestedNodeDto {
+                    id: 2i64,
+                    children: [NestedNodeDto { id: 3i64, children: [] }],
+                },
+            ],
+        },
+    ]
+}
+
+test "QueryPlan.execute_json_into reports row index, expected, and byte offset on decode error" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let q = graph.parse<ExecParent.Column>(r#"{"select":["note"]}"#)?
+    let plan = graph.plan(q, Dialect.Sqlite)?
+    let db = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(
+                ["note"],
+                [[DbValue.Null], [DbValue.Text { value: "not-an-int" }]],
+            ),
+        ],
+    )
+    defer close_fake_db(move db)
+    let res = provide { FakeSession(db) } {
+        try plan.execute_json_into<ExpectIntNoteDto>()
+    }
+    match res {
+        .Err(DbError.Decode { message, .. }) => {
+            assert message.contains("row 1")
+            assert message.contains("expected")
+            assert message.contains("byte ")
+        },
+        _ => assert false,
+    }
+}
+
+test "AuthorizedQueryPlan.execute_into decodes when allowed and denies before DB work" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let q = graph.parse<ExecParent.Column>(r#"{
+        "select":["note"],
+        "include":{"opt_child":{"select":["label"]},"children":{"select":["label"]}}
+    }"#)?
+
+    let db_ok = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(["note", "child_id", "id"], [[DbValue.Text { value: "auth" }, DbValue.Null, DbValue.Int { value: 1i64 }]]),
+            DbRowSet.new(["label", "parent_id"], [[DbValue.Text { value: "kid" }, DbValue.Int { value: 1i64 }]]),
+        ],
+    )
+    defer close_fake_db(move db_ok)
+    let out = provide { RecordingAuthorizer(db_ok, ""), FakeSession(db_ok) } {
+        let plan = graph.authorize(q, Dialect.Sqlite)?
+        plan.execute_into<ParentDto>()?
+    }
+    assert out == [ParentDto { note: .Some("auth"), opt_child: .None, children: [ChildDto { label: "kid" }] }]
+    std.sync.Shared.with_mutex(db_ok.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 1u64 && s.queries.len() == 2u64
+    }
+
+    let db_deny = new_fake_db(Dialect.Sqlite, [])
+    defer close_fake_db(move db_deny)
+    let denied = provide { RecordingAuthorizer(db_deny, "exec_child:read"), FakeSession(db_deny) } {
+        try {
+            let plan = graph.authorize(q, Dialect.Sqlite)?
+            let _ = plan.execute_into<ParentDto>()?
+            false
+        } catch {
+            AuthorizationError.Forbidden { permission } => permission == "exec_child:read",
+            _ => false,
+        }
+    }
+    assert denied
+    assert std.sync.Shared.with_mutex(db_deny.state) { mut s => s.queries.is_empty() && s.begins == 0u64 }
+}
+
+// These types deliberately have no std.Json implementation.
+@derive(Dto)
+@Dto(model: "ExecChild")
+priv struct NativeChild {
+    pub label: str,
+}
+
+@derive(Dto)
+@Dto(model: "ExecParent")
+priv struct NativeParent {
+    pub note: Option<str>,
+    @Dto(relation: true)
+    pub req_child: NativeChild,
+}
+
+@derive(Dto)
+@Dto(model: "ScopedNode")
+priv struct NativeNode {
+    pub id: i64,
+    @Dto(relation: true)
+    pub children: Vec<NativeBranch>,
+}
+
+@derive(Dto)
+@Dto(model: "ScopedNode")
+priv struct NativeBranch {
+    pub id: i64,
+    @Dto(relation: true)
+    pub unscoped: NativeChild,
+}
+
+test "native DTOs decode nested batches and repeated reference keys without std.Json" {
+    let graph = QueryGraph.new().add<ScopedNode.Column>().add<ExecChild.Column>()
+    let query = graph.project<ScopedNode.Column, NativeNode>(ScopedNode.query())?
+    let plan = graph.plan(query, .Sqlite)?
+    let db = new_fake_db(.Sqlite, [
+        DbRowSet.new(["id"], [[.Int { value: 1 }], [.Int { value: 1 }], [.Int { value: 9 }]]),
+        DbRowSet.new(["id", "parent_id"], [[.Int { value: 2 }, .Int { value: 1 }]]),
+        DbRowSet.new(["label", "id"], [[.Text { value: "leaf" }, .Int { value: 2 }]]),
+    ])
+    defer close_fake_db(move db)
+    let nodes = provide { FakeSession(db) } { plan.execute_into<NativeNode>()? }
+    assert nodes.len() == 3u64
+    assert nodes[0].children[0].id == 2i64
+    assert nodes[0].children[0].unscoped.label == "leaf"
+    assert nodes[1].children[0].unscoped.label == "leaf"
+    assert nodes[2].children.is_empty()
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.queries.len() == 3u64 && s.begins == 1u64 && s.commits == 1u64
+    }
+}
+
+@derive(Dto)
+@Dto(model: "ExecParent")
+priv struct NativeHiddenKey {
+    pub child_id: Option<i64>,
+    @Dto(relation: true)
+    pub req_child: NativeChild,
+}
+
+test "native DTOs reject hidden columns before SQL and roll back invalid required relations" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let query = graph.project<ExecParent.Column, NativeParent>(ExecParent.query())?
+    let plan = graph.plan(query, .Sqlite)?
+    let db = new_fake_db(.Sqlite, [
+        DbRowSet.new(["note", "child_id"], [[.Null, .Null]]),
+        DbRowSet.new(["note", "child_id"], [[.Null, .Int { value: 1 }]]),
+        DbRowSet.new(["label", "id"], [
+            [.Text { value: "a" }, .Int { value: 1 }],
+            [.Text { value: "b" }, .Int { value: 1 }],
+        ]),
+    ])
+    defer close_fake_db(move db)
+    provide { FakeSession(db) } {
+        assert (try plan.execute_into<NativeHiddenKey>()) is .Err(DbError.Decode { .. })
+        assert std.sync.Shared.with_mutex(db.state) { mut s => s.queries.is_empty() && s.begins == 0u64 }
+        assert (try plan.execute_into<NativeParent>()) is .Err(DbError.Cardinality { .. })
+        assert (try plan.execute_into<NativeParent>()) is .Err(DbError.Cardinality { .. })
+    }
+    assert std.sync.Shared.with_mutex(db.state) { mut s => s.queries.len() == 3u64 && s.rollbacks == 2u64 }
+}
+
+test "native DTO scalar decode errors identify root row and nested column" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let query = graph.project<ExecParent.Column, NativeParent>(ExecParent.query())?
+    let plan = graph.plan(query, .Sqlite)?
+    let db = new_fake_db(.Sqlite, [
+        DbRowSet.new(["note", "child_id"], [[.Null, .Int { value: 1 }], [.Null, .Int { value: 2 }]]),
+        DbRowSet.new(["label", "id"], [
+            [.Text { value: "a" }, .Int { value: 1 }],
+            [.Null, .Int { value: 2 }],
+        ]),
+    ])
+    defer close_fake_db(move db)
+    let result = provide { FakeSession(db) } { try plan.execute_into<NativeParent>() }
+    let .Err(DbError.Decode { column, message }) = result else { assert false }
+    assert column == "label" && message.contains("row 1")
+}

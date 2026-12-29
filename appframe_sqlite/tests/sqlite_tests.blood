@@ -140,3 +140,54 @@ test "introspect_sqlite uses table_xinfo to detect virtual generated columns and
         }
     }
 }
+
+// No wire derives on the wrapper, model, generated mutation inputs or DTO.
+@derive(Eq, Show, appframe.DbType)
+@appframe.Model(pg_type: "numeric(12,2)", sqlite_type: "text")
+pub struct NativePrice { pub amount: str }
+
+@derive(Eq, Show, appframe.Table)
+@appframe.Model(table: "native_item")
+pub struct NativeItem {
+    @appframe.Model(primary_key: true)
+    pub id: i64,
+    @appframe.Model(query_ops: "eq, between")
+    pub price: NativePrice,
+    pub payload: Vec<u8>,
+}
+
+@derive(appframe.Dto)
+@appframe.Dto(model: "NativeItem")
+pub struct NativeItemDto {
+    pub price: NativePrice,
+    pub payload: Vec<u8>,
+}
+
+test "typed SQLite writes filters and DTO reads need no JSON implementations" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(NativeItem.meta().ddl(.Sqlite))?
+            let inserted = NativeItem.insert([NativeItem.Insert {
+                id: 1, price: NativePrice { amount: "12.50" }, payload: [0u8, 255u8],
+            }]).execute_full()?
+            assert inserted[0].price.amount == "12.50"
+            let updated = NativeItem.patch([NativeItem.Patch {
+                id: 1, price: .Set { value: NativePrice { amount: "17.90" } },
+            }]).execute_full()?
+            assert updated[0].price.amount == "17.90"
+            let graph = appframe.QueryGraph.new().add<NativeItem.Column>()
+            let base = NativeItem.query().filters([NativeItem.fields().price__between.bind(
+                NativePrice { amount: "15.00" }, NativePrice { amount: "18.00" },
+            )])
+            let query = graph.project<NativeItem.Column, NativeItemDto>(move base)?
+            let result = graph.plan(query, .Sqlite)?.execute_into<NativeItemDto>()?
+            assert result.len() == 1u64
+            assert result[0].price.amount == "17.90"
+            assert result[0].payload == [0u8, 255u8]
+            let bad = NativeItem.query().filters([NativeItem.fields().price.bind(NativePrice { amount: "bad" })])
+            assert (try bad.render(.Sqlite)).is_err()
+        }
+    }
+}

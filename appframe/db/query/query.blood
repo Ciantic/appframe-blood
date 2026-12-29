@@ -30,10 +30,10 @@ pub struct OrderTerm {
     pub direction: Direction,
 }
 
-/// A leaf keeps the exact JSON operand after validation with the column's Blood codec.
+/// A leaf keeps the in-memory operand after validation with the column's Blood codec.
 @derive(Eq, Show)
 pub enum FilterNode {
-    Leaf { column: str, operator: str, value_json: str },
+    Leaf { column: str, operator: str, value: std.json.Value },
     And { children: Vec<FilterNode> },
     Or { children: Vec<FilterNode> },
 }

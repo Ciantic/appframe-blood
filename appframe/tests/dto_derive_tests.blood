@@ -1,0 +1,172 @@
+namespace appframe
+
+@derive(std.Json, Dto)
+@Dto(model: "Address")
+pub struct TestAddressDto {
+    pub city: str,
+    pub zip: Option<str> = .None,
+}
+
+@derive(std.Json, Dto)
+@Dto(model: "Customer")
+pub struct TestCustomerDto {
+    pub id: i64,
+    pub name: str,
+    @Dto(relation: true)
+    pub billing: TestAddressDto,
+    @Dto(relation: true)
+    pub shipping: Option<TestAddressDto> = .None,
+}
+
+@derive(std.Json, Dto)
+@Dto(model: "InvoiceLine")
+pub struct TestInvoiceLineDto {
+    pub sku: str,
+    pub qty: i64,
+    pub tags: Vec<str> = [],
+}
+
+@derive(std.Json, Dto)
+@Dto(model: "Invoice")
+pub struct TestInvoiceDto {
+    pub id: i64,
+    pub number: str,
+    @Dto(relation: false)
+    pub note: Option<str> = .None,
+    @Dto(relation: true)
+    pub customer: Option<TestCustomerDto> = .None,
+    @Dto(relation: true)
+    pub primary_address: TestAddressDto,
+    @Dto(relation: true)
+    pub lines: Vec<TestInvoiceLineDto> = [],
+}
+
+// Forward-order test: child DTO declared after parent DTO.
+@derive(std.Json, Dto)
+@Dto(model: "Parent")
+pub struct TestForwardParentDto {
+    pub id: i64,
+    @Dto(relation: true)
+    pub child: TestForwardChildDto,
+}
+
+@derive(std.Json, Dto)
+@Dto(model: "Child")
+pub struct TestForwardChildDto {
+    pub label: str,
+}
+
+// Manual `impl Dto` child interoperates with derived parent DTO.
+@derive(std.Json)
+pub struct TestManualChildDto {
+    pub code: str,
+}
+
+impl Dto for TestManualChildDto {
+    fn decode_dto(rs: DbRowSet, row: u64, children: Vec<DtoChildren>) -> TestManualChildDto fails { DbError } {
+        TestManualChildDto { code: decode_cell<str>(rs, row, "code")? }
+    }
+
+    fn dto_meta() -> DtoMeta {
+        DtoMeta { model: "ManualChild", columns: ["code"] }
+    }
+}
+
+@derive(std.Json, Dto)
+@Dto(model: "ManualParent")
+pub struct TestManualParentDto {
+    pub id: i64,
+    @Dto(relation: true)
+    pub manual: TestManualChildDto,
+}
+
+test "Dto derive emits model, scalar columns, and relation cardinalities" {
+    let meta = Dto.dto_meta<TestInvoiceDto>()
+    assert meta.model == "Invoice"
+    assert meta.columns == ["id", "number", "note"]
+    assert meta.relations.len() == 3u64
+
+    assert meta.relations[0].name == "customer"
+    assert meta.relations[0].cardinality == Cardinality.OptionalOne
+    assert meta.relations[0].child.model == "Customer"
+    assert meta.relations[0].child.columns == ["id", "name"]
+    // Diamond reuse of TestAddressDto inside billing (One) and shipping (OptionalOne) succeeds.
+    assert meta.relations[0].child.relations.len() == 2u64
+    assert meta.relations[0].child.relations[0].name == "billing"
+    assert meta.relations[0].child.relations[0].cardinality == Cardinality.One
+    assert meta.relations[0].child.relations[0].child.model == "Address"
+    assert meta.relations[0].child.relations[0].child.columns == ["city", "zip"]
+    assert meta.relations[0].child.relations[1].name == "shipping"
+    assert meta.relations[0].child.relations[1].cardinality == Cardinality.OptionalOne
+
+    assert meta.relations[1].name == "primary_address"
+    assert meta.relations[1].cardinality == Cardinality.One
+    assert meta.relations[1].child.model == "Address"
+
+    assert meta.relations[2].name == "lines"
+    assert meta.relations[2].cardinality == Cardinality.Many
+    assert meta.relations[2].child.model == "InvoiceLine"
+    assert meta.relations[2].child.columns == ["sku", "qty", "tags"]
+    assert meta.relations[2].child.relations.is_empty()
+}
+
+test "Dto derive coexists with std.Json round trip" {
+    let inv = TestInvoiceDto {
+        id: 42i64,
+        number: "INV-42",
+        customer: .Some(TestCustomerDto {
+            id: 7i64,
+            name: "Ada",
+            billing: TestAddressDto { city: "Helsinki", zip: .Some("00100") },
+        }),
+        primary_address: TestAddressDto { city: "Espoo" },
+        lines: [TestInvoiceLineDto { sku: "ABC", qty: 2i64, tags: ["rush"] }],
+    }
+    let encoded = std.json.encode<TestInvoiceDto>(inv)
+    let decoded = std.json.decode<TestInvoiceDto>(encoded)?
+    assert decoded.id == 42i64
+    assert decoded.number == "INV-42"
+    assert decoded.primary_address.city == "Espoo"
+    assert decoded.lines.len() == 1u64
+    assert decoded.lines[0].tags == ["rush"]
+}
+
+test "Dto derive supports forward-declared and manual impl children" {
+    let fwd = Dto.dto_meta<TestForwardParentDto>()
+    assert fwd.model == "Parent"
+    assert fwd.columns == ["id"]
+    assert fwd.relations.len() == 1u64
+    assert fwd.relations[0].name == "child"
+    assert fwd.relations[0].cardinality == Cardinality.One
+    assert fwd.relations[0].child.model == "Child"
+    assert fwd.relations[0].child.columns == ["label"]
+
+    let mp = Dto.dto_meta<TestManualParentDto>()
+    assert mp.model == "ManualParent"
+    assert mp.columns == ["id"]
+    assert mp.relations.len() == 1u64
+    assert mp.relations[0].child.model == "ManualChild"
+    assert mp.relations[0].child.columns == ["code"]
+}
+
+@derive(Dto)
+@Dto(model: "Values")
+priv struct NativeValues {
+    pub labels: Vec<str>,
+    pub scores: Option<Vec<i64>>,
+    pub payload: Vec<u8>,
+}
+
+test "native DTO distinguishes array columns, nullable arrays and binary blobs" {
+    let rows = DbRowSet.new(["labels", "scores", "payload"], [
+        [.Text { value: r#"["red","blue"]"# }, .Null, .Blob { value: [0u8, 255u8] }],
+        [.Text { value: "[]" }, .Text { value: "[1,2]" }, .Blob { value: [] }],
+    ])
+    let first = Dto.decode_dto<NativeValues>(rows, 0, [])?
+    assert first.labels == ["red", "blue"]
+    assert first.scores.is_none()
+    assert first.payload == [0u8, 255u8]
+    let second = Dto.decode_dto<NativeValues>(rows, 1, [])?
+    assert second.labels.is_empty()
+    assert second.scores == .Some([1i64, 2i64])
+}

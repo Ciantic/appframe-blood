@@ -1,5 +1,30 @@
 namespace appframe
 
+/// Hash typed tuple components directly. Text and numeric keys remain distinct.
+@derive(Eq, Hash)
+priv enum JoinPart {
+    Text { value: str },
+    Number { text: str },
+    Bool { value: bool },
+}
+
+priv fn join_tuple(values: Vec<std.json.Value>) -> Vec<JoinPart> fails { QueryError } {
+    let parts = Vec.with_capacity<JoinPart>(values.len())
+    for item in values {
+        match item {
+            .Str { value } => parts.push(.Text { value: value.clone() }),
+            .Number { value } => parts.push(.Number { text: value.text.clone() }),
+            .Bool { value } => parts.push(.Bool { value }),
+            _ => fail query_error("join", "expected a scalar join key"),
+        }
+    }
+    parts
+}
+
+priv fn row_tuple(values: Vec<std.json.Value>) -> Vec<JoinPart> fails { DbError } {
+    try { join_tuple(values)? } catch { e => fail map_query_err(e) }
+}
+
 /// Supply tuples in relation.local_keys order. A NULL component cannot match a child.
 /// Deduplicate before chunking so a row can never appear in two successive batches.
 pub fn PlannedInclude.batches(
@@ -7,7 +32,7 @@ pub fn PlannedInclude.batches(
 ) -> Vec<RenderedQuery> fails { QueryError } {
     let width = plan.key_types.len()
     let unique: Vec<u64> = []
-    let seen = Set.new<str>()
+    let seen = Set.new<Vec<JoinPart>>()
     let validate = plan.validate
     for i in 0u64..keys.len() {
         let row: view Vec<std.json.Value> = keys[i]
@@ -15,9 +40,9 @@ pub fn PlannedInclude.batches(
         let missing = for j in 0u64..width {
             if row[j].is_null() { break true }
             let name = plan.relation.target_keys[j]
-            if !validate(name, row[j].encode(), false) { fail query_error(plan.path, "invalid parent key for ${name}") }
+            if !validate(name, row[j], false) { fail query_error(plan.path, "invalid parent key for ${name}") }
         } else { false }
-        if !missing && seen.insert(std.json.encode(row)) { unique.push(i) }
+        if !missing && seen.insert(join_tuple(row)?) { unique.push(i) }
     }
     let out: Vec<RenderedQuery> = []
     if unique.is_empty() { return out }

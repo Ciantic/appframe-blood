@@ -41,7 +41,9 @@ let result = Invoice.patch([Invoice.Patch {
 }]).returning([.Id, .Version]).execute()?
 ```
 
-Pass patch inputs directly to the builder. Its generated encoder skips `.Unchanged`, binds `.Set`, and writes SQL NULL for `.Clear` on nullable columns. Ordinary JSON serialization of a patch can lose the distinction between omitted and cleared fields. Empty patches and clears of required fields fail validation.
+Typed mutation builders collect parameters through `ToDbParam` without serializing inputs. Use `execute_full()` to decode returned database rows directly into models.
+
+Pass patch inputs directly to the builder. Its generated field collector skips `.Unchanged`, binds `.Set`, and writes SQL NULL for `.Clear` on nullable columns. Ordinary JSON serialization of a patch can lose the distinction between omitted and cleared fields. Empty patches and clears of required fields fail validation.
 
 Updates match all primary key, tenant and expected version fields in the same statement. They increment the version and refresh a writable `updated_at`. Delete uses the same guards. A missing row, wrong guard or stale version produces `DbError.Conflict` with the zero-based batch index. Supply tenant values from trusted request state and check write permissions in the application. The query authorizer applies to reads.
 

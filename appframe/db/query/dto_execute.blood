@@ -1,0 +1,133 @@
+namespace appframe
+
+/// One batched relation result. Each parent points to a group of ordered child row indices.
+/// Repeated parent keys share the group, including for one-to-one references.
+pub struct DtoChildren {
+    priv name: str,
+    priv rows: DbRowSet,
+    priv nested: Vec<DtoChildren>,
+    priv parents: Vec<u64>,
+    priv groups: Vec<Vec<u64>>,
+}
+
+priv fn check_dto_plan(dto: DtoMeta, projection: QueryProjection, includes: [PlannedInclude], path: str) fails { DbError } {
+    if dto.model != projection.model {
+        fail decode_err(path, "expected DTO for ${projection.model}, got ${dto.model}")
+    }
+    for col in dto.columns {
+        if !projection.columns.contains(col) {
+            fail decode_err(col, "missing visible DTO column at ${path}")
+        }
+    }
+    if dto.relations.len() != includes.len() {
+        fail decode_err(path, "DTO relations do not match planned includes")
+    }
+    for rel in dto.relations {
+        let here = "${path}.include.${rel.name}"
+        let found = for inc in includes {
+            if inc.relation.name != rel.name { continue }
+            if inc.relation.cardinality != rel.cardinality {
+                fail decode_err(here, "DTO relation cardinality mismatch")
+            }
+            check_dto_plan(rel.child, inc.projection, inc.includes.view_of(), here)?
+            break true
+        } else { false }
+        if !found { fail decode_err(here, "missing DTO include") }
+    }
+}
+
+priv fn load_dto_children(
+    meta: ModelMeta, rows: DbRowSet, includes: [PlannedInclude],
+) -> Vec<DtoChildren> from {} needs { DbSession } fails { DbError } {
+    let out: Vec<DtoChildren> = []
+    if rows.is_empty() { return out }
+    for inc in includes {
+        let (keys, child) = fetch_relation_rows(meta, rows, inc)?
+        let nested = load_dto_children(inc.meta, child, inc.includes.view_of())?
+        let index = Map.new<Vec<JoinPart>, u64>()
+        // Index zero is the empty group for null or unmatched keys.
+        let groups: Vec<Vec<u64>> = [[]]
+        if !child.is_empty() {
+            let targets = extract_row_join_keys(inc.meta, child, inc.relation.target_keys.view_of())?
+            for r in 0u64..targets.len() {
+                let .Some(tuple) = targets[r] else { continue }
+                let key = row_tuple(tuple)?
+                let group = if index.get_view(key) is .Some(i) {
+                    i
+                } else {
+                    let i = groups.len()
+                    index.insert(move key, i)
+                    groups.push([])
+                    i
+                }
+                groups[group].push(r)
+            }
+        }
+        let parents: Vec<u64> = []
+        for key in keys {
+            let group = match key {
+                .None => 0u64,
+                .Some(tuple) => index.get_view(row_tuple(tuple)?) ?? 0u64,
+            }
+            let count = groups[group].len()
+            if (inc.relation.cardinality == .One && count != 1u64) ||
+                (inc.relation.cardinality == .OptionalOne && count > 1u64) {
+                fail DbError.Cardinality { path: inc.path.clone(), message: "expected ${inc.relation.cardinality}, got ${count} rows" }
+            }
+            parents.push(group)
+        }
+        child.visible = .Some(inc.projection.columns.len())
+        out.push(DtoChildren { name: inc.relation.name.clone(), rows: move child, nested, parents, groups })
+    }
+    out
+}
+
+priv fn dto_children(children: Vec<DtoChildren>, row: u64, name: str) -> view DtoChildren from { children } fails { DbError } {
+    for batch in children {
+        if batch.name == name && row < batch.parents.len() { return batch }
+    }
+    fail decode_err(name, "missing relation batch")
+}
+
+pub fn dto_many<T: Dto>(children: Vec<DtoChildren>, row: u64, name: str) -> Vec<T> fails { DbError } {
+    let batch: view DtoChildren = dto_children(children, row, name)?
+    let indices: view Vec<u64> = batch.groups[batch.parents[row]]
+    let out = Vec.with_capacity<T>(indices.len())
+    for i in indices {
+        out.push(Dto.decode_dto<T>(batch.rows, i, batch.nested)?)
+    }
+    out
+}
+
+pub fn dto_optional<T: Dto>(children: Vec<DtoChildren>, row: u64, name: str) -> Option<T> fails { DbError } {
+    let batch: view DtoChildren = dto_children(children, row, name)?
+    let indices: view Vec<u64> = batch.groups[batch.parents[row]]
+    if indices.is_empty() { return .None }
+    .Some(Dto.decode_dto<T>(batch.rows, indices[0], batch.nested)?)
+}
+
+pub fn dto_one<T: Dto>(children: Vec<DtoChildren>, row: u64, name: str) -> T fails { DbError } {
+    dto_optional<T>(children, row, name)? ?? fail decode_err(name, "missing required DTO relation")
+}
+
+/// Decode visible database cells directly, including nested batched relations.
+pub fn QueryPlan.execute_into<T: Dto>(plan: QueryPlan) -> Vec<T> needs { DbSession } fails { DbError } {
+    let actual = DbSession.dialect()
+    if plan.dialect != actual { fail DbError.DialectMismatch { expected: plan.dialect, actual } }
+    check_dto_plan(Dto.dto_meta<T>(), plan.projection, plan.includes.view_of(), "q")?
+    let (rows, children) = with_read_session() {
+        let rows = DbSession.query(plan.root.sql, plan.root.params.view_of())?
+        let children = load_dto_children(plan.meta, rows, plan.includes.view_of())?
+        rows.visible = .Some(plan.projection.columns.len())
+        (rows, children)
+    }?
+    let out = Vec.with_capacity<T>(rows.len())
+    for i in 0u64..rows.len() {
+        let item = try { Dto.decode_dto<T>(rows, i, children)? } catch {
+            DbError.Decode { column, message } => fail decode_err(column, "row ${i}: ${message}"),
+            e => fail e.clone(),
+        }
+        out.push(move item)
+    }
+    out
+}

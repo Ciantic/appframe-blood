@@ -26,12 +26,12 @@ pub fn order_key<C>(column: str) -> OrderKey<C> {
     OrderKey<C> { column: column.clone() }
 }
 
-pub fn FilterKey.bind<C, T: std.Json>(key: FilterKey<C, T>, value: T) -> Filter<C> {
-    let json = std.json.encode<T>(value)
-    let op = if json == "null" && key.operator == "eq" { "is_null" }
-        else if json == "null" && key.operator == "neq" { "is_not_null" }
+pub fn FilterKey.bind<C, T: ToDbParam>(key: FilterKey<C, T>, value: T) -> Filter<C> {
+    let operand = ToDbParam.to_db_param<T>(value)
+    let op = if operand.is_null() && key.operator == "eq" { "is_null" }
+        else if operand.is_null() && key.operator == "neq" { "is_not_null" }
         else { key.operator.clone() }
-    Filter<C> { node: .Leaf { column: key.column.clone(), operator: move op, value_json: move json } }
+    Filter<C> { node: .Leaf { column: key.column.clone(), operator: move op, value: move operand } }
 }
 
 priv fn filter_nodes<C>(move filters: Vec<Filter<C>>) -> Vec<FilterNode> {
@@ -112,11 +112,9 @@ pub fn range_key<C, T>(column: str, operator: str) -> RangeKey<C, T> {
     RangeKey<C, T> { column: column.clone(), operator: operator.clone() }
 }
 
-pub fn RangeKey.bind<C, T: std.Json>(key: RangeKey<C, T>, low: T, high: T) -> Filter<C> {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    w.value(low)
-    w.value(high)
-    w.end_array()
-    Filter<C> { node: .Leaf { column: key.column.clone(), operator: key.operator.clone(), value_json: w.finish() } }
+pub fn RangeKey.bind<C, T: ToDbParam>(key: RangeKey<C, T>, low: T, high: T) -> Filter<C> {
+    let bounds: Vec<std.json.Value> = [ToDbParam.to_db_param<T>(low), ToDbParam.to_db_param<T>(high)]
+    Filter<C> { node: .Leaf {
+        column: key.column.clone(), operator: key.operator.clone(), value: .List { items: move bounds.items },
+    } }
 }

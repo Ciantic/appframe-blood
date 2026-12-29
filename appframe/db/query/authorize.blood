@@ -36,6 +36,18 @@ pub fn AuthorizedQueryPlan.execute_typed<S: FromSelectRow>(
     p.plan.execute_typed<S>()?
 }
 
+pub fn AuthorizedQueryPlan.execute_into<T: Dto>(
+    p: AuthorizedQueryPlan,
+) -> Vec<T> needs { DbSession } fails { DbError } {
+    p.plan.execute_into<T>()?
+}
+
+pub fn AuthorizedQueryPlan.execute_json_into<T: std.Json>(
+    p: AuthorizedQueryPlan,
+) -> Vec<T> needs { DbSession } fails { DbError } {
+    p.plan.execute_json_into<T>()?
+}
+
 /// Decode a complete root model without passing through JSON. Reject projections
 /// and includes that cannot be represented by the requested row type.
 pub fn AuthorizedQueryPlan.fetch_all<M: FromRow>(
@@ -100,7 +112,7 @@ priv fn render_tenant(
         if !col.tenant { continue }
         count = count + 1
         let validate = source.validate
-        if id.is_null() || col.pg_type.ends_with("[]") || !validate(col.name, id.encode(), false) {
+        if id.is_null() || col.pg_type.ends_with("[]") || !validate(col.name, id, false) {
             fail query_error(path, "invalid tenant identifier")
         }
         let name = ddl_quote_ident(col.name)

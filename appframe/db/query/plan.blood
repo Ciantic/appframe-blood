@@ -66,7 +66,7 @@ pub struct PlannedInclude {
     pub includes: Vec<PlannedInclude>,
     priv dialect: Dialect,
     priv key_end: u64,
-    priv validate: fn(str, [u8], bool) -> bool,
+    priv validate: fn(str, std.json.Value, bool) -> bool,
     priv meta: ModelMeta,
     priv decode: fn(DbRowSet, u64, QueryProjection) -> Result<std.json.Value, DbError>,
 }

@@ -1,0 +1,81 @@
+namespace appframe
+
+/// Project a typed query onto the columns and nested relations described by a `Dto`.
+/// Preserves root filters, ordering, and paging. Rejects preexisting `select` or `includes`.
+/// Include depth limits are enforced by `QueryGraph.plan`.
+pub fn QueryGraph.project<C: Queryable, D: Dto>(
+    graph: QueryGraph, move query: TypedQuery<C>,
+) -> TypedQuery<C> fails { QueryError } {
+    if query.node.select.is_some() {
+        fail query_error("q.select", "query already has a select projection")
+    }
+    if !query.node.includes.is_empty() {
+        fail query_error("q.include", "query already has includes")
+    }
+    let expected = Queryable.model_name<C>()
+    if query.node.model != expected {
+        fail query_error("q", "query model ${query.node.model} does not match ${expected}")
+    }
+    let source = source_index(graph, expected, "q")?
+    let dto = Dto.dto_meta<D>()
+    let (select, includes) = project_dto_node(graph, source, dto, "q")?
+    query.node.select = .Some(move select)
+    query.node.includes = move includes
+    query
+}
+
+priv fn project_dto_node(
+    graph: QueryGraph, source: u64, dto: DtoMeta, path: str,
+) -> (Vec<str>, Vec<QueryNode>) fails { QueryError } {
+    let model: view ModelMeta = graph.sources[source].meta
+    if dto.model.is_empty() {
+        fail query_error(path, "empty DTO model name")
+    }
+    if dto.model != model.model_name {
+        fail query_error(path, "DTO model ${dto.model} does not match ${model.model_name}")
+    }
+    if dto.columns.is_empty() {
+        fail query_error("${path}.select", "empty selection")
+    }
+    let select: Vec<str> = []
+    let seen_cols = Set.new<str>()
+    for col in dto.columns {
+        if col.is_empty() {
+            fail query_error("${path}.select", "empty column name")
+        }
+        if !model_has_column(model, col) {
+            fail query_error("${path}.select", "unknown column ${col}")
+        }
+        if !seen_cols.insert(col.clone()) {
+            fail query_error("${path}.select", "duplicate column ${col}")
+        }
+        select.push(col.clone())
+    }
+    let includes: Vec<QueryNode> = []
+    let seen_rels = Set.new<str>()
+    for rel in dto.relations {
+        if rel.name.is_empty() {
+            fail query_error("${path}.include", "empty relation name")
+        }
+        let here = "${path}.include.${rel.name}"
+        if !seen_rels.insert(rel.name.clone()) {
+            fail query_error(here, "duplicate relation ${rel.name}")
+        }
+        if seen_cols.contains(rel.name) {
+            fail query_error(here, "relation ${rel.name} collides with selected column")
+        }
+        let (edge, target_index) = resolve_edge(graph, model, rel.name, here)?
+        if rel.cardinality != edge.cardinality {
+            fail query_error(here, "DTO cardinality ${rel.cardinality} does not match relation cardinality ${edge.cardinality}")
+        }
+        let (child_select, child_includes) = project_dto_node(graph, target_index, rel.child, here)?
+        let target_name = edge.target.clone()
+        includes.push(QueryNode {
+            model: move target_name,
+            relation: .Some(move edge),
+            select: .Some(move child_select),
+            includes: move child_includes,
+        })
+    }
+    (select, includes)
+}

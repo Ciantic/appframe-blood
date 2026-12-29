@@ -21,7 +21,6 @@ priv fn run_write(step: MutationStep, index: u64) -> (MutationAction, DbRowSet) 
 pub fn Mutation.execute<C: Queryable, M>(
     m: Mutation<C, M>,
 ) -> Vec<MutationResult> needs { DbSession } fails { DbError } {
-    if m.input_error is .Some(e) { fail e.clone() }
     if m.entries.is_empty() { return [] }
     let dialect = DbSession.dialect()
     let meta = Queryable.query_meta<C>()
@@ -41,7 +40,6 @@ pub fn Mutation.execute<C: Queryable, M>(
 pub fn Mutation.execute_full<M: FromRow, C: Queryable>(
     m: Mutation<C, M>,
 ) -> Vec<M> needs { DbSession } fails { DbError } {
-    if m.input_error is .Some(e) { fail e.clone() }
     if m.entries.is_empty() { return [] }
     let dialect = DbSession.dialect()
     let meta = Queryable.query_meta<C>()

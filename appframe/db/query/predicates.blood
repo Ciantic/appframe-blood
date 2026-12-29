@@ -11,10 +11,10 @@ priv fn render_filters(
         if w.filter_count >= limits.max_filter_nodes { fail query_error(path, "too many filter nodes") }
         w.filter_count = w.filter_count + 1
         match nodes[i] {
-            .Leaf { column, operator, value_json } => {
+            .Leaf { column, operator, value } => {
                 let here = "${path}.${column}"
                 let col = query_column(source.meta, column, here)?
-                sql.push(render_leaf(mut w, source, col, operator, value_json, limits, here)?)
+                sql.push(render_leaf(mut w, source, col, operator, value, limits, here)?)
             },
             .And { children } | .Or { children } => {
                 sql.push("(")
@@ -26,22 +26,20 @@ priv fn render_filters(
 }
 
 priv fn render_leaf(
-    mut w: SqlWriter, source: QuerySource, col: ColumnMeta, op: str, json: str, limits: QueryLimits, path: str,
+    mut w: SqlWriter, source: QuerySource, col: ColumnMeta, op: str, value: std.json.Value, limits: QueryLimits, path: str,
 ) -> str fails { QueryError } {
     check_operator(col, op, path)?
     let name = ddl_quote_ident(col.name)
     if op == "is_null" || op == "is_not_null" {
-        if json != "true" && (json != "null" || !col.nullable) { fail query_error(path, "invalid null predicate") }
+        if value.as_bool() != .Some(true) && (!value.is_null() || !col.nullable) { fail query_error(path, "invalid null predicate") }
         return if op == "is_null" { "${name} IS NULL" } else { "${name} IS NOT NULL" }
     }
-    let doc = try { std.json.Doc.parse(json)? } catch { e => fail query_error(path, e.format()) }
-    let value = doc.root()
     if value.is_null() { fail query_error(path, "unexpected null operand") }
     check_operand(source, col, op, value, path, limits)?
     let lhs = comparison_column(col, w.dialect)
     if op == "between" || op == "not_between" {
-        let .Some(low) = value.at(0) else { fail query_error(path, "missing lower bound") }
-        let .Some(high) = value.at(1) else { fail query_error(path, "missing upper bound") }
+        let .Some(low) = value.at_view(0) else { fail query_error(path, "missing lower bound") }
+        let .Some(high) = value.at_view(1) else { fail query_error(path, "missing upper bound") }
         let first = bind_scalar(mut w, col, low, path)?
         let last = bind_scalar(mut w, col, high, path)?
         let symbol = if op == "between" { "BETWEEN" } else { "NOT BETWEEN" }
@@ -49,7 +47,7 @@ priv fn render_leaf(
     }
     if op == "any" || op == "not_any" {
         if w.dialect == .Postgres {
-            let ph = bind_param(mut w, "${col.pg_type}[]", value.to_value())
+            let ph = bind_param(mut w, "${col.pg_type}[]", value.clone())
             return if op == "any" { "${lhs} = ANY(${ph})" } else { "${lhs} <> ALL(${ph})" }
         }
         let list = sqlite_list(mut w, value, col, path)?
@@ -76,7 +74,7 @@ priv fn render_leaf(
 }
 
 priv fn bind_scalar(
-    mut w: SqlWriter, col: ColumnMeta, value: std.json.DocNode, path: str,
+    mut w: SqlWriter, col: ColumnMeta, value: std.json.Value, path: str,
 ) -> str fails { QueryError } {
     if sqlite_scale(col, w.dialect) is .Some(scale) {
         let n = decimal_units(value, scale, path)?
@@ -86,15 +84,15 @@ priv fn bind_scalar(
         return bind_param(mut w, "text", std.json.Value.Str(value.encode()))
     }
     let ty = query_type(col, w.dialect)
-    bind_param(mut w, ty, value.to_value())
+    bind_param(mut w, ty, value.clone())
 }
 
 priv fn sqlite_list(
-    mut w: SqlWriter, list: std.json.DocNode, col: ColumnMeta, path: str,
+    mut w: SqlWriter, list: std.json.Value, col: ColumnMeta, path: str,
 ) -> str fails { QueryError } {
     let sql = ""
-    let items = list.elems()
-    while items.next(list) is .Some(item) {
+    for i in 0u64..list.len() {
+        let .Some(item) = list.at_view(i) else { fail query_error(path, "missing list item") }
         if !sql.is_empty() { sql.push(", ") }
         if col.pg_type.ends_with("[]") {
             sql.push(bind_array_element(mut w, col, item))
@@ -105,16 +103,16 @@ priv fn sqlite_list(
     sql
 }
 
-priv fn bind_array_element(mut w: SqlWriter, col: ColumnMeta, value: std.json.DocNode) -> str {
+priv fn bind_array_element(mut w: SqlWriter, col: ColumnMeta, value: std.json.Value) -> str {
     let elem = if w.dialect == .Postgres { col.pg_type[0..col.pg_type.len() - 2].clone() }
         else if value.is_str() { "text" }
         else if value.is_number() && value.as_i64().is_none() { "real" }
         else { "integer" }
-    bind_param(mut w, elem, value.to_value())
+    bind_param(mut w, elem, value.clone())
 }
 
 priv fn array_predicate(
-    mut w: SqlWriter, col: ColumnMeta, op: str, value: std.json.DocNode, path: str,
+    mut w: SqlWriter, col: ColumnMeta, op: str, value: std.json.Value, path: str,
 ) -> str fails { QueryError } {
     let name = ddl_quote_ident(col.name)
     let positive = if w.dialect == .Postgres {
@@ -123,7 +121,7 @@ priv fn array_predicate(
             "${ph} = ANY(${name})"
         } else {
             let symbol = if op.ends_with("overlaps") { "&&" } else { "@>" }
-            let ph = bind_param(mut w, col.pg_type, value.to_value())
+            let ph = bind_param(mut w, col.pg_type, value.clone())
             "${name} ${symbol} ${ph}"
         }
     } else if op.ends_with("contains_all") {

@@ -58,6 +58,7 @@ priv fn parse_leaf(
     for col in source.meta.columns {
         if col.name != name { continue }
         check_operator(col, op, path)?
+        let operand = value.to_value()
         let nullary = op == "is_null" || op == "is_not_null"
         if nullary {
             if value.as_bool() != .Some(true) { fail query_error(path, "expected true") }
@@ -65,9 +66,9 @@ priv fn parse_leaf(
             if !col.nullable || (key != name && op != "neq") { fail query_error(path, "null not allowed") }
             op = if op == "neq" { "is_not_null" } else { "is_null" }
         } else {
-            check_operand(source, col, op, value, path, limits)?
+            check_operand(source, col, op, operand, path, limits)?
         }
-        return FilterNode.Leaf { column: move name, operator: move op, value_json: value.encode() }
+        return FilterNode.Leaf { column: move name, operator: move op, value: move operand }
     }
     fail query_error(path, "unknown filter column")
 }
@@ -81,7 +82,7 @@ priv fn check_operator(col: ColumnMeta, op: str, path: str) fails { QueryError }
 }
 
 priv fn check_operand(
-    source: QuerySource, col: ColumnMeta, op: str, value: std.json.DocNode, path: str, limits: QueryLimits,
+    source: QuerySource, col: ColumnMeta, op: str, value: std.json.Value, path: str, limits: QueryLimits,
 ) fails { QueryError } {
     let check = source.validate
     let array = col.pg_type.ends_with("[]")
@@ -98,11 +99,11 @@ priv fn check_operand(
         if !value.is_array() || value.len() == 0 { fail query_error(path, "expected non-empty list") }
         if range && value.len() != 2 { fail query_error(path, "expected two values") }
         if !range && value.len() > limits.max_list_len { fail query_error(path, "list too long") }
-        let items = value.elems()
-        while items.next(value) is .Some(item) {
-            if item.is_null() || !check(col.name, item.raw_bytes(), array_list) { fail query_error(path, "invalid list item") }
+        for i in 0u64..value.len() {
+            let .Some(item) = value.at_view(i) else { fail query_error(path, "missing list item") }
+            if item.is_null() || !check(col.name, item, array_list) { fail query_error(path, "invalid list item") }
         }
-    } else if !check(col.name, value.raw_bytes(), array && contains) {
+    } else if !check(col.name, value, array && contains) {
         fail query_error(path, "invalid operand")
     }
 }

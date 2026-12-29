@@ -11,6 +11,18 @@ pub fn ProjectedRow.to_json(r: ProjectedRow) -> str {
     r.value.encode()
 }
 
+/// Decodes this projected row JSON payload into `T` via `std.Json`.
+pub fn ProjectedRow.decode<T: std.Json>(r: ProjectedRow) -> T fails { DbError } {
+    try {
+        std.json.decode<T>(r.value.encode())?
+    } catch {
+        e => fail DbError.Decode {
+            column: e.path() ?? "",
+            message: "expected ${e.expected} at byte ${e.offset()}",
+        },
+    }
+}
+
 impl std.Json for ProjectedRow {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         std.Json.to_json(x.value, mut out, mut at)
@@ -248,6 +260,24 @@ priv fn execute_include_batches(inc: PlannedInclude, keys: [Vec<std.json.Value>]
     DbRowSet.new(move combined_cols, move combined_rows)
 }
 
+priv fn fetch_relation_rows(
+    parent_meta: ModelMeta, parent_rows: DbRowSet, inc: PlannedInclude,
+) -> (Vec<Option<Vec<std.json.Value>>>, DbRowSet) needs { DbSession } fails { DbError } {
+    let row_keys = extract_row_join_keys(parent_meta, parent_rows, inc.relation.local_keys.view_of())?
+    let non_null_keys: Vec<Vec<std.json.Value>> = []
+    for rk in row_keys {
+        if rk is .Some(tuple) {
+            non_null_keys.push(tuple.clone())
+        }
+    }
+    let child_rows = if non_null_keys.is_empty() {
+        DbRowSet.new([], [])
+    } else {
+        execute_include_batches(inc, non_null_keys.view_of())?
+    }
+    (row_keys, child_rows)
+}
+
 priv fn load_includes_for_rows(
     parent_meta: ModelMeta,
     parent_rows: DbRowSet,
@@ -259,20 +289,8 @@ priv fn load_includes_for_rows(
     }
     for inc in includes {
         let rel_name = inc.relation.name
-        let row_keys = extract_row_join_keys(parent_meta, parent_rows, inc.relation.local_keys.view_of())?
-        let non_null_keys: Vec<Vec<std.json.Value>> = []
-        for rk in row_keys {
-            if rk is .Some(tuple) {
-                non_null_keys.push(tuple.clone())
-            }
-        }
-        let child_rows = if non_null_keys.is_empty() {
-            DbRowSet.new([], [])
-        } else {
-            execute_include_batches(inc, non_null_keys.view_of())?
-        }
-
-        let by_key = Map.new<str, Vec<std.json.Value>>()
+        let (row_keys, child_rows) = fetch_relation_rows(parent_meta, parent_rows, inc)?
+        let by_key = Map.new<Vec<JoinPart>, Vec<std.json.Value>>()
         if !child_rows.rows.is_empty() {
             let child_target_keys = extract_row_join_keys(inc.meta, child_rows, inc.relation.target_keys.view_of())?
             let child_nested = load_includes_for_rows(inc.meta, child_rows, inc.includes.view_of())?
@@ -285,13 +303,13 @@ priv fn load_includes_for_rows(
                         .Err(e) => fail e.clone(),
                     }
                     let stitched = attach_includes(base_val, child_nested[r])?
-                    let kstr = std.json.encode(ckey)
-                    if by_key.get_view(kstr) is .Some(_) {
-                        let existing: Vec<std.json.Value> = try { by_key.get(kstr)? } catch { std.NotFound { .. } => [] }
+                    let tuple_key = row_tuple(ckey)?
+                    if by_key.get_view(tuple_key) is .Some(_) {
+                        let existing: Vec<std.json.Value> = try { by_key.get(tuple_key)? } catch { std.NotFound { .. } => [] }
                         existing.push(move stitched)
-                        by_key.insert(move kstr, move existing)
+                        by_key.insert(move tuple_key, move existing)
                     } else {
-                        by_key.insert(move kstr, [move stitched])
+                        by_key.insert(move tuple_key, [move stitched])
                     }
                 }
                 r = r + 1u64
@@ -313,8 +331,8 @@ priv fn load_includes_for_rows(
                     },
                 },
                 .Some(p_key) => {
-                    let kstr = std.json.encode(p_key)
-                    match by_key.get_view(kstr) {
+                    let tuple_key = row_tuple(p_key)?
+                    match by_key.get_view(tuple_key) {
                         .None => match inc.relation.cardinality {
                             Cardinality.Many => {
                                 let empty_items: Vec<std.json.Value> = []
@@ -391,6 +409,28 @@ pub fn QueryPlan.execute(plan: QueryPlan) -> Vec<ProjectedRow> needs { DbSession
         let stitched = attach_includes(base_val, includes[r])?
         out.push(ProjectedRow { value: move stitched })
         r = r + 1u64
+    }
+    out
+}
+
+/// Executes a planned root query and all nested `include`s in one consistent DB session,
+/// decoding each projected row into `T` via `std.Json`.
+pub fn QueryPlan.execute_json_into<T: std.Json>(plan: QueryPlan) -> Vec<T> needs { DbSession } fails { DbError } {
+    let rows = plan.execute()?
+    let out: Vec<T> = Vec.with_capacity<T>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let item = try {
+            rows[i].decode<T>()?
+        } catch {
+            DbError.Decode { column, message } => fail DbError.Decode {
+                column: column.clone(),
+                message: "row ${i}: ${message}",
+            },
+            e => fail e.clone(),
+        }
+        out.push(move item)
+        i = i + 1u64
     }
     out
 }
