@@ -109,15 +109,14 @@ test "query_error_to_api, authorization_error_to_api, and db_error_to_api cover 
     assert empty_path_q.status_code() == 400u16
     assert empty_path_q.detail_text() == .Some("bad json")
 
-    assert query_error_to_api(QueryError { path: "q", message: "Forbidden resource" }).status_code() == 403u16
-    assert query_error_to_api(QueryError { path: "q", message: "missing permission items:read" }).status_code() == 403u16
-    assert query_error_to_api(QueryError { path: "q", message: "unauthorized access" }).status_code() == 403u16
-    assert query_error_to_api(QueryError { path: "q", message: "not authorized for tenant" }).status_code() == 403u16
+    // Query errors always map to 400 (even if the message mentions "permission");
+    // authorization failures use AuthorizationError -> 403.
+    let perm_col_q = query_error_to_api(QueryError { path: "q.filters.permission", message: "unknown operator on permission" })
+    assert perm_col_q.status_code() == 400u16
     assert authorization_error_to_api(.Forbidden { permission: "items:read" }).status_code() == 403u16
 
     // DbError.Query delegates to query_error_to_api
     assert db_error_to_api(.Query { error: QueryError { path: "q", message: "unknown column" } }).status_code() == 400u16
-    assert db_error_to_api(.Query { error: QueryError { path: "q", message: "permission denied" } }).status_code() == 403u16
 
     // Conflict variants -> 409
     let c1 = db_error_to_api(.Conflict { index: 0u64, message: "stale write" })

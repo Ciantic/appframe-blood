@@ -8,21 +8,10 @@ priv fn format_query_error(err: QueryError) -> str {
     }
 }
 
-priv fn is_auth_query_message(message: str) -> bool {
-    let lower = ascii_lower(message)
-    lower.contains("forbidden")
-        || lower.contains("permission")
-        || lower.contains("unauthorized")
-        || lower.contains("not authorized")
-}
-
-/// Maps a `QueryError` to `ApiError.Forbidden` for authorization messages or `ApiError.BadRequest` otherwise.
+/// Maps a `QueryError` to `ApiError.BadRequest`.
+/// Authorization failures use `AuthorizationError` and `authorization_error_to_api`.
 pub fn query_error_to_api(err: QueryError) -> ApiError {
-    if is_auth_query_message(err.message) {
-        .Forbidden
-    } else {
-        ApiError.bad_request(format_query_error(err))
-    }
+    ApiError.bad_request(format_query_error(err))
 }
 
 /// Maps a `QueryGraph.authorize` `AuthorizationError` to `ApiError.Forbidden`.

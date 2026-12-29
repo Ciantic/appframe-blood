@@ -18,7 +18,8 @@ priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool)
     (move d, true)
 }
 
-/// Runs the multiplexed WebSocket frame loop over an upgraded `http.DetachedConn`.
+/// Runs the multiplexed WebSocket frame loop over an upgraded `http.DetachedConn`
+/// without checking `appframe.ApiAuthenticator`.
 pub fn run_ws_connection(
     router: appframe.ApiRouter,
     config: WsConfig,
@@ -26,6 +27,30 @@ pub fn run_ws_connection(
     move detached: http.DetachedConn,
 ) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
     let state = WsSessionState.new(move headers)
+    run_ws_loop(config, move detached) { text =>
+        handle_ws_text(router, config, mut state, text)
+    }
+}
+
+/// Runs the multiplexed WebSocket frame loop over an upgraded `http.DetachedConn`,
+/// enforcing `appframe.ApiAuthenticator` on routes with `meta.require_auth == true`.
+pub fn run_ws_connection_with_auth(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    move headers: Vec<appframe.ApiHeader>,
+    move detached: http.DetachedConn,
+) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, appframe.ApiAuthenticator, std.sys.Net } {
+    let state = WsSessionState.new(move headers)
+    run_ws_loop(config, move detached) { text =>
+        handle_ws_text_with_auth(router, config, mut state, text)
+    }
+}
+
+priv fn run_ws_loop(
+    config: WsConfig,
+    move detached: http.DetachedConn,
+    on_text: (str) -> Vec<str>,
+) needs { std.sys.Net } {
     let d: http.Duplex = http.Duplex.from_detached(move detached)
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let buffered = d.buffered_view()
@@ -94,7 +119,7 @@ pub fn run_ws_connection(
                                 continue
                             },
                         }
-                        let replies = handle_ws_text(router, config, mut state, text)
+                        let replies = on_text(text)
                         for resp_json in replies {
                             let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(resp_json).view_of(), .None)
                             let (nd2, ok) = duplex_write_all(move d, out.view_of())

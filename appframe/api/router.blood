@@ -46,111 +46,32 @@ pub fn RouteMeta.default() -> RouteMeta {
 }
 
 pub fn RouteMeta.add_permission(move m: RouteMeta, perm: str) -> RouteMeta {
-    let permissions = move m.permissions
-    if !permissions.contains(perm) {
-        permissions.push(perm.clone())
+    if !m.permissions.contains(perm) {
+        m.permissions.push(perm.clone())
     }
-    RouteMeta {
-        operation_id: move m.operation_id,
-        batchable: m.batchable,
-        transactional: m.transactional,
-        database_slots: move m.database_slots,
-        ws_rpc: m.ws_rpc,
-        permissions,
-        scoped_permissions: move m.scoped_permissions,
-        require_auth: m.require_auth,
-        query_route: move m.query_route,
-        query_schema: move m.query_schema,
-        body_schema: move m.body_schema,
-        output_schema: move m.output_schema,
-        stream: move m.stream,
-        extra_schemas: move m.extra_schemas,
-        errors: move m.errors,
-    }
+    m
 }
 
 pub fn RouteMeta.add_scoped_permission(move m: RouteMeta, perm: str) -> RouteMeta {
-    let scoped_permissions = move m.scoped_permissions
-    if !scoped_permissions.contains(perm) {
-        scoped_permissions.push(perm.clone())
+    if !m.scoped_permissions.contains(perm) {
+        m.scoped_permissions.push(perm.clone())
     }
-    RouteMeta {
-        operation_id: move m.operation_id,
-        batchable: m.batchable,
-        transactional: m.transactional,
-        database_slots: move m.database_slots,
-        ws_rpc: m.ws_rpc,
-        permissions: move m.permissions,
-        scoped_permissions,
-        require_auth: m.require_auth,
-        query_route: move m.query_route,
-        query_schema: move m.query_schema,
-        body_schema: move m.body_schema,
-        output_schema: move m.output_schema,
-        stream: move m.stream,
-        extra_schemas: move m.extra_schemas,
-        errors: move m.errors,
-    }
+    m
 }
 
 pub fn RouteMeta.with_operation_id(move m: RouteMeta, operation_id: str) -> RouteMeta {
-    RouteMeta {
-        operation_id: .Some(operation_id.clone()),
-        batchable: m.batchable,
-        transactional: m.transactional,
-        database_slots: move m.database_slots,
-        ws_rpc: m.ws_rpc,
-        permissions: move m.permissions,
-        scoped_permissions: move m.scoped_permissions,
-        require_auth: m.require_auth,
-        query_route: move m.query_route,
-        query_schema: move m.query_schema,
-        body_schema: move m.body_schema,
-        output_schema: move m.output_schema,
-        stream: move m.stream,
-        extra_schemas: move m.extra_schemas,
-        errors: move m.errors,
-    }
+    m.operation_id = .Some(operation_id.clone())
+    m
 }
 
 pub fn RouteMeta.with_require_auth(move m: RouteMeta) -> RouteMeta {
-    RouteMeta {
-        operation_id: move m.operation_id,
-        batchable: m.batchable,
-        transactional: m.transactional,
-        database_slots: move m.database_slots,
-        ws_rpc: m.ws_rpc,
-        permissions: move m.permissions,
-        scoped_permissions: move m.scoped_permissions,
-        require_auth: true,
-        query_route: move m.query_route,
-        query_schema: move m.query_schema,
-        body_schema: move m.body_schema,
-        output_schema: move m.output_schema,
-        stream: move m.stream,
-        extra_schemas: move m.extra_schemas,
-        errors: move m.errors,
-    }
+    m.require_auth = true
+    m
 }
 
 pub fn RouteMeta.without_ws_rpc(move m: RouteMeta) -> RouteMeta {
-    RouteMeta {
-        operation_id: move m.operation_id,
-        batchable: m.batchable,
-        transactional: m.transactional,
-        database_slots: move m.database_slots,
-        ws_rpc: false,
-        permissions: move m.permissions,
-        scoped_permissions: move m.scoped_permissions,
-        require_auth: m.require_auth,
-        query_route: move m.query_route,
-        query_schema: move m.query_schema,
-        body_schema: move m.body_schema,
-        output_schema: move m.output_schema,
-        stream: move m.stream,
-        extra_schemas: move m.extra_schemas,
-        errors: move m.errors,
-    }
+    m.ws_rpc = false
+    m
 }
 
 /// Registered route entry stored in an `ApiRouter`.
