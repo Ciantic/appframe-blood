@@ -61,10 +61,28 @@ priv enum PlannedKind {
     Fragment,
 }
 
+priv enum FieldInitNode {
+    Column {
+        field_name: str,
+        col_name: str,
+        field_ty: std.meta.Ty,
+        inner_ty: std.meta.Ty,
+        nullable: bool,
+        pg_type: str,
+    },
+    Flatten {
+        field_name: str,
+        struct_def: std.meta.Def,
+        type_args: Vec<std.meta.Ty>,
+        children: Vec<FieldInitNode>,
+    },
+}
+
 priv struct PlannedModel {
     priv short_name: str,
     priv kind: PlannedKind,
     priv columns: Vec<ParsedCol>,
+    priv field_tree: Vec<FieldInitNode>,
     priv foreign_keys: Vec<ParsedFk>,
     priv uniques: Vec<str>,
     priv indexes: Vec<ParsedIndex>,
@@ -157,7 +175,8 @@ priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedMod
     let seen_defs: Vec<u64> = [s.target.id]
     let cols: Vec<ParsedCol> = []
     let fks: Vec<ParsedFk> = []
-    dm_collect_fields(mut b, s, fields, mut seen_defs, mut cols, mut fks)?
+    let field_tree: Vec<FieldInitNode> = []
+    dm_collect_fields(mut b, s, fields, mut seen_defs, mut cols, mut fks, mut field_tree)?
 
     // Parse optional spec block and merge into columns / model metadata
     let tiebreaker: Vec<str> = []
@@ -363,6 +382,7 @@ priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedMod
         short_name: short,
         kind,
         columns: cols,
+        field_tree,
         foreign_keys: fks,
         uniques,
         indexes,

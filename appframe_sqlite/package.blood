@@ -1,0 +1,9 @@
+Package {
+    name: "appframe.sqlite"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "appframe", source: .Path { path: "../appframe" } }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    caps: [.Clock, .Fs, .Stdio]
+}

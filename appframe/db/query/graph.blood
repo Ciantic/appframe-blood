@@ -7,6 +7,7 @@ pub trait Queryable {
     fn model_name() -> str
     fn column_name(c: Self) -> str
     fn accepts(column: str, json: [u8], element: bool) -> bool
+    fn decode_projected_json(rs: DbRowSet, row: u64, projection: QueryProjection) -> std.json.Value fails { DbError }
 }
 
 pub fn accepts_json<T: std.Json>(json: [u8]) -> bool {
@@ -16,6 +17,7 @@ pub fn accepts_json<T: std.Json>(json: [u8]) -> bool {
 priv struct QuerySource {
     priv meta: ModelMeta,
     priv validate: fn(str, [u8], bool) -> bool,
+    priv decode: fn(DbRowSet, u64, QueryProjection) -> Result<std.json.Value, DbError>,
 }
 
 /// Register the root and every model the endpoint permits as an include target.
@@ -30,6 +32,9 @@ pub fn QueryGraph.add<C: Queryable>(move graph: QueryGraph) -> QueryGraph {
     graph.sources.push(QuerySource {
         meta: Queryable.query_meta<C>(),
         validate: { (name: str, json: [u8], element: bool) -> bool => Queryable.accepts<C>(name, json, element) },
+        decode: { (rs: DbRowSet, row: u64, proj: QueryProjection) -> Result<std.json.Value, DbError> =>
+            try Queryable.decode_projected_json<C>(rs, row, proj)
+        },
     })
     graph
 }

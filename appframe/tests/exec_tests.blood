@@ -1,0 +1,303 @@
+namespace appframe
+
+priv struct FakeDbState {
+    priv dialect: Dialect,
+    priv responses: Vec<DbRowSet> = [],
+    priv next_idx: u64 = 0u64,
+    priv in_tx: bool = false,
+    priv begins: u64 = 0u64,
+    priv commits: u64 = 0u64,
+    priv rollbacks: u64 = 0u64,
+    priv queries: Vec<str> = [],
+}
+
+priv linear struct FakeDb {
+    priv state: std.sync.Shared<std.sync.Mutex<FakeDbState>>,
+}
+
+priv fn new_fake_db(dialect: Dialect, move responses: Vec<DbRowSet>) -> FakeDb {
+    FakeDb {
+        state: std.sync.Shared.new_mutex(FakeDbState { dialect, responses }),
+    }
+}
+
+priv fn close_fake_db(move db: FakeDb) {
+    let FakeDb { state } = move db
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer FakeSession(db: FakeDb): DbSession {
+    fn dialect() -> Dialect {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.dialect }
+    }
+
+    fn query(sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s =>
+            s.queries.push(sql.clone())
+            if s.next_idx >= s.responses.len() {
+                fail DbError.Driver { message: "no queued fake response for query" }
+            }
+            let out = s.responses[s.next_idx].clone()
+            s.next_idx = s.next_idx + 1u64
+            out
+        }
+    }
+
+    fn exec(_sql: str, _params: [SqlParam]) -> i64 fails { DbError } { 0i64 }
+
+    fn returning(_sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } {
+        DbRowSet.new([], [])
+    }
+
+    fn exec_script(_sql: str) -> () fails { DbError } { () }
+
+    fn in_transaction() -> bool {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.in_tx }
+    }
+
+    fn begin(_immediate: bool) -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s =>
+            s.in_tx = true
+            s.begins = s.begins + 1u64
+        }
+    }
+
+    fn commit() -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s =>
+            s.in_tx = false
+            s.commits = s.commits + 1u64
+        }
+    }
+
+    fn rollback() -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s =>
+            s.in_tx = false
+            s.rollbacks = s.rollbacks + 1u64
+        }
+    }
+
+    fn savepoint(_name: str) -> () fails { DbError } { () }
+    fn release_savepoint(_name: str) -> () fails { DbError } { () }
+    fn rollback_to_savepoint(_name: str) -> () fails { DbError } { () }
+    fn introspect() -> LiveSchema fails { DbError } { LiveSchema {} }
+}
+
+@derive(Eq, Show, std.Json, Model)
+@Model(fragment: true)
+pub struct ExecAudit {
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "exec_child",
+    spec: """
+        primary_key: id
+        order: [id]
+    """,
+)
+pub struct ExecChild {
+    pub id: i64,
+    pub parent_id: i64,
+    pub label: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "exec_parent",
+    spec: """
+        primary_key: id
+        relations: {
+            req_child: ExecChild on child_id = id,
+            opt_child: Option<ExecChild> on child_id = id,
+            children: Vec<ExecChild> on id = parent_id,
+        }
+    """,
+)
+pub struct ExecParent {
+    pub id: i64,
+    pub child_id: Option<i64> = .None,
+    pub note: Option<str> = .None,
+    @Model(flatten: true)
+    pub audit: ExecAudit,
+}
+
+test "FromRow flattens fragments and FromSelectRow distinguishes absent vs NULL" {
+    let rs = DbRowSet.new(
+        ["id", "child_id", "note", "created_at"],
+        [[
+            DbValue.Int { value: 7i64 },
+            DbValue.Null,
+            DbValue.Null,
+            DbValue.Text { value: "2026-01-01T00:00:00Z" },
+        ]],
+    )
+    let full = FromRow.from_row<ExecParent>(rs, 0u64)?
+    assert full.id == 7i64
+    assert full.child_id is .None
+    assert full.note is .None
+    assert full.audit.created_at == "2026-01-01T00:00:00Z"
+
+    // Only columns 0..2 visible: `id` present, `note` present as NULL, `created_at` masked as Absent.
+    let partial = DbRowSet.new(
+        ["id", "note", "created_at"],
+        [[DbValue.Int { value: 7i64 }, DbValue.Null, DbValue.Text { value: "hidden" }]],
+    ).with_visible(2u64)
+    let sel = FromSelectRow.from_select_row<ExecParent.Select>(partial, 0u64)?
+    assert sel.id == Selected.Present { value: 7i64 }
+    assert sel.note == Selected.Present { value: .None }
+    assert sel.child_id.is_absent()
+    assert sel.created_at.is_absent()
+}
+
+test "decoders reject malformed rows, overflows, bad UUIDs, and bad arrays" {
+    let empty_rs = DbRowSet.new(["a"], [[DbValue.Null]])
+    assert (try decode_cell<i64>(empty_rs, 0u64, "missing")).is_err()
+    assert (try decode_cell<i64>(empty_rs, 0u64, "a")).is_err()
+    assert (try FromDbValue.from_db_value<UuidV7>("id", DbValue.Null)).is_err()
+    assert (try FromDbValue.from_db_value<bool>("flag", DbValue.Int { value: 2i64 })).is_err()
+    assert (try FromDbValue.from_db_value<i16>("s", DbValue.Int { value: 40000i64 })).is_err()
+    assert (try FromDbValue.from_db_value<i32>("m", DbValue.Int { value: 3000000000i64 })).is_err()
+    assert (try FromDbValue.from_db_value<u64>("u", DbValue.Int { value: -1i64 })).is_err()
+    assert (try FromDbValue.from_db_value<i64>("n", DbValue.Text { value: "nope" })).is_err()
+    assert (try FromDbValue.from_db_value<UuidV7>("id", DbValue.Text { value: "not-a-uuid" })).is_err()
+    assert (try FromDbValue.from_db_value<UuidV7>("id", DbValue.Blob { value: [1u8, 2u8] })).is_err()
+    assert normalize_sqlite_timestamp("2026-01-15 10:30:00") == "2026-01-15T10:30:00Z"
+    assert normalize_sqlite_timestamp("2026-01-15T10:30:00Z") == "2026-01-15T10:30:00Z"
+
+    let bad_arr = DbRowSet.new(
+        ["tags", "obj"],
+        [[DbValue.Text { value: "not-json" }, DbValue.Text { value: "{\"a\":1}" }]],
+    )
+    assert (try decode_array_cell<str>(bad_arr, 0u64, "tags")).is_err()
+    assert (try decode_array_cell<str>(bad_arr, 0u64, "obj")).is_err()
+}
+
+test "QueryPlan.execute hides join keys, wraps in one read tx, and preserves order" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let q = graph.parse<ExecParent.Column>(r#"{
+        "select":["note"],
+        "include":{"children":{"select":["label"],"order_by":["id desc"]}}
+    }"#)?
+    let plan = graph.plan(q, Dialect.Sqlite)?
+    let root_rs = DbRowSet.new(
+        ["note", "id"],
+        [
+            [DbValue.Text { value: "p1" }, DbValue.Int { value: 1i64 }],
+            [DbValue.Null, DbValue.Int { value: 2i64 }],
+        ],
+    )
+    let child_rs = DbRowSet.new(
+        ["label", "parent_id"],
+        [
+            [DbValue.Text { value: "second" }, DbValue.Int { value: 1i64 }],
+            [DbValue.Text { value: "first" }, DbValue.Int { value: 1i64 }],
+        ],
+    )
+    let db = new_fake_db(Dialect.Sqlite, [root_rs, child_rs])
+    defer close_fake_db(move db)
+    let rows = provide { FakeSession(db) } {
+        plan.execute()?
+    }
+    assert rows.len() == 2u64
+    let j0 = rows[0].to_json()
+    assert j0 == r#"{"note":"p1","children":[{"label":"second"},{"label":"first"}]}"#
+    assert !j0.contains("\"id\"")
+    let j1 = rows[1].to_json()
+    assert j1 == r#"{"note":null,"children":[]}"#
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 1u64 && s.rollbacks == 0u64
+    }
+}
+
+test "QueryPlan.execute_typed masks hidden join keys and checks cardinalities" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+
+    // 1. OptionalOne: null key -> null, missing -> null, duplicate -> Cardinality error
+    let q_opt = graph.parse<ExecParent.Column>(r#"{"select":["note"],"include":{"opt_child":{"select":["label"]}}}"#)?
+    let plan_opt = graph.plan(q_opt, Dialect.Sqlite)?
+    let db_opt = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(
+                ["note", "child_id"],
+                [[DbValue.Text { value: "n1" }, DbValue.Null], [DbValue.Text { value: "n2" }, DbValue.Int { value: 9i64 }]],
+            ),
+            DbRowSet.new(["label", "id"], []),
+        ],
+    )
+    defer close_fake_db(move db_opt)
+    let typed = provide { FakeSession(db_opt) } {
+        plan_opt.execute_typed<ExecParent.Select>()?
+    }
+    assert typed.len() == 2u64
+    assert typed[0].row.child_id.is_absent()
+    assert typed[0].included.get_view("opt_child") is .Some(v) && v.is_null()
+    assert typed[1].included.get_view("opt_child") is .Some(v) && v.is_null()
+
+    let plan_dup = graph.plan(q_opt, Dialect.Sqlite)?
+    let db_dup = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(["note", "child_id"], [[DbValue.Text { value: "n" }, DbValue.Int { value: 5i64 }]]),
+            DbRowSet.new(
+                ["label", "id"],
+                [[DbValue.Text { value: "a" }, DbValue.Int { value: 5i64 }], [DbValue.Text { value: "b" }, DbValue.Int { value: 5i64 }]],
+            ),
+        ],
+    )
+    defer close_fake_db(move db_dup)
+    let dup_res = provide { FakeSession(db_dup) } { try plan_dup.execute() }
+    assert dup_res is .Err(DbError.Cardinality { .. })
+
+    // 2. One: missing row and NULL join key fail Cardinality
+    let q_one = graph.parse<ExecParent.Column>(r#"{"select":["note"],"include":{"req_child":{"select":["label"]}}}"#)?
+    let plan_miss = graph.plan(q_one, Dialect.Sqlite)?
+    let db_miss = new_fake_db(
+        Dialect.Sqlite,
+        [
+            DbRowSet.new(["note", "child_id"], [[DbValue.Text { value: "n" }, DbValue.Int { value: 5i64 }]]),
+            DbRowSet.new(["label", "id"], []),
+        ],
+    )
+    defer close_fake_db(move db_miss)
+    let miss_res = provide { FakeSession(db_miss) } { try plan_miss.execute() }
+    assert miss_res is .Err(DbError.Cardinality { .. })
+
+    let plan_null = graph.plan(q_one, Dialect.Sqlite)?
+    let db_null = new_fake_db(
+        Dialect.Sqlite,
+        [DbRowSet.new(["note", "child_id"], [[DbValue.Text { value: "n" }, DbValue.Null]])],
+    )
+    defer close_fake_db(move db_null)
+    let null_res = provide { FakeSession(db_null) } { try plan_null.execute() }
+    assert null_res is .Err(DbError.Cardinality { .. })
+
+    // 3. Dialect mismatch and partial fetch_all
+    let plan_pg = graph.plan(q_opt, Dialect.Postgres)?
+    let db_sq = new_fake_db(Dialect.Sqlite, [])
+    defer close_fake_db(move db_sq)
+    let mismatch_res = provide { FakeSession(db_sq) } { try plan_pg.execute() }
+    assert mismatch_res is .Err(DbError.DialectMismatch { expected: Dialect.Postgres, actual: Dialect.Sqlite })
+
+    let db_fetch = new_fake_db(Dialect.Sqlite, [])
+    defer close_fake_db(move db_fetch)
+    let partial_res: Result<Vec<ExecParent>, DbError> = provide { FakeSession(db_fetch) } {
+        try ExecParent.query().select([.Note]).fetch_all()
+    }
+    assert partial_res is .Err(DbError.Query { .. })
+}
+
+test "with_transaction rolls back on failure" {
+    let db = new_fake_db(Dialect.Sqlite, [])
+    defer close_fake_db(move db)
+    let res: Result<(), DbError> = provide { FakeSession(db) } {
+        try with_transaction(true) {
+            fail DbError.Driver { message: "boom" }
+        }
+    }
+    assert res is .Err(DbError.Driver { .. })
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 0u64 && s.rollbacks == 1u64
+    }
+}

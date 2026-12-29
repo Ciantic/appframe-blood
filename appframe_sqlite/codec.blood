@@ -1,0 +1,190 @@
+/// SQLite parameter binding, row decoding, and error mapping for `appframe`.
+namespace appframe.sqlite
+
+priv fn sqlite_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, dec.c)
+            i = i + dec.len
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bind_err(index: u64, sql_type: str, message: str) -> appframe.DbError {
+    appframe.DbError.Bind { index, sql_type: sql_type.clone(), message: message.clone() }
+}
+
+/// Converts one `appframe.SqlParam` into a typed `bsqlite.OwnedVal`.
+pub fn bind_param(index: u64, param: appframe.SqlParam) -> bsqlite.OwnedVal fails { appframe.DbError } {
+    if param.value.is_null() {
+        return bsqlite.OwnedVal.Null
+    }
+    let ty = sqlite_ascii_lower(param.sql_type.trim())
+    if ty == "blob" || ty == "bytea" {
+        match param.value {
+            std.json.Value.List { .. } => {
+                let bytes: Vec<u8> = []
+                let bi: u64 = 0u64
+                let n = param.value.len()
+                while bi < n {
+                    let .Some(item) = param.value.at_view(bi) else { break }
+                    let .Some(v) = item.as_i64() else {
+                        fail bind_err(index, param.sql_type, "blob array element must be an integer 0..255")
+                    }
+                    if v < 0i64 || v > 255i64 {
+                        fail bind_err(index, param.sql_type, "blob byte ${v} out of range 0..255")
+                    }
+                    bytes.push(v.to_u8())
+                    bi = bi + 1u64
+                }
+                bsqlite.OwnedVal.Blob(bytes)
+            },
+            std.json.Value.Str { value } => {
+                let normalized = value.replace("+", "-").replace("/", "_")
+                let alphabet: std.enc.Base64 = if normalized.ends_with("=") { .Url } else { .UrlNoPad }
+                let bytes = try {
+                    std.enc.base64_decode_vec(normalized, alphabet)?
+                } catch {
+                    std.Malformed { .. } => fail bind_err(index, param.sql_type, "invalid Base64 blob parameter"),
+                }
+                bsqlite.OwnedVal.Blob(bytes)
+            },
+            _ => fail bind_err(index, param.sql_type, "expected byte array or Base64 string for blob"),
+        }
+    } else if ty == "boolean" || ty == "bool" {
+        match param.value {
+            std.json.Value.Bool { value } => bsqlite.OwnedVal.bool(value),
+            std.json.Value.Number { .. } => {
+                let .Some(n) = param.value.as_i64() else {
+                    fail bind_err(index, param.sql_type, "boolean integer must be 0 or 1")
+                }
+                if n != 0i64 && n != 1i64 {
+                    fail bind_err(index, param.sql_type, "boolean integer must be 0 or 1")
+                }
+                bsqlite.OwnedVal.Int(n)
+            },
+            _ => fail bind_err(index, param.sql_type, "expected boolean"),
+        }
+    } else if ty == "integer" || ty == "int" || ty == "bigint" || ty == "smallint"
+        || ty == "int2" || ty == "int4" || ty == "int8"
+    {
+        match param.value {
+            std.json.Value.Bool { value } => bsqlite.OwnedVal.bool(value),
+            std.json.Value.Number { .. } => {
+                let .Some(n) = param.value.as_i64() else {
+                    fail bind_err(index, param.sql_type, "expected exact 64-bit integer")
+                }
+                bsqlite.OwnedVal.Int(n)
+            },
+            _ => fail bind_err(index, param.sql_type, "expected integer"),
+        }
+    } else if ty == "real" || ty == "double precision" || ty == "float" || ty == "float4" || ty == "float8" {
+        match param.value {
+            std.json.Value.Number { .. } => {
+                let .Some(f) = param.value.as_f64() else {
+                    fail bind_err(index, param.sql_type, "expected finite floating-point number")
+                }
+                bsqlite.OwnedVal.Real(f)
+            },
+            _ => fail bind_err(index, param.sql_type, "expected number"),
+        }
+    } else {
+        match param.value {
+            std.json.Value.Str { value } => bsqlite.OwnedVal.text(value),
+            std.json.Value.Bool { value } => bsqlite.OwnedVal.text(if value { "true" } else { "false" }),
+            std.json.Value.Number { value } => bsqlite.OwnedVal.text(value.text),
+            std.json.Value.List { .. } | std.json.Value.Object { .. } => bsqlite.OwnedVal.text(param.value.encode()),
+            std.json.Value.Null => bsqlite.OwnedVal.Null,
+        }
+    }
+}
+
+/// Converts a slice of `appframe.SqlParam`s into positional `bsqlite.OwnedVal`s.
+pub fn bind_params(params: [appframe.SqlParam]) -> Vec<bsqlite.OwnedVal> fails { appframe.DbError } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    let i: u64 = 0u64
+    while i < params.len() {
+        out.push(bind_param(i, params[i])?)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Converts an owned `bsqlite.RowSet` into a dialect-neutral `appframe.DbRowSet`.
+pub fn rowset_from_bsqlite(rs: bsqlite.RowSet) -> appframe.DbRowSet fails { appframe.DbError } {
+    let columns: Vec<str> = []
+    for c in rs.columns {
+        columns.push(c.name.clone())
+    }
+    let col_count = columns.len()
+    let rows: Vec<Vec<appframe.DbValue>> = []
+    let r: u64 = 0u64
+    while r < rs.rows.len() {
+        let out_row: Vec<appframe.DbValue> = []
+        let c: u64 = 0u64
+        while c < col_count {
+            let val: appframe.DbValue = match rs.cell(r, c) {
+                .None => appframe.DbValue.Null,
+                .Some(cell) => match cell {
+                    bsqlite.OwnedVal.Null => appframe.DbValue.Null,
+                    bsqlite.OwnedVal.Int(n) => appframe.DbValue.Int { value: n },
+                    bsqlite.OwnedVal.Real(f) => appframe.DbValue.Float { value: f },
+                    bsqlite.OwnedVal.Text(bytes) => {
+                        let text = try {
+                            std.bytes.to_str(bytes.view_of())?
+                        } catch {
+                            std.Malformed { .. } => fail appframe.DbError.Decode {
+                                column: columns[c].clone(),
+                                message: "invalid UTF-8 in TEXT column",
+                            },
+                        }
+                        appframe.DbValue.Text { value: text }
+                    },
+                    bsqlite.OwnedVal.Blob(bytes) => appframe.DbValue.Blob { value: bytes.clone() },
+                },
+            }
+            out_row.push(move val)
+            c = c + 1u64
+        }
+        rows.push(move out_row)
+        r = r + 1u64
+    }
+    appframe.DbRowSet.new(move columns, move rows)
+}
+
+priv fn map_constraint_kind(kind: Option<bsqlite.ConstraintKind>) -> appframe.ConstraintKind {
+    match kind {
+        .Some(bsqlite.ConstraintKind.Unique) => appframe.ConstraintKind.Unique,
+        .Some(bsqlite.ConstraintKind.PrimaryKey) => appframe.ConstraintKind.PrimaryKey,
+        .Some(bsqlite.ConstraintKind.ForeignKey) => appframe.ConstraintKind.ForeignKey,
+        .Some(bsqlite.ConstraintKind.NotNull) => appframe.ConstraintKind.NotNull,
+        .Some(bsqlite.ConstraintKind.Check) => appframe.ConstraintKind.Check,
+        .Some(bsqlite.ConstraintKind.Trigger) => appframe.ConstraintKind.Trigger,
+        .Some(bsqlite.ConstraintKind.DataType) => appframe.ConstraintKind.DataType,
+        .Some(bsqlite.ConstraintKind.RowId) | .None => appframe.ConstraintKind.Other,
+    }
+}
+
+/// Maps a `bsqlite.Error` to an `appframe.DbError`, preserving constraint classifications.
+pub fn map_error(conn: bsqlite.Database, err: bsqlite.Error) -> appframe.DbError {
+    let message = bsqlite.error_text(err)
+    match err {
+        bsqlite.Error.Constraint => appframe.DbError.Constraint {
+            kind: map_constraint_kind(conn.last_constraint_kind()),
+            message,
+        },
+        bsqlite.Error.Transaction => appframe.DbError.Transaction { message },
+        _ => appframe.DbError.Driver { message },
+    }
+}

@@ -106,3 +106,33 @@ test "SQLite composite child statement pages independently per tenant and list" 
         assert (first == 3 && second == 4) || (first == 4 && second == 3)
     }
 }
+
+test "Todo executes through appframe.sqlite SqliteSession without manual binding" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            appframe.DbSession.exec_script(todo_schema().ddl(appframe.Dialect.Sqlite))?
+            appframe.DbSession.exec_script("INSERT INTO todos (title, done) VALUES ('read', 0), ('reader', 0), ('read', 1)")?
+
+            let all: Vec<Todo> = Todo.query().fetch_all()?
+            assert all.len() == 3u64
+            assert all[0].title == "read" && !all[0].done
+            assert all[2].done
+
+            let sels: Vec<Todo.Select> = Todo.query()
+                .select([.Title])
+                .filters([Todo.fields().done.bind(false)])
+                .fetch_select()?
+            assert sels.len() == 2u64
+            assert sels[0].id.is_absent()
+            assert sels[0].title == appframe.Selected.Present { value: "read" }
+
+            let graph = appframe.QueryGraph.new().add<Todo.Column>()
+            let q = graph.parse<Todo.Column>(r#"{"select":["title"],"filters":{"title__like":"read%","done":false},"offset":1,"limit":5}"#)?
+            let rows = graph.plan(q, appframe.Dialect.Sqlite)?.execute()?
+            assert rows.len() == 1u64
+            assert rows[0].to_json() == r#"{"title":"reader"}"#
+        }
+    }
+}

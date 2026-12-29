@@ -23,6 +23,8 @@ namespace appframe
         "struct {T}.Select",
         "impl appframe.Queryable for {T}.Column",
         "fn {T}.query",
+        "impl appframe.FromRow for {T}",
+        "impl appframe.FromSelectRow for {T}.Select",
         "struct {T}.Fields",
         "fn {T}.fields",
         "struct {T}.Relations",
@@ -37,6 +39,11 @@ namespace appframe
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
         Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        FromRow, FromSelectRow, DbRowSet, DbError, QueryProjection,
+        decode_cell, decode_array_cell, decode_opt_array_cell,
+        decode_select_cell, decode_select_array_cell, decode_select_opt_array_cell,
+        projection_wants, projected_obj_new, projected_obj_field, projected_obj_finish,
+        std.json.Writer, std.json.Value,
         FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
@@ -84,6 +91,8 @@ pub trait Delete {}
         "struct {T}.Select",
         "impl appframe.Queryable for {T}.Column",
         "fn {T}.query",
+        "impl appframe.FromRow for {T}",
+        "impl appframe.FromSelectRow for {T}.Select",
         "struct {T}.Fields",
         "fn {T}.fields",
         "struct {T}.Relations",
@@ -102,6 +111,11 @@ pub trait Delete {}
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
         Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        FromRow, FromSelectRow, DbRowSet, DbError, QueryProjection,
+        decode_cell, decode_array_cell, decode_opt_array_cell,
+        decode_select_cell, decode_select_array_cell, decode_select_opt_array_cell,
+        projection_wants, projected_obj_new, projected_obj_field, projected_obj_finish,
+        std.json.Writer, std.json.Value,
         FilterKey, RangeKey, OrderKey, RelationKey, filter_key, range_key, order_key, relation_key,
         std.Option, std.FieldPatch, std.Vec, std.Vec.new, std.Vec.push,
         std.Eq, std.Show,
@@ -295,6 +309,52 @@ priv fn dm_emit_query_items(
             else_branch: accepts,
         })
     }
+    let tr_from_row = std.meta.declared_use(s, "appframe.FromRow")?
+    let tr_from_sel = std.meta.declared_use(s, "appframe.FromSelectRow")?
+    let fn_dec_cell = std.meta.declared_use(s, "appframe.decode_cell")?
+    let fn_dec_arr = std.meta.declared_use(s, "appframe.decode_array_cell")?
+    let fn_dec_opt_arr = std.meta.declared_use(s, "appframe.decode_opt_array_cell")?
+    let fn_sel_cell = std.meta.declared_use(s, "appframe.decode_select_cell")?
+    let fn_sel_arr = std.meta.declared_use(s, "appframe.decode_select_array_cell")?
+    let fn_sel_opt_arr = std.meta.declared_use(s, "appframe.decode_select_opt_array_cell")?
+    let fn_proj_wants = std.meta.declared_use(s, "appframe.projection_wants")?
+    let fn_proj_new = std.meta.declared_use(s, "appframe.projected_obj_new")?
+    let fn_proj_field = std.meta.declared_use(s, "appframe.projected_obj_field")?
+    let fn_proj_finish = std.meta.declared_use(s, "appframe.projected_obj_finish")?
+    let u_writer = std.meta.declared_use(s, "std.json.Writer")?
+    let writer_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_writer, args: [] })
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+
+    let proj_body: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate {
+        value: dm_call(mut b, fn_proj_finish, [dm_move(std.meta.local(mut b, "_dm_w"))]),
+    })
+    let pi: u64 = plan.columns.len()
+    while pi > 0u64 {
+        let c = plan.columns[pi - 1u64]
+        let dec_expr = dm_emit_decode_call(
+            mut b, s, c.pg_type, c.nullable, c.field_ty, c.inner_ty, c.name,
+            fn_dec_cell, fn_dec_arr, fn_dec_opt_arr,
+        )
+        let field_call = dm_call_typed(mut b, fn_proj_field, [c.field_ty], [
+            dm_inout(std.meta.local(mut b, "_dm_w")),
+            dm_read(dm_str(mut b, c.name)),
+            dm_read(std.meta.local(mut b, "_dm_v")),
+        ])
+        let then_branch = dm_let(mut b, "_dm_v", c.field_ty, dec_expr, field_call)
+        let cond = dm_call(mut b, fn_proj_wants, [
+            dm_read(std.meta.param(mut b, 2u32)),
+            dm_read(dm_str(mut b, c.name)),
+        ])
+        let step = std.meta.push_expr(mut b, std.meta.ExprNode.If {
+            cond,
+            then_branch,
+            else_branch: std.meta.push_expr(mut b, std.meta.ExprNode.Unit),
+        })
+        proj_body = dm_let(mut b, "_dm_stmt", unit_ty, step, proj_body)
+        pi = pi - 1u64
+    }
+    proj_body = dm_let(mut b, "_dm_w", writer_ty, dm_call(mut b, fn_proj_new, []), proj_body)
+
     let item_queryable = std.meta.Item.Impl {
         trait_def: queryable,
         self_type: col_ty,
@@ -303,6 +363,7 @@ priv fn dm_emit_query_items(
             std.meta.ImplFn { name: "model_name", overflow: .Default, body: dm_str(mut b, plan.short_name) },
             std.meta.ImplFn { name: "column_name", overflow: .Default, body: dm_call(mut b, sql_name_def, [dm_read(std.meta.param(mut b, 0u32))]) },
             std.meta.ImplFn { name: "accepts", overflow: .Default, body: accepts },
+            std.meta.ImplFn { name: "decode_projected_json", overflow: .Default, body: proj_body },
         ],
     }
     let item_query = std.meta.Item.Fn {
@@ -313,10 +374,109 @@ priv fn dm_emit_query_items(
         overflow: .Default,
         body: dm_call_typed(mut b, new_query, [col_ty], []),
     }
-    let items: Vec<std.meta.Item> = [item_col_enum, item_sql_name, item_from_name, item_all, item_eq, item_show, item_select, item_queryable, item_query]
+
+    // 9: impl appframe.FromRow for {T}
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let row_body = dm_emit_struct_decode(
+        mut b, s, s.target, [], plan.field_tree.view_of(),
+        fn_dec_cell, fn_dec_arr, fn_dec_opt_arr,
+    )
+    let item_from_row = std.meta.Item.Impl {
+        trait_def: tr_from_row,
+        self_type: target_ty,
+        fns: [std.meta.ImplFn { name: "from_row", overflow: .Default, body: row_body }],
+    }
+
+    // 10: impl appframe.FromSelectRow for {T}.Select
+    let sel_def = std.meta.emitted_def(base_idx + 6u64)
+    let sel_struct_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: base_idx + 6u64 })
+    let sel_inits: Vec<std.meta.FieldInit> = []
+    for c in plan.columns {
+        let dec = dm_emit_decode_call(
+            mut b, s, c.pg_type, c.nullable, c.field_ty, c.inner_ty, c.name,
+            fn_sel_cell, fn_sel_arr, fn_sel_opt_arr,
+        )
+        sel_inits.push(std.meta.FieldInit { name: c.name.clone(), value: dec })
+    }
+    let sel_body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: sel_def,
+        type_args: [],
+        fields: sel_inits,
+    })
+    let item_from_sel = std.meta.Item.Impl {
+        trait_def: tr_from_sel,
+        self_type: sel_struct_ty,
+        fns: [std.meta.ImplFn { name: "from_select_row", overflow: .Default, body: sel_body }],
+    }
+
+    let items: Vec<std.meta.Item> = [
+        item_col_enum, item_sql_name, item_from_name, item_all, item_eq, item_show,
+        item_select, item_queryable, item_query, item_from_row, item_from_sel,
+    ]
     let index = base_idx + items.len()
     for item in move dq_fields(mut b, s, plan, col_ty, index)? { items.push(move item) }
     items
+}
+
+priv fn dm_emit_decode_call(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    pg_type: str,
+    nullable: bool,
+    field_ty: std.meta.Ty,
+    inner_ty: std.meta.Ty,
+    col_name: str,
+    fn_scalar: std.meta.Def,
+    fn_array: std.meta.Def,
+    fn_opt_array: std.meta.Def,
+) -> std.meta.Expr {
+    let rs_arg = dm_read(std.meta.param(mut b, 0u32))
+    let row_arg = dm_read(std.meta.param(mut b, 1u32))
+    let name_arg = dm_read(dm_str(mut b, col_name))
+    let call = match dq_element_ty(b, s, pg_type, inner_ty) {
+        .Some(elem) => {
+            let fn_def = if nullable { fn_opt_array } else { fn_array }
+            dm_call_typed(mut b, fn_def, [elem], [rs_arg, row_arg, name_arg])
+        },
+        .None => dm_call_typed(mut b, fn_scalar, [field_ty], [rs_arg, row_arg, name_arg]),
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+}
+
+priv fn dm_emit_struct_decode(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    struct_def: std.meta.Def,
+    type_args: Vec<std.meta.Ty>,
+    nodes: [FieldInitNode],
+    fn_scalar: std.meta.Def,
+    fn_array: std.meta.Def,
+    fn_opt_array: std.meta.Def,
+) -> std.meta.Expr {
+    let inits: Vec<std.meta.FieldInit> = []
+    for node in nodes {
+        match node {
+            FieldInitNode.Column { field_name, col_name, field_ty, inner_ty, nullable, pg_type } => {
+                let dec = dm_emit_decode_call(
+                    mut b, s, pg_type, nullable, field_ty, inner_ty, col_name,
+                    fn_scalar, fn_array, fn_opt_array,
+                )
+                inits.push(std.meta.FieldInit { name: field_name.clone(), value: dec })
+            },
+            FieldInitNode.Flatten { field_name, struct_def: child_def, type_args: child_args, children } => {
+                let child_expr = dm_emit_struct_decode(
+                    mut b, s, child_def, child_args.clone(), children.view_of(),
+                    fn_scalar, fn_array, fn_opt_array,
+                )
+                inits.push(std.meta.FieldInit { name: field_name.clone(), value: child_expr })
+            },
+        }
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: struct_def,
+        type_args: type_args.clone(),
+        fields: inits,
+    })
 }
 
 priv fn dm_emit_insert_item(
@@ -469,7 +629,7 @@ priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 
-@budget(max_steps: 20000000)
+@budget(max_steps: 40000000)
 pub fn derive_query(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { dq_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
 }
@@ -489,7 +649,7 @@ pub fn derive_delete(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { dd_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
 }
 
-@budget(max_steps: 20000000)
+@budget(max_steps: 40000000)
 pub fn derive_table(s: std.meta.Schema) -> std.meta.DerivePlan {
     try { dtbl_build_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
 }

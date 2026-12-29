@@ -1,8 +1,8 @@
 namespace appframe
 
-priv fn dq_element(b: std.meta.Builder, s: std.meta.Schema, c: ParsedCol) -> Option<std.meta.Ty> {
-    if c.pg_type.ends_with("[]") {
-        if b.types[c.inner_ty.id] is std.meta.TyNode.Named { def, args } {
+priv fn dq_element_ty(b: std.meta.Builder, s: std.meta.Schema, pg_type: str, inner_ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    if pg_type.ends_with("[]") {
+        if b.types[inner_ty.id] is std.meta.TyNode.Named { def, args } {
             let info = std.meta.def_info(s, def)
             if args.len() == 1 && (info.path == "std.Vec" || info.name == "Vec" || info.name == "std.Vec") {
                 return .Some(args[0])
@@ -10,6 +10,10 @@ priv fn dq_element(b: std.meta.Builder, s: std.meta.Schema, c: ParsedCol) -> Opt
         }
     }
     .None
+}
+
+priv fn dq_element(b: std.meta.Builder, s: std.meta.Schema, c: ParsedCol) -> Option<std.meta.Ty> {
+    dq_element_ty(b, s, c.pg_type, c.inner_ty)
 }
 
 priv fn dq_fields(

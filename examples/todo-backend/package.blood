@@ -7,5 +7,6 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ws_api", source: .Path { path: "../../ws_api" } }
         Dep { name: "appframe", source: .Path { path: "../../appframe" } }
+        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

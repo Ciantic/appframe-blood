@@ -21,8 +21,8 @@ pub trait Model {}
 @deriver(
     derive_db_type,
     attr_owner: appframe.Model,
-    outputs: ["fn {T}.db_type"],
-    uses: [DbTypeMeta, make_db_type],
+    outputs: ["fn {T}.db_type", "impl appframe.FromDbValue for {T}"],
+    uses: [DbTypeMeta, make_db_type, FromDbValue, DbValue, DbError, decode_db_type],
 )
 pub trait DbType {}
 
@@ -337,6 +337,8 @@ priv fn dt_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
 
     let ty_dt_meta = std.meta.declared_use(s, "appframe.DbTypeMeta")?
     let fn_make_dt = std.meta.declared_use(s, "appframe.make_db_type")?
+    let tr_from_db = std.meta.declared_use(s, "appframe.FromDbValue")?
+    let fn_decode_dt = std.meta.declared_use(s, "appframe.decode_db_type")?
 
     let b = std.meta.builder(s)
     let ret_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_dt_meta, args: [] })
@@ -356,11 +358,24 @@ priv fn dt_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         overflow: .Default,
         body,
     }
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let dec_call = dm_call_typed(mut b, fn_decode_dt, [self_ty], [
+        dm_read(std.meta.param(mut b, 0u32)),
+        dm_read(std.meta.param(mut b, 1u32)),
+        dm_read(dm_str(mut b, pg_type)),
+        dm_read(dm_str(mut b, sqlite_type)),
+    ])
+    let dec_body = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec_call })
+    let item_impl = std.meta.Item.Impl {
+        trait_def: tr_from_db,
+        self_type: self_ty,
+        fns: [std.meta.ImplFn { name: "from_db_value", overflow: .Default, body: dec_body }],
+    }
     std.meta.DerivePlan.Items {
         types: b.types,
         pats: b.pats,
         exprs: b.exprs,
-        items: [item_fn],
+        items: [item_fn, item_impl],
     }
 }
 

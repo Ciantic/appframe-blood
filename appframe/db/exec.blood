@@ -1,0 +1,196 @@
+/// Dialect-abstract database execution types, error model, and `DbSession` service.
+namespace appframe
+
+/// Sub-classification of a database constraint violation.
+@derive(Copy, Eq, Show)
+pub enum ConstraintKind {
+    Unique,
+    PrimaryKey,
+    ForeignKey,
+    NotNull,
+    Check,
+    Trigger,
+    DataType,
+    Other,
+}
+
+/// Dialect-independent database execution error.
+@derive(Eq, Show)
+pub enum DbError {
+    Driver { message: str },
+    Constraint { kind: ConstraintKind, message: str },
+    Bind { index: u64, sql_type: str, message: str },
+    Decode { column: str, message: str },
+    Cardinality { path: str, message: str },
+    Query { error: QueryError },
+    DialectMismatch { expected: Dialect, actual: Dialect },
+    Transaction { message: str },
+    Conflict { index: u64, message: str },
+}
+
+/// Dialect-independent cell value returned by a [[DbSession]] driver adapter.
+@derive(Eq, Show)
+pub enum DbValue {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Text { value: str },
+    Blob { value: Vec<u8> },
+    Json { value: std.json.Value },
+}
+
+pub fn DbValue.is_null(v: DbValue) -> bool {
+    v is DbValue.Null
+}
+
+/// Owned tabular result set independent of any driver lifetime.
+///
+/// When `visible` is `.Some(k)`, only columns `0..k` are visible to `cell` and `col_index`
+/// (hiding trailing join keys from `<Model>.Select` decoders), while `raw_cell` and
+/// `raw_col_index` inspect every column including hidden join keys.
+@derive(Eq, Show)
+pub struct DbRowSet {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<DbValue>>,
+    pub visible: Option<u64> = .None,
+}
+
+pub fn DbRowSet.new(move columns: Vec<str>, move rows: Vec<Vec<DbValue>>) -> DbRowSet {
+    DbRowSet { columns, rows, visible: .None }
+}
+
+pub fn DbRowSet.len(rs: DbRowSet) -> u64 {
+    rs.rows.len()
+}
+
+pub fn DbRowSet.is_empty(rs: DbRowSet) -> bool {
+    rs.rows.is_empty()
+}
+
+pub fn DbRowSet.visible_len(rs: DbRowSet) -> u64 {
+    match rs.visible {
+        .Some(k) => std.num.min(k, rs.columns.len()),
+        .None => rs.columns.len(),
+    }
+}
+
+pub fn DbRowSet.with_visible(rs: DbRowSet, count: u64) -> DbRowSet {
+    DbRowSet {
+        columns: rs.columns.clone(),
+        rows: rs.rows.clone(),
+        visible: .Some(count),
+    }
+}
+
+pub fn DbRowSet.col_index(rs: DbRowSet, name: str) -> Option<u64> {
+    let limit = rs.visible_len()
+    let i: u64 = 0u64
+    while i < limit {
+        if rs.columns[i] == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn DbRowSet.raw_col_index(rs: DbRowSet, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rs.columns.len() {
+        if rs.columns[i] == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn DbRowSet.cell_at(rs: DbRowSet, row: u64, col_idx: u64) -> Option<view DbValue> {
+    if row >= rs.rows.len() { return .None }
+    rs.rows[row].get_view(col_idx)
+}
+
+pub fn DbRowSet.cell(rs: DbRowSet, row: u64, name: str) -> Option<view DbValue> {
+    let .Some(idx) = rs.col_index(name) else { return .None }
+    rs.cell_at(row, idx)
+}
+
+pub fn DbRowSet.raw_cell(rs: DbRowSet, row: u64, name: str) -> Option<view DbValue> {
+    let .Some(idx) = rs.raw_col_index(name) else { return .None }
+    rs.cell_at(row, idx)
+}
+
+/// Abstract database session effect implemented by dialect adapters (`appframe.sqlite`, future Postgres).
+pub service DbSession {
+    fn dialect() -> Dialect
+    fn query(sql: str, params: [SqlParam]) -> DbRowSet fails { DbError }
+    fn exec(sql: str, params: [SqlParam]) -> i64 fails { DbError }
+    fn returning(sql: str, params: [SqlParam]) -> DbRowSet fails { DbError }
+    fn exec_script(sql: str) -> () fails { DbError }
+    fn in_transaction() -> bool
+    fn begin(immediate: bool) -> () fails { DbError }
+    fn commit() -> () fails { DbError }
+    fn rollback() -> () fails { DbError }
+    fn savepoint(name: str) -> () fails { DbError }
+    fn release_savepoint(name: str) -> () fails { DbError }
+    fn rollback_to_savepoint(name: str) -> () fails { DbError }
+    fn introspect() -> LiveSchema fails { DbError }
+}
+
+/// Runs `body` inside a named SQL savepoint, rolling back and releasing it on failure.
+pub fn with_savepoint<T>(
+    name: str,
+    body: || -> T from { body } fails E,
+) -> T needs { DbSession } fails { DbError, E } {
+    let sp = name.clone()
+    DbSession.savepoint(sp)?
+    let released = false
+    defer {
+        if !released {
+            let _ = try DbSession.rollback_to_savepoint(sp)
+            let _ = try DbSession.release_savepoint(sp)
+        }
+    }
+    let value = body()?
+    DbSession.release_savepoint(sp)?
+    released = true
+    value
+}
+
+/// Runs `body` inside a transaction (or a nested savepoint when already inside a transaction).
+pub fn with_transaction<T>(
+    immediate: bool,
+    body: || -> T from { body } fails E,
+) -> T needs { DbSession } fails { DbError, E } {
+    if DbSession.in_transaction() {
+        return with_savepoint("appframe_sp", body)?
+    }
+    DbSession.begin(immediate)?
+    let committed = false
+    defer {
+        if !committed && DbSession.in_transaction() {
+            let _ = try DbSession.rollback()
+        }
+    }
+    let value = body()?
+    DbSession.commit()?
+    committed = true
+    value
+}
+
+/// Runs `body` inside a consistent read transaction when none is already active.
+pub fn with_read_session<T>(
+    body: || -> T from { body } fails E,
+) -> T needs { DbSession } fails { DbError, E } {
+    if DbSession.in_transaction() {
+        return body()?
+    }
+    DbSession.begin(false)?
+    let finished = false
+    defer {
+        if !finished && DbSession.in_transaction() {
+            let _ = try DbSession.rollback()
+        }
+    }
+    let value = body()?
+    DbSession.commit()?
+    finished = true
+    value
+}

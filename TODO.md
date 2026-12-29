@@ -41,10 +41,10 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [ ] Define handling for higher-precision decimals and Unicode case-insensitive matching across backends
 
 ## Query execution and routes
-- [ ] Add SQLite and PostgreSQL adapters that bind `SqlParam` values and decode model primitives, including UUIDs, timestamps, decimals, arrays and blobs
-- [ ] Generate full-row and `<Model>.Select` decoders that distinguish omitted fields from SQL NULL and report malformed rows
-- [ ] Execute root and child statements in one consistent database session, collect join keys and assemble nested projections without exposing hidden columns
-- [ ] Check `One` and `OptionalOne` cardinalities, preserve collection order and return empty collections for missing children
+- [x] Add SQLite adapter (`appframe_sqlite`) that binds `SqlParam` values and decodes model primitives, including UUIDs, timestamps, decimals, arrays and blobs (PostgreSQL adapter pending)
+- [x] Generate full-row (`FromRow`) and `<Model>.Select` (`FromSelectRow`) decoders that distinguish omitted fields from SQL NULL and report malformed rows
+- [x] Execute root and child statements in one consistent database session (`DbSession` / `QueryPlan.execute` / `execute_typed`), collect join keys and assemble nested projections without exposing hidden columns
+- [x] Check `One` and `OptionalOne` cardinalities, preserve collection order and return empty collections for missing children
 - [ ] Check permissions and enforce tenant scope at every included model before executing user queries
 - [ ] Replace handwritten Todo list and lookup SQL, then expose validated queries through HTTP and WebSocket operations
 - [ ] Generate SDK query schemas and projection types from the same model and relation declarations
@@ -59,9 +59,10 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [x] Compose multiple service schemas (`DatabaseSchema.combine`) with topological dependency ordering and cross-service validation
 - [ ] Bind composed schemas to a database/pool handle scoped per service (`Database<D>` / `DbFor<S>`)
 - [x] Generate validated DDL (`CREATE TABLE`, named constraints, deferred Postgres `ALTER TABLE ... FOREIGN KEY`, indexes, views, triggers) and verify model metadata against live schema snapshots (`verify_schema` + SQLite `introspect_sqlite`)
-- [ ] Move SQLite introspection out of the Todo example and use `table_xinfo` to include generated columns
+- [x] Move SQLite introspection out of the Todo example (`appframe_sqlite/introspect.blood`) and use `table_xinfo` to include generated columns
 - [ ] Add live PostgreSQL introspection and verify generated expressions, defaults and constraint definitions
-- [ ] Align the invoice summary with Rust by excluding deleted and unassigned invoices and aggregating monetary totals
+- [x] Align the invoice summary with Rust by excluding deleted and unassigned invoices and aggregating monetary totals
 
 ## Architecture
-- [ ] Keep an acyclic DAG separating pure-data schema/query descriptors, DB execution, API routing, and transports (`http`, `ws_api`), with DB ↔ API glue in its own layer
+- [x] Keep an acyclic DAG separating pure-data schema/query/execution contracts (`appframe`, `caps: []`) from dialect driver packages (`appframe_sqlite`, future `appframe_postgres`)
+- [ ] Separate API routing, transports (`http`, `ws_api`), and DB ↔ API glue in their own layers

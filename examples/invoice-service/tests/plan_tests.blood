@@ -25,7 +25,8 @@ test "invoice plan preserves projection and batches composite parent keys" {
     let summary = customer.includes[0]
     assert summary.path == "q.include.customer.include.invoice_summary"
     assert summary.projection.permissions == ["invoice:read", "customer:read"]
-    assert summary.sql.contains("FROM (\nSELECT tenant_id, customer_id, COUNT(*)")
+    assert summary.sql.contains("COALESCE(SUM(i.\"net_amount\"), 0) AS \"net_amount\"")
+    assert summary.sql.contains("WHERE i.\"deleted_at\" IS NULL")
     let rows = pg.includes[1]
     assert rows.projection.hidden == ["tenant_id", "invoice_id"]
     assert rows.sql.contains(r#"ROW_NUMBER() OVER (PARTITION BY "tenant_id", "invoice_id" ORDER BY "total_amount" DESC, "id" ASC)"#)

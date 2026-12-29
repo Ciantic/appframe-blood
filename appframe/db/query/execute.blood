@@ -1,0 +1,411 @@
+/// Dialect-abstract execution for `TypedQuery` and planned split-query graphs.
+namespace appframe
+
+/// One projected row encoded as a JSON object with any stitched `include` payloads.
+@derive(Eq, Show)
+pub struct ProjectedRow {
+    pub value: std.json.Value,
+}
+
+pub fn ProjectedRow.to_json(r: ProjectedRow) -> str {
+    r.value.encode()
+}
+
+impl std.Json for ProjectedRow {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ProjectedRow fails { std.json.Bad } {
+        ProjectedRow { value: std.Json.from_json_at<std.json.Value>(bytes, mut at, 0)? }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ProjectedRow fails { std.json.Bad } {
+        ProjectedRow { value: std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)? }
+    }
+
+    fn absent() -> ProjectedRow fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "projected row object", found: .Missing }
+    }
+}
+
+/// Typed root projection paired with stitched `include` relation payloads.
+@derive(Eq, Show)
+pub struct Projected<S> {
+    pub row: S,
+    pub included: std.OrderedMap<str, std.json.Value>,
+}
+
+pub fn Projected.included_one<S, T: std.Json>(p: Projected<S>, relation: str) -> Option<T> fails { DbError } {
+    let .Some(val) = p.included.get_view(relation) else {
+        return .None
+    }
+    if val.is_null() {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<T>(val.encode())?)
+    } catch {
+        e => fail DbError.Decode { column: relation.clone(), message: "expected ${e.expected}" },
+    }
+}
+
+pub fn Projected.included_many<S, T: std.Json>(p: Projected<S>, relation: str) -> Vec<T> fails { DbError } {
+    let .Some(val) = p.included.get_view(relation) else {
+        return []
+    }
+    if !val.is_array() {
+        fail DbError.Decode { column: relation.clone(), message: "expected JSON array for included relation" }
+    }
+    try {
+        std.json.decode<Vec<T>>(val.encode())?
+    } catch {
+        e => fail DbError.Decode { column: relation.clone(), message: "expected ${e.expected}" },
+    }
+}
+
+priv fn map_query_err(err: QueryError) -> DbError {
+    DbError.Query { error: err.clone() }
+}
+
+/// Executes a standalone `TypedQuery` and decodes full `M` rows.
+/// Rejects `include`s and partial `select` projections that omit any model column.
+pub fn TypedQuery.fetch_all<M: FromRow, C: Queryable>(
+    q: TypedQuery<C>,
+    limits: QueryLimits = QueryLimits {},
+) -> Vec<M> needs { DbSession } fails { DbError } {
+    let dialect = DbSession.dialect()
+    let rendered = try { q.render(dialect, limits)? } catch {
+        e => fail map_query_err(e),
+    }
+    if q.node.select is .Some(selected) {
+        let meta = Queryable.query_meta<C>()
+        for c in meta.columns {
+            if !selected.contains(c.name) {
+                fail map_query_err(query_error("q.select", "fetch_all requires all columns; missing ${c.name}"))
+            }
+        }
+    }
+    let rows = DbSession.query(rendered.sql, rendered.params.view_of())?
+    rows.decode_all<M>()?
+}
+
+/// Executes a standalone `TypedQuery` and decodes presence-aware `<Model>.Select` rows.
+pub fn TypedQuery.fetch_select<S: FromSelectRow, C: Queryable>(
+    q: TypedQuery<C>,
+    limits: QueryLimits = QueryLimits {},
+) -> Vec<S> needs { DbSession } fails { DbError } {
+    let dialect = DbSession.dialect()
+    let rendered = try { q.render(dialect, limits)? } catch {
+        e => fail map_query_err(e),
+    }
+    let rows = DbSession.query(rendered.sql, rendered.params.view_of())?
+    rows.decode_select_all<S>()?
+}
+
+priv fn find_meta_col(meta: ModelMeta, name: str) -> Option<view ColumnMeta> from { meta } {
+    for c in meta.columns {
+        if c.name == name { return .Some(c) }
+    }
+    .None
+}
+
+priv fn extract_join_key_val(meta: ModelMeta, col_name: str, val: DbValue) -> Option<std.json.Value> fails { DbError } {
+    if val is DbValue.Null {
+        return .None
+    }
+    let pg_lower = match find_meta_col(meta, col_name) {
+        .Some(c) => ascii_lower(c.pg_type.trim()),
+        .None => "",
+    }
+    let out: std.json.Value = if pg_lower == "boolean" || pg_lower == "bool" {
+        .Bool { value: decode_bool_val(col_name, val)? }
+    } else if pg_lower == "uuid" {
+        match val {
+            DbValue.Text { value } => .Str { value: value.clone() },
+            DbValue.Blob { value } => {
+                let .Some(text) = format_uuid_blob(value.view_of()) else {
+                    fail decode_err(col_name, "expected 16-byte UUID blob for join key")
+                }
+                .Str { value: text }
+            },
+            _ => fail decode_err(col_name, "expected UUID text or 16-byte blob for join key"),
+        }
+    } else if pg_lower == "timestamptz" || pg_lower.starts_with("timestamp") {
+        match val {
+            DbValue.Text { value } => .Str { value: normalize_sqlite_timestamp(value) },
+            _ => fail decode_err(col_name, "expected timestamp text for join key"),
+        }
+    } else {
+        match val {
+            DbValue.Bool { value } => .Bool { value },
+            DbValue.Int { value } => std.json.Value.from_i64(value),
+            DbValue.Float { value } => std.json.Value.from_f64(value),
+            DbValue.Text { value } => .Str { value: value.clone() },
+            DbValue.Json { value } => value.clone(),
+            DbValue.Blob { .. } => fail decode_err(col_name, "blob column cannot be used as a join key"),
+            DbValue.Null => return .None,
+        }
+    }
+    .Some(out)
+}
+
+priv fn extract_row_join_keys(
+    meta: ModelMeta,
+    rs: DbRowSet,
+    key_cols: [str],
+) -> Vec<Option<Vec<std.json.Value>>> fails { DbError } {
+    let col_idxs: Vec<u64> = []
+    for name in key_cols {
+        let .Some(idx) = rs.raw_col_index(name) else {
+            fail decode_err(name, "missing join key column in result set")
+        }
+        col_idxs.push(idx)
+    }
+    let out: Vec<Option<Vec<std.json.Value>>> = []
+    let r: u64 = 0u64
+    while r < rs.rows.len() {
+        let tuple: Vec<std.json.Value> = []
+        let all_present = true
+        let k: u64 = 0u64
+        while k < key_cols.len() {
+            let .Some(cell) = rs.cell_at(r, col_idxs[k]) else {
+                fail decode_err(key_cols[k], "row out of bounds while reading join key")
+            }
+            match extract_join_key_val(meta, key_cols[k], cell)? {
+                .Some(jv) => tuple.push(move jv),
+                .None => {
+                    all_present = false
+                    break
+                },
+            }
+            k = k + 1u64
+        }
+        if all_present {
+            out.push(.Some(move tuple))
+        } else {
+            out.push(.None)
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+priv fn attach_includes(
+    base: std.json.Value,
+    includes: std.OrderedMap<str, std.json.Value>,
+) -> std.json.Value fails { DbError } {
+    if includes.is_empty() {
+        return base.clone()
+    }
+    let b_keys: Vec<str> = []
+    let b_values: Vec<std.json.Value> = []
+    let builder = std.json.ObjectBuilder { keys: move b_keys.items, values: move b_values.items }
+    match base {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            let n = std.num.min(keys.len(), values.len())
+            while i < n {
+                builder.push(keys[i], values[i])
+                i = i + 1u64
+            }
+        },
+        _ => fail DbError.Decode { column: "", message: "expected JSON object for projected row" },
+    }
+    includes.for_each { k, v =>
+        builder.push(k, v)
+    }
+    builder.finish()
+}
+
+priv fn empty_include_maps(count: u64) -> Vec<std.OrderedMap<str, std.json.Value>> {
+    let out: Vec<std.OrderedMap<str, std.json.Value>> = []
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.OrderedMap.new<str, std.json.Value>())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn execute_include_batches(inc: PlannedInclude, keys: [Vec<std.json.Value>]) -> DbRowSet needs { DbSession } fails { DbError } {
+    let batches = try { inc.batches(keys)? } catch {
+        e => fail map_query_err(e),
+    }
+    let combined_cols: Vec<str> = []
+    let combined_rows: Vec<Vec<DbValue>> = []
+    for batch in batches {
+        let part = DbSession.query(batch.sql, batch.params.view_of())?
+        if combined_cols.is_empty() {
+            combined_cols = move part.columns
+        } else if part.columns != combined_cols {
+            fail DbError.Decode { column: inc.path.clone(), message: "inconsistent columns across include batches" }
+        }
+        for row in move part.rows {
+            combined_rows.push(move row)
+        }
+    }
+    DbRowSet.new(move combined_cols, move combined_rows)
+}
+
+priv fn load_includes_for_rows(
+    parent_meta: ModelMeta,
+    parent_rows: DbRowSet,
+    includes: [PlannedInclude],
+) -> Vec<std.OrderedMap<str, std.json.Value>> from {} needs { DbSession } fails { DbError } {
+    let per_row = empty_include_maps(parent_rows.rows.len())
+    if includes.is_empty() || parent_rows.rows.is_empty() {
+        return per_row
+    }
+    for inc in includes {
+        let rel_name = inc.relation.name
+        let row_keys = extract_row_join_keys(parent_meta, parent_rows, inc.relation.local_keys.view_of())?
+        let non_null_keys: Vec<Vec<std.json.Value>> = []
+        for rk in row_keys {
+            if rk is .Some(tuple) {
+                non_null_keys.push(tuple.clone())
+            }
+        }
+        let child_rows = if non_null_keys.is_empty() {
+            DbRowSet.new([], [])
+        } else {
+            execute_include_batches(inc, non_null_keys.view_of())?
+        }
+
+        let by_key = Map.new<str, Vec<std.json.Value>>()
+        if !child_rows.rows.is_empty() {
+            let child_target_keys = extract_row_join_keys(inc.meta, child_rows, inc.relation.target_keys.view_of())?
+            let child_nested = load_includes_for_rows(inc.meta, child_rows, inc.includes.view_of())?
+            let decode_fn = inc.decode
+            let r: u64 = 0u64
+            while r < child_rows.rows.len() {
+                if child_target_keys[r] is .Some(ckey) {
+                    let base_val = match decode_fn(child_rows, r, inc.projection) {
+                        .Ok(v) => v.clone(),
+                        .Err(e) => fail e.clone(),
+                    }
+                    let stitched = attach_includes(base_val, child_nested[r])?
+                    let kstr = std.json.encode(ckey)
+                    if by_key.get_view(kstr) is .Some(_) {
+                        let existing: Vec<std.json.Value> = try { by_key.get(kstr)? } catch { std.NotFound { .. } => [] }
+                        existing.push(move stitched)
+                        by_key.insert(move kstr, move existing)
+                    } else {
+                        by_key.insert(move kstr, [move stitched])
+                    }
+                }
+                r = r + 1u64
+            }
+        }
+
+        let p_idx: u64 = 0u64
+        while p_idx < row_keys.len() {
+            let attached: std.json.Value = match row_keys[p_idx] {
+                .None => match inc.relation.cardinality {
+                    Cardinality.Many => {
+                        let empty_items: Vec<std.json.Value> = []
+                        std.json.Value.List { items: move empty_items.items }
+                    },
+                    Cardinality.OptionalOne => std.json.Value.Null,
+                    Cardinality.One => fail DbError.Cardinality {
+                        path: inc.path.clone(),
+                        message: "missing join key for required relation `${rel_name}`",
+                    },
+                },
+                .Some(p_key) => {
+                    let kstr = std.json.encode(p_key)
+                    match by_key.get_view(kstr) {
+                        .None => match inc.relation.cardinality {
+                            Cardinality.Many => {
+                                let empty_items: Vec<std.json.Value> = []
+                                std.json.Value.List { items: move empty_items.items }
+                            },
+                            Cardinality.OptionalOne => std.json.Value.Null,
+                            Cardinality.One => fail DbError.Cardinality {
+                                path: inc.path.clone(),
+                                message: "expected exactly one row for `${rel_name}`, got 0",
+                            },
+                        },
+                        .Some(matched) => match inc.relation.cardinality {
+                            Cardinality.Many => {
+                                let items: Vec<std.json.Value> = matched.to_owned()
+                                std.json.Value.List { items: move items.items }
+                            },
+                            Cardinality.OptionalOne => {
+                                if matched.is_empty() {
+                                    std.json.Value.Null
+                                } else if matched.len() == 1u64 {
+                                    matched[0].clone()
+                                } else {
+                                    fail DbError.Cardinality {
+                                        path: inc.path.clone(),
+                                        message: "expected at most one row for `${rel_name}`, got ${matched.len()}",
+                                    }
+                                }
+                            },
+                            Cardinality.One => {
+                                if matched.len() == 1u64 {
+                                    matched[0].clone()
+                                } else {
+                                    fail DbError.Cardinality {
+                                        path: inc.path.clone(),
+                                        message: "expected exactly one row for `${rel_name}`, got ${matched.len()}",
+                                    }
+                                }
+                            },
+                        },
+                    }
+                },
+            }
+            per_row[p_idx].insert(rel_name.clone(), move attached)
+            p_idx = p_idx + 1u64
+        }
+    }
+    per_row
+}
+
+priv fn run_plan_raw(plan: QueryPlan) -> (DbRowSet, Vec<std.OrderedMap<str, std.json.Value>>) needs { DbSession } fails { DbError } {
+    let actual = DbSession.dialect()
+    if plan.dialect != actual {
+        fail DbError.DialectMismatch { expected: plan.dialect, actual }
+    }
+    with_read_session() {
+        let root_rows = DbSession.query(plan.root.sql, plan.root.params.view_of())?
+        let includes = load_includes_for_rows(plan.meta, root_rows, plan.includes.view_of())?
+        (root_rows, includes)
+    }?
+}
+
+/// Executes a planned root query and all nested `include`s in one consistent DB session,
+/// returning projected JSON rows without exposing hidden join keys.
+pub fn QueryPlan.execute(plan: QueryPlan) -> Vec<ProjectedRow> needs { DbSession } fails { DbError } {
+    let (root_rows, includes) = run_plan_raw(plan)?
+    let decode_fn = plan.decode
+    let out: Vec<ProjectedRow> = []
+    let r: u64 = 0u64
+    while r < root_rows.rows.len() {
+        let base_val = match decode_fn(root_rows, r, plan.projection) {
+            .Ok(v) => v.clone(),
+            .Err(e) => fail e.clone(),
+        }
+        let stitched = attach_includes(base_val, includes[r])?
+        out.push(ProjectedRow { value: move stitched })
+        r = r + 1u64
+    }
+    out
+}
+
+/// Executes a planned root query and all nested `include`s in one consistent DB session,
+/// decoding root rows into `<Model>.Select` with hidden join keys masked as `Selected.Absent`.
+pub fn QueryPlan.execute_typed<S: FromSelectRow>(plan: QueryPlan) -> Vec<Projected<S>> needs { DbSession } fails { DbError } {
+    let (root_rows, includes) = run_plan_raw(plan)?
+    let visible_rows = root_rows.with_visible(plan.projection.columns.len())
+    let out: Vec<Projected<S>> = []
+    let r: u64 = 0u64
+    while r < visible_rows.rows.len() {
+        let typed_row = FromSelectRow.from_select_row<S>(visible_rows, r)?
+        out.push(Projected<S> { row: move typed_row, included: includes[r].clone() })
+        r = r + 1u64
+    }
+    out
+}

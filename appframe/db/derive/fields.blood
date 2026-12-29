@@ -42,6 +42,7 @@ priv fn dm_collect_fields(
     mut seen_defs: Vec<u64>,
     mut cols: Vec<ParsedCol>,
     mut fks: Vec<ParsedFk>,
+    mut nodes: Vec<FieldInitNode>,
 ) fails { std.meta.Refused } {
     for f in fields {
         let fname: str = f.name
@@ -89,8 +90,15 @@ priv fn dm_collect_fields(
                 fail dm_refuse(fname, "`flatten: true` requires a struct field")
             }
             seen_defs.push(frag_def.id)
-            dm_collect_fields(mut b, s, inner_fields, mut seen_defs, mut cols, mut fks)?
+            let children: Vec<FieldInitNode> = []
+            dm_collect_fields(mut b, s, inner_fields, mut seen_defs, mut cols, mut fks, mut children)?
             let _ = try { seen_defs.pop()? } catch { std.NotFound { .. } => 0u64 }
+            nodes.push(FieldInitNode.Flatten {
+                field_name: fname.clone(),
+                struct_def: frag_def,
+                type_args: frag_args,
+                children,
+            })
             continue
         }
 
@@ -273,6 +281,14 @@ priv fn dm_collect_fields(
             })
         }
 
+        nodes.push(FieldInitNode.Column {
+            field_name: fname.clone(),
+            col_name: col.name.clone(),
+            field_ty: col.field_ty,
+            inner_ty: col.inner_ty,
+            nullable: col.nullable,
+            pg_type: col.pg_type.clone(),
+        })
         cols.push(move col)
     }
 }

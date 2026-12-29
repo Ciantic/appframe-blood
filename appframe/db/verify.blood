@@ -7,6 +7,7 @@ pub struct LiveColumn {
     pub sql_type: str,
     pub nullable: bool,
     pub primary_key: bool,
+    pub generated: bool = false,
 }
 
 /// Introspected foreign key metadata from a live database.
@@ -48,6 +49,7 @@ pub enum SchemaDrift {
     MissingColumn { table: str, column: str },
     TypeMismatch { table: str, column: str, expected: str, actual: str },
     NullabilityMismatch { table: str, column: str, expected_nullable: bool, actual_nullable: bool },
+    GeneratedMismatch { table: str, column: str, expected_generated: bool, actual_generated: bool },
     PrimaryKeyMismatch { table: str, expected: Vec<str>, actual: Vec<str> },
     MissingForeignKey { table: str, columns: Vec<str>, target_table: str },
     MissingIndex { table: str, name: str },
@@ -175,6 +177,14 @@ pub fn verify_schema(models: [ModelMeta], live: LiveSchema, dialect: Dialect) ->
                             column: c.name.clone(),
                             expected_nullable: c.nullable,
                             actual_nullable: lc.nullable,
+                        })
+                    }
+                    if c.is_generated() != lc.generated {
+                        drifts.push(SchemaDrift.GeneratedMismatch {
+                            table: name.clone(),
+                            column: c.name.clone(),
+                            expected_generated: c.is_generated(),
+                            actual_generated: lc.generated,
                         })
                     }
                 }

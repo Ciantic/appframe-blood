@@ -1,0 +1,146 @@
+namespace appframe.sqlite
+
+@derive(Eq, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
+pub struct SampleStamp { pub value: str }
+
+@derive(Eq, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "numeric(12,2)", sqlite_type: "text")
+pub struct SamplePrice { pub value: str }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "sample_item",
+    spec: """
+        primary_key: id
+        filters: { id: [eq, any], flag: [eq] }
+        order: [big]
+    """,
+)
+pub struct SampleItem {
+    pub id: appframe.UuidV7,
+    pub flag: bool,
+    pub small: i16,
+    pub mid: i32,
+    pub big: i64,
+    pub ratio: f64,
+    pub label: str,
+    pub note: Option<str> = .None,
+    pub price: SamplePrice,
+    @appframe.Model(pg_type: "text[]", sqlite_type: "text")
+    pub tags: Vec<str>,
+    pub raw: Vec<u8>,
+    @appframe.Model(inherit_default: true)
+    pub created_at: SampleStamp,
+    @appframe.Model(virtual_pg: "\"big\" * 2", virtual_sqlite: "\"big\" * 2")
+    pub doubled: i64,
+}
+
+test "SQLite binds and decodes all model primitive types and virtual columns" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        let ddl = SampleItem.meta().ddl(appframe.Dialect.Sqlite)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(ddl)?
+            let id = appframe.UuidV7.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")?
+            let params: Vec<appframe.SqlParam> = [
+                appframe.SqlParam { sql_type: "text", value: .Str { value: id.text() } },
+                appframe.SqlParam { sql_type: "integer", value: .Bool { value: true } },
+                appframe.SqlParam { sql_type: "integer", value: std.json.Value.from_i64(42i64) },
+                appframe.SqlParam { sql_type: "integer", value: std.json.Value.from_i64(100000i64) },
+                appframe.SqlParam { sql_type: "integer", value: std.json.Value.from_i64(9000000000i64) },
+                appframe.SqlParam { sql_type: "real", value: std.json.Value.from_f64(3.25) },
+                appframe.SqlParam { sql_type: "text", value: .Str { value: "widget" } },
+                appframe.SqlParam { sql_type: "text", value: .Null },
+                appframe.SqlParam { sql_type: "text", value: .Str { value: "12.50" } },
+                appframe.SqlParam { sql_type: "text", value: .Str { value: r#"["alpha","beta"]"# } },
+                appframe.SqlParam { sql_type: "blob", value: std.json.Value.parse("[1,2,255]")? },
+            ]
+            let changed = appframe.DbSession.exec(
+                r#"INSERT INTO "sample_item" ("id","flag","small","mid","big","ratio","label","note","price","tags","raw") VALUES (?,?,?,?,?,?,?,?,?,?,?)"#,
+                params.view_of(),
+            )?
+            assert changed == 1i64
+
+            let items: Vec<SampleItem> = SampleItem.query().fetch_all()?
+            assert items.len() == 1u64
+            let it = items[0]
+            assert it.id == id
+            assert it.flag
+            assert it.small == 42i16
+            assert it.mid == 100000i32
+            assert it.big == 9000000000i64
+            assert it.ratio == 3.25
+            assert it.label == "widget"
+            assert it.note is .None
+            assert it.price.value == "12.50"
+            assert it.tags == ["alpha", "beta"]
+            assert it.raw == [1u8, 2u8, 255u8]
+            assert it.created_at.value.contains("T") && it.created_at.value.ends_with("Z")
+            assert it.doubled == 18000000000i64
+        }
+    }
+}
+
+test "SQLite session supports nested savepoints, rollback, and constraint mapping" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE); CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES p(id));",
+            )?
+
+            // Outer tx commits row 1 while inner savepoint rolls back row 2.
+            appframe.with_transaction(true) {
+                let _ = appframe.DbSession.exec("INSERT INTO p (id, code) VALUES (1, 'a')", [])?
+                let inner: Result<(), appframe.DbError> = try appframe.with_transaction(false) {
+                    let _ = appframe.DbSession.exec("INSERT INTO p (id, code) VALUES (2, 'b')", [])?
+                    fail appframe.DbError.Driver { message: "abort inner" }
+                }
+                assert inner.is_err()
+            }?
+            let rs = appframe.DbSession.query("SELECT id FROM p ORDER BY id", [])?
+            assert rs.len() == 1u64
+
+            let uniq = try appframe.DbSession.exec("INSERT INTO p (id, code) VALUES (3, 'a')", [])
+            assert uniq is .Err(appframe.DbError.Constraint { kind: appframe.ConstraintKind.Unique, .. })
+
+            let fk = try appframe.DbSession.exec("INSERT INTO c (id, pid) VALUES (1, 999)", [])
+            assert fk is .Err(appframe.DbError.Constraint { kind: appframe.ConstraintKind.ForeignKey, .. })
+
+            let nn = try appframe.DbSession.exec("INSERT INTO p (id, code) VALUES (4, NULL)", [])
+            assert nn is .Err(appframe.DbError.Constraint { kind: appframe.ConstraintKind.NotNull, .. })
+        }
+    }
+}
+
+test "introspect_sqlite uses table_xinfo to detect virtual generated columns and drift" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        let schema = appframe.ServiceSchema.new("sample").add_model(SampleItem.meta())
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(schema.ddl(appframe.Dialect.Sqlite))?
+            let live = appframe.DbSession.introspect()?
+            assert schema.verify(live, appframe.Dialect.Sqlite).is_empty()
+
+            // Recreate with a plain non-generated `doubled` column and verify GeneratedMismatch.
+            appframe.DbSession.exec_script(
+                "DROP TABLE \"sample_item\"; CREATE TABLE \"sample_item\" (\"id\" text NOT NULL PRIMARY KEY, \"flag\" integer NOT NULL, \"small\" integer NOT NULL, \"mid\" integer NOT NULL, \"big\" integer NOT NULL, \"ratio\" real NOT NULL, \"label\" text NOT NULL, \"note\" text, \"price\" text NOT NULL, \"tags\" text NOT NULL, \"raw\" blob NOT NULL, \"created_at\" text NOT NULL DEFAULT CURRENT_TIMESTAMP, \"doubled\" integer NOT NULL);",
+            )?
+            let drifted = appframe.DbSession.introspect()?
+            let drifts = schema.verify(drifted, appframe.Dialect.Sqlite)
+            assert drifts.len() == 1u64
+            assert drifts[0] is appframe.SchemaDrift.GeneratedMismatch {
+                column: "doubled",
+                expected_generated: true,
+                actual_generated: false,
+                ..
+            }
+        }
+    }
+}

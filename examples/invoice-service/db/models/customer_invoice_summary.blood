@@ -1,9 +1,36 @@
 namespace invoice_service
 
-@derive(Copy, Eq, Show, std.Json, appframe.Model, appframe.Query)
+@derive(Eq, Show, std.Json, appframe.Model, appframe.Query)
 @appframe.Model(
-    subquery_pg: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
-    subquery_sqlite: "SELECT tenant_id, customer_id, COUNT(*) AS invoice_count FROM invoice GROUP BY tenant_id, customer_id",
+    subquery_pg: r#"
+SELECT
+    i."tenant_id",
+    i."customer_id",
+    COUNT(*) AS "invoice_count",
+    COALESCE(SUM(i."net_amount"), 0) AS "net_amount",
+    COALESCE(SUM(i."tax_amount"), 0) AS "tax_amount",
+    COALESCE(SUM(i."total_amount"), 0) AS "total_amount"
+FROM "invoice" i
+WHERE i."deleted_at" IS NULL
+    AND i."customer_id" IS NOT NULL
+GROUP BY i."tenant_id", i."customer_id"
+"#,
+    subquery_sqlite: r#"
+WITH totals AS (
+    SELECT i."tenant_id", i."customer_id", COUNT(*) AS "invoice_count",
+           SUM(CAST(REPLACE(i."net_amount", '.', '') AS INTEGER)) AS net,
+           SUM(CAST(REPLACE(i."tax_amount", '.', '') AS INTEGER)) AS tax,
+           SUM(CAST(REPLACE(i."total_amount", '.', '') AS INTEGER)) AS total
+    FROM "invoice" i
+    WHERE i."deleted_at" IS NULL AND i."customer_id" IS NOT NULL
+    GROUP BY i."tenant_id", i."customer_id"
+)
+SELECT "tenant_id", "customer_id", "invoice_count",
+       printf('%s%d.%02d', iif(net < 0, '-', ''), abs(net) / 100, abs(net) % 100) AS "net_amount",
+       printf('%s%d.%02d', iif(tax < 0, '-', ''), abs(tax) / 100, abs(tax) % 100) AS "tax_amount",
+       printf('%s%d.%02d', iif(total < 0, '-', ''), abs(total) / 100, abs(total) % 100) AS "total_amount"
+FROM totals
+"#,
     spec: """
         write_guards: tenant_id
         tiebreaker: (tenant_id, customer_id)
@@ -14,12 +41,19 @@ namespace invoice_service
         filters: {
             tenant_id: [eq, any],
             customer_id: [eq, any],
+            invoice_count: [eq, gt, gte, lt, lte],
+            net_amount: [eq, gt, gte, lt, lte, between],
+            tax_amount: [eq, gt, gte, lt, lte, between],
+            total_amount: [eq, gt, gte, lt, lte, between],
         }
-        order: [invoice_count]
+        order: [invoice_count, total_amount]
     """,
 )
 pub struct CustomerInvoiceSummary {
     pub tenant_id: TenantId,
     pub customer_id: CustomerId,
     pub invoice_count: i64,
+    pub net_amount: Money,
+    pub tax_amount: Money,
+    pub total_amount: Money,
 }
