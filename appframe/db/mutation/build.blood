@@ -3,7 +3,7 @@ namespace appframe
 @derive(Copy, Eq, Show)
 priv enum WriteKind { Insert, Patch, Delete, Merge }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum MutationAction { Inserted, Updated, Deleted }
 
 impl Schema for MutationAction {
@@ -12,7 +12,7 @@ impl Schema for MutationAction {
     }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct MutationResult {
     pub action: MutationAction,
     pub row: std.json.Value,

@@ -1,0 +1,107 @@
+namespace appframe
+
+/// Default maximum number of items accepted in a single CRUD mutation batch.
+pub const CRUD_DEFAULT_MAX_BATCH: u64 = 1000u64
+
+/// Decodes a JSON array request body, rejecting invalid JSON, empty batches, and oversized batches.
+pub fn crud_decode_batch<T: std.Json>(
+    req: ApiRequest,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> Vec<T> fails { ApiError } {
+    let entries = req.json<Vec<T>>()?
+    if entries.is_empty() {
+        fail ApiError.bad_request("batch must contain at least one entry")
+    }
+    if entries.len() > max_batch {
+        fail ApiError.bad_request("batch exceeds max size of ${max_batch} (got ${entries.len()})")
+    }
+    entries
+}
+
+/// Decodes a JSON array request body and validates every item, reporting indexed field paths (`[0].title`).
+pub fn crud_decode_validated_batch<T: std.Json + Validate>(
+    req: ApiRequest,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> Vec<T> fails { ApiError } {
+    let entries = crud_decode_batch<T>(req, max_batch)?
+    match validate(entries) {
+        .Ok(()) => entries,
+        .Err(errors) => fail validation_errors_to_api(move errors),
+    }
+}
+
+/// Parses `?q=`, authorizes and plans against `DbSession.dialect()`, executes, and returns 200 JSON.
+pub fn crud_query<C: Queryable>(
+    req: ApiRequest,
+    graph: QueryGraph,
+    limits: QueryLimits = QueryLimits {},
+) -> ApiResponse needs { DbSession, QueryAuthorizer } fails { ApiError } {
+    let q_param = req.query_param("q")
+    let query = try {
+        graph.parse_param<C>(q_param, limits)?
+    } catch {
+        e => fail query_error_to_api(e),
+    }
+    let plan = try {
+        graph.authorize<C>(query, DbSession.dialect(), limits)?
+    } catch {
+        QueryError { path, message } => fail query_error_to_api(QueryError { path, message }),
+        AuthorizationError.Forbidden { permission } => fail authorization_error_to_api(.Forbidden { permission }),
+    }
+    let rows = try {
+        plan.execute()?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    ApiResponse.ok_json(rows)
+}
+
+/// Parses `?q=`, plans without authorization (for public routes), executes, and returns 200 JSON.
+pub fn crud_query_public<C: Queryable>(
+    req: ApiRequest,
+    graph: QueryGraph,
+    limits: QueryLimits = QueryLimits {},
+) -> ApiResponse needs { DbSession } fails { ApiError } {
+    let q_param = req.query_param("q")
+    let query = try {
+        graph.parse_param<C>(q_param, limits)?
+    } catch {
+        e => fail query_error_to_api(e),
+    }
+    let plan = try {
+        graph.plan<C>(query, DbSession.dialect(), limits)?
+    } catch {
+        e => fail query_error_to_api(e),
+    }
+    let rows = try {
+        plan.execute()?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    ApiResponse.ok_json(rows)
+}
+
+/// Executes a mutation batch and encodes `Vec<MutationResult>` as JSON with the given HTTP status.
+pub fn crud_execute_mutation<C: Queryable, M>(
+    mutation: Mutation<C, M>,
+    status: u16,
+) -> ApiResponse needs { DbSession } fails { ApiError } {
+    let results = try {
+        mutation.execute()?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    ApiResponse.json(status, results)
+}
+
+/// Checks `MutationAuthorizer` before executing a mutation batch.
+pub fn crud_execute_authorized_mutation<C: Queryable, M>(
+    model: str,
+    op: MutationOp,
+    batch_len: u64,
+    mutation: Mutation<C, M>,
+    status: u16,
+) -> ApiResponse needs { DbSession, MutationAuthorizer } fails { ApiError } {
+    MutationAuthorizer.authorize_mutation(model, op, batch_len)?
+    crud_execute_mutation<C, M>(mutation, status)?
+}

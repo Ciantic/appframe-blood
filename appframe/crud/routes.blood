@@ -1,0 +1,135 @@
+namespace appframe
+
+/// Builds route metadata for a CRUD query endpoint (`GET`).
+pub fn crud_query_meta(
+    graph: QueryGraph,
+    root_model: str,
+    operation_id: str,
+    require_auth: bool = true,
+) -> RouteMeta fails { ApiError } {
+    let spec = try {
+        graph.route_spec(root_model)?
+    } catch {
+        e => fail query_error_to_api(e),
+    }
+    let idx = try {
+        source_index(graph, root_model, root_model)?
+    } catch {
+        e => fail query_error_to_api(e),
+    }
+    let model = graph.sources[idx].meta
+    let permissions: Vec<str> = []
+    if require_auth {
+        if model.permissions.is_empty() {
+            let resource = model_table_name(model)
+            permissions.push("${resource}:read")
+        } else {
+            for perm in model.permissions {
+                if !permissions.contains(perm) {
+                    permissions.push(perm.clone())
+                }
+            }
+        }
+    }
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        batchable: true,
+        transactional: false,
+        permissions,
+        require_auth,
+        query_route: .Some(move spec),
+    }
+}
+
+priv fn crud_mutation_meta<T: Schema>(
+    model_name: str,
+    op: MutationOp,
+    operation_id: str,
+    require_auth: bool,
+) -> RouteMeta {
+    let permissions: Vec<str> = if require_auth {
+        ["${model_name}:${op.permission_verb()}"]
+    } else {
+        []
+    }
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        batchable: true,
+        transactional: true,
+        permissions,
+        require_auth,
+        body_schema: .Some(SchemaExpr.array(Schema.schema<T>())),
+        output_schema: .Some(SchemaExpr.array(Schema.schema<MutationResult>())),
+    }
+}
+
+/// Builds route metadata for a CRUD insert endpoint (`POST`).
+pub fn crud_insert_meta<I: Schema>(
+    model_name: str,
+    operation_id: str,
+    require_auth: bool = true,
+) -> RouteMeta {
+    crud_mutation_meta<I>(model_name, .Insert, operation_id, require_auth)
+}
+
+/// Builds route metadata for a CRUD patch endpoint (`PATCH`).
+pub fn crud_patch_meta<P: Schema>(
+    model_name: str,
+    operation_id: str,
+    require_auth: bool = true,
+) -> RouteMeta {
+    crud_mutation_meta<P>(model_name, .Patch, operation_id, require_auth)
+}
+
+/// Builds route metadata for a CRUD merge endpoint (`PUT`).
+pub fn crud_merge_meta<I: Schema>(
+    model_name: str,
+    operation_id: str,
+    require_auth: bool = true,
+) -> RouteMeta {
+    crud_mutation_meta<I>(model_name, .Merge, operation_id, require_auth)
+}
+
+/// Builds route metadata for a CRUD delete endpoint (`DELETE`).
+pub fn crud_delete_meta<D: Schema>(
+    model_name: str,
+    operation_id: str,
+    require_auth: bool = true,
+) -> RouteMeta {
+    crud_mutation_meta<D>(model_name, .Delete, operation_id, require_auth)
+}
+
+/// Route IDs assigned to the five standard CRUD HTTP endpoints.
+@derive(Copy, Eq, Show)
+pub struct CrudRouteIds {
+    pub query: u32,
+    pub insert: u32,
+    pub patch: u32,
+    pub merge: u32,
+    pub delete: u32,
+}
+
+/// Registers `GET`, `POST`, `PATCH`, `PUT`, and `DELETE` CRUD routes at `base_path` with full metadata.
+pub fn add_crud_routes<I: Schema, P: Schema, D: Schema>(
+    move router: ApiRouter,
+    base_path: str,
+    ids: CrudRouteIds,
+    graph: QueryGraph,
+    root_model: str,
+    op_prefix: str,
+    require_auth: bool = true,
+) -> ApiRouter fails { ApiError } {
+    let q_meta = crud_query_meta(graph, root_model, "${op_prefix}.query", require_auth)?
+    let i_meta = crud_insert_meta<I>(root_model, "${op_prefix}.insert", require_auth)
+    let p_meta = crud_patch_meta<P>(root_model, "${op_prefix}.patch", require_auth)
+    let m_meta = crud_merge_meta<I>(root_model, "${op_prefix}.merge", require_auth)
+    let d_meta = crud_delete_meta<D>(root_model, "${op_prefix}.delete", require_auth)
+
+    let r = router
+    r = ApiRouter.add_http(move r, ids.query, .Get, base_path, move q_meta)?
+    r = ApiRouter.add_http(move r, ids.insert, .Post, base_path, move i_meta)?
+    r = ApiRouter.add_http(move r, ids.patch, .Patch, base_path, move p_meta)?
+    r = ApiRouter.add_http(move r, ids.merge, .Put, base_path, move m_meta)?
+    r = ApiRouter.add_http(move r, ids.delete, .Delete, base_path, move d_meta)?
+    r
+}

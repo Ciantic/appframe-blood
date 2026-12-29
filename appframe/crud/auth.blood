@@ -1,0 +1,37 @@
+namespace appframe
+
+/// Write operation kind passed to `MutationAuthorizer`.
+@derive(Copy, Eq, Show)
+pub enum MutationOp {
+    Insert,
+    Patch,
+    Merge,
+    Delete,
+}
+
+/// Canonical permission verb for a mutation operation.
+pub fn MutationOp.permission_verb(op: MutationOp) -> str {
+    match op {
+        .Insert => "create",
+        .Patch => "update",
+        .Merge => "merge",
+        .Delete => "delete",
+    }
+}
+
+/// Authorization hook invoked before executing a CRUD mutation batch.
+pub service MutationAuthorizer {
+    fn authorize_mutation(model: str, op: MutationOp, batch_len: u64) fails { ApiError }
+}
+
+/// Permissive mutation authorizer for public routes or tests.
+pub layer AllowAllMutations: MutationAuthorizer {
+    fn authorize_mutation(_model: str, _op: MutationOp, _batch_len: u64) fails { ApiError } {}
+}
+
+/// Fail-closed mutation authorizer that rejects every mutation with `ApiError.Forbidden`.
+pub layer DenyAllMutations: MutationAuthorizer {
+    fn authorize_mutation(_model: str, _op: MutationOp, _batch_len: u64) fails { ApiError } {
+        fail .Forbidden
+    }
+}

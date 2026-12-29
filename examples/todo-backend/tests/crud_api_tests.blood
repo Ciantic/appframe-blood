@@ -1,0 +1,216 @@
+namespace example_web_server
+
+priv layer NoCrudStreams: appframe.ApiStreamDispatch {
+    fn handle_stream(
+        _route_id: u32,
+        _req: appframe.ApiRequest,
+        _incoming: Vec<std.json.Value>,
+    ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
+        fail appframe.ApiError.NotFound
+    }
+}
+
+priv fn raw_http_call(
+    router: appframe.ApiRouter,
+    method: str,
+    target: str,
+    body: str,
+) -> http.Response needs { appframe.ApiDispatch } fails { appframe.ApiError } {
+    let raw = if body.is_empty() {
+        "${method} ${target} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    } else {
+        "${method} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    }
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let last_scan: u64 = 0u64
+    let req = match http.next_request(rx.view_of(), mut last_scan, 1024u64 * 1024u64) {
+        .Whole { req } => http.Request.from_wire(req, move rx),
+        other => fail appframe.ApiError.bad_request("expected whole HTTP request, got: ${std.text.show(other)}"),
+    }
+    appframe.http.handle_http_request(router, req, req.body_bytes())
+}
+
+priv fn encode_q_param(q: str) -> str {
+    let out = "q="
+    std.enc.push_percent(mut out, q, .Component)
+    out
+}
+
+test "crud API HTTP lifecycle via handle_http_request and ApiHttpExchange" {
+    let router = todo_crud_router()?
+    assert router.routes.len() == 5u64
+
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide {
+            appframe.sqlite.SqliteSession(store),
+            TodoReadAccess,
+            appframe.AllowAllMutations,
+            TodoCrudDispatch,
+            appframe.http.ApiHttpExchange(router),
+        } {
+            // POST /api/todos valid batch -> 201 with MutationResult array
+            let ins_res = raw_http_call(
+                router,
+                "POST",
+                "/api/todos",
+                r#"[{"title":"Alpha"},{"id":2,"title":"Beta","done":true}]"#,
+            )?
+            assert ins_res.status == 201u16
+            assert ins_res.content_type == "application/json"
+            let ins_text = std.text.from_utf8_slice(ins_res.body.as_bytes())?
+            let ins_rows = std.json.decode<Vec<appframe.MutationResult>>(ins_text)?
+            assert ins_rows.len() == 2u64
+            assert ins_rows[0].action == .Inserted
+            assert ins_rows[1].action == .Inserted
+            assert ins_text.contains("\"title\":\"Alpha\"")
+            assert ins_text.contains("\"title\":\"Beta\"")
+
+            // POST /api/todos blank title -> 422 problem+json with [0].title
+            let bad_res = raw_http_call(
+                router,
+                "POST",
+                "/api/todos",
+                r#"[{"title":"   "}]"#,
+            )?
+            assert bad_res.status == 422u16
+            assert bad_res.content_type == "application/problem+json"
+            let bad_text = std.text.from_utf8_slice(bad_res.body.as_bytes())?
+            assert bad_text.contains("[0].title")
+
+            // GET /api/todos?q=... (JSON) via ApiHttpExchange -> 200 filtered/projected rows
+            let q_json = r#"{"select":["id","title"],"filters":{"done":true},"order_by":["id"]}"#
+            let q_res = http.call_exchange(http.TestReq.get("/api/todos?${encode_q_param(q_json)}"))
+            assert q_res.status == 200u16
+            assert std.text.from_utf8_slice(q_res.body.view_of())? == r#"[{"id":2,"title":"Beta"}]"#
+
+            // GET /api/todos?q=... (Base64UrlNoPad) via ApiHttpExchange -> 200 filtered/projected rows
+            let q_b64 = std.enc.base64_str(std.bytes.of_str(q_json).view_of(), .UrlNoPad)
+            let q_b64_res = http.call_exchange(http.TestReq.get("/api/todos?${encode_q_param(q_b64)}"))
+            assert q_b64_res.status == 200u16
+            assert std.text.from_utf8_slice(q_b64_res.body.view_of())? == r#"[{"id":2,"title":"Beta"}]"#
+
+            // PATCH /api/todos -> 200 updated row
+            let patch_res = raw_http_call(
+                router,
+                "PATCH",
+                "/api/todos",
+                r#"[{"id":1,"title":"Alpha Updated","done":true}]"#,
+            )?
+            assert patch_res.status == 200u16
+            let patch_text = std.text.from_utf8_slice(patch_res.body.as_bytes())?
+            let patch_rows = std.json.decode<Vec<appframe.MutationResult>>(patch_text)?
+            assert patch_rows.len() == 1u64
+            assert patch_rows[0].action == .Updated
+            assert patch_text.contains("\"title\":\"Alpha Updated\"")
+            assert patch_text.contains("\"done\":true")
+
+            // PUT /api/todos (merge) -> 200 merged rows (update existing + insert new)
+            let merge_res = raw_http_call(
+                router,
+                "PUT",
+                "/api/todos",
+                r#"[{"id":2,"title":"Beta Merged"},{"id":3,"title":"Gamma"}]"#,
+            )?
+            assert merge_res.status == 200u16
+            let merge_text = std.text.from_utf8_slice(merge_res.body.as_bytes())?
+            let merge_rows = std.json.decode<Vec<appframe.MutationResult>>(merge_text)?
+            assert merge_rows.len() == 2u64
+            assert merge_rows[0].action == .Updated
+            assert merge_rows[1].action == .Inserted
+            assert merge_text.contains("\"title\":\"Beta Merged\"")
+            assert merge_text.contains("\"title\":\"Gamma\"")
+
+            // DELETE /api/todos -> 200 deleted row
+            let del_res = raw_http_call(
+                router,
+                "DELETE",
+                "/api/todos",
+                r#"[{"id":3}]"#,
+            )?
+            assert del_res.status == 200u16
+            let del_text = std.text.from_utf8_slice(del_res.body.as_bytes())?
+            let del_rows = std.json.decode<Vec<appframe.MutationResult>>(del_text)?
+            assert del_rows.len() == 1u64
+            assert del_rows[0].action == .Deleted
+            assert del_text.contains("\"title\":\"Gamma\"")
+
+            // Confirm deletion via GET /api/todos
+            let all_res = http.call_exchange(http.TestReq.get("/api/todos"))
+            assert all_res.status == 200u16
+            assert std.text.from_utf8_slice(all_res.body.view_of())? == r#"[{"id":1,"title":"Alpha Updated","done":true},{"id":2,"title":"Beta Merged","done":true}]"#
+        }
+    }
+}
+
+test "crud API enforces DenyAllMutations with 403 problem+json" {
+    let router = todo_crud_router()?
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide {
+            appframe.sqlite.SqliteSession(store),
+            TodoReadAccess,
+            appframe.DenyAllMutations,
+            TodoCrudDispatch,
+        } {
+            let res = raw_http_call(
+                router,
+                "POST",
+                "/api/todos",
+                r#"[{"title":"Blocked"}]"#,
+            )?
+            assert res.status == 403u16
+            assert res.content_type == "application/problem+json"
+            let body = std.text.from_utf8_slice(res.body.as_bytes())?
+            assert body.contains("\"title\":\"Forbidden\"")
+            assert body.contains("\"status\":403")
+        }
+    }
+}
+
+test "crud API multiplexed WebSocket RPC insert and query round-trip" {
+    let router = todo_crud_router()?
+    let ws_state = appframe.ws.WsSessionState.new()
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide {
+            appframe.sqlite.SqliteSession(store),
+            TodoReadAccess,
+            appframe.AllowAllMutations,
+            TodoCrudDispatch,
+            NoCrudStreams,
+        } {
+            // Multiplexed WS RPC insert -> 201
+            let ins_frames = appframe.ws.handle_ws_text(
+                router,
+                appframe.ws.WsConfig.default(),
+                mut ws_state,
+                r#"{"kind":"request","id":"1","operationId":"todos.insert","body":[{"title":"From WS","done":true}]}"#,
+            )
+            assert ins_frames.len() == 1u64
+            assert ins_frames[0].contains("\"kind\":\"response\"")
+            assert ins_frames[0].contains("\"id\":\"1\"")
+            assert ins_frames[0].contains("\"status\":201")
+            assert ins_frames[0].contains("\"action\":\"Inserted\"")
+            assert ins_frames[0].contains("\"title\":\"From WS\"")
+
+            // Multiplexed WS RPC query -> 200 with inserted todo
+            let q_json = r#"{"select":["id","title","done"],"filters":{"title":"From WS"}}"#
+            let query_str = encode_q_param(q_json)
+            let q_frames = appframe.ws.handle_ws_text(
+                router,
+                appframe.ws.WsConfig.default(),
+                mut ws_state,
+                "{\"kind\":\"request\",\"id\":\"2\",\"operationId\":\"todos.query\",\"query\":\"${query_str}\"}",
+            )
+            assert q_frames.len() == 1u64
+            assert q_frames[0].contains("\"kind\":\"response\"")
+            assert q_frames[0].contains("\"id\":\"2\"")
+            assert q_frames[0].contains("\"status\":200")
+            assert q_frames[0].contains("\"body\":[{\"id\":1,\"title\":\"From WS\",\"done\":true}]")
+        }
+    }
+}

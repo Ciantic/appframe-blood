@@ -1,0 +1,386 @@
+namespace appframe
+
+@derive(Eq, Show, std.Json, appframe.Validate, appframe.Schema)
+priv struct CrudTestItemInput {
+    @appframe.Validate(trimmed_non_empty: true, min_len: 2)
+    pub title: str,
+}
+
+@derive(Eq, Show, std.Json, appframe.Schema)
+priv struct CrudTestItemPatch {
+    pub id: i64,
+    pub title: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json, appframe.Schema)
+priv struct CrudTestItemDelete {
+    pub id: i64,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "crud_items", permissions: "items:read")
+pub struct CrudTestItem {
+    @Model(primary_key: true, orderable: true, query_ops: "eq")
+    pub id: i64,
+    @Model(query_ops: "eq")
+    pub title: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "crud_default_perm")
+pub struct CrudTestDefaultPerm {
+    @Model(primary_key: true)
+    pub id: i64,
+}
+
+priv layer AllowAllQueryAuth: QueryAuthorizer {
+    fn scope() -> QueryScope { .Global }
+    fn allows(_scope: QueryScope, _permission: str) -> bool { true }
+}
+
+priv layer DenyAllQueryAuth: QueryAuthorizer {
+    fn scope() -> QueryScope { .Global }
+    fn allows(_scope: QueryScope, _permission: str) -> bool { false }
+}
+
+priv struct CrudFakeDbState {
+    priv dialect: Dialect,
+    priv query_rows: DbRowSet,
+    priv returning_rows: DbRowSet,
+    priv in_tx: bool = false,
+}
+
+priv linear struct CrudFakeDb {
+    priv state: std.sync.Shared<std.sync.Mutex<CrudFakeDbState>>,
+}
+
+priv fn new_crud_fake_db(move query_rows: DbRowSet, move returning_rows: DbRowSet) -> CrudFakeDb {
+    CrudFakeDb {
+        state: std.sync.Shared.new_mutex(CrudFakeDbState {
+            dialect: .Sqlite,
+            query_rows,
+            returning_rows,
+        }),
+    }
+}
+
+priv fn close_crud_fake_db(move db: CrudFakeDb) {
+    let CrudFakeDb { state } = move db
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer CrudFakeSession(db: CrudFakeDb): DbSession {
+    fn dialect() -> Dialect {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.dialect }
+    }
+    fn query(_sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.query_rows.clone() }
+    }
+    fn exec(_sql: str, _params: [SqlParam]) -> i64 fails { DbError } { 1i64 }
+    fn returning(_sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.returning_rows.clone() }
+    }
+    fn exec_script(_sql: str) -> () fails { DbError } { () }
+    fn in_transaction() -> bool {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.in_tx }
+    }
+    fn begin(_immediate: bool) -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.in_tx = true }
+    }
+    fn commit() -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.in_tx = false }
+    }
+    fn rollback() -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.in_tx = false }
+    }
+    fn savepoint(_name: str) -> () fails { DbError } { () }
+    fn release_savepoint(_name: str) -> () fails { DbError } { () }
+    fn rollback_to_savepoint(_name: str) -> () fails { DbError } { () }
+    fn introspect() -> LiveSchema fails { DbError } { LiveSchema {} }
+}
+
+test "query_error_to_api, authorization_error_to_api, and db_error_to_api cover all variants" {
+    // Query errors: malformed -> 400, auth/permission -> 403
+    let bad_q = query_error_to_api(QueryError { path: "q.limit", message: "limit exceeded" })
+    assert bad_q.status_code() == 400u16
+    assert bad_q.detail_text() == .Some("q.limit: limit exceeded")
+
+    let empty_path_q = query_error_to_api(QueryError { path: "", message: "bad json" })
+    assert empty_path_q.status_code() == 400u16
+    assert empty_path_q.detail_text() == .Some("bad json")
+
+    assert query_error_to_api(QueryError { path: "q", message: "Forbidden resource" }).status_code() == 403u16
+    assert query_error_to_api(QueryError { path: "q", message: "missing permission items:read" }).status_code() == 403u16
+    assert query_error_to_api(QueryError { path: "q", message: "unauthorized access" }).status_code() == 403u16
+    assert query_error_to_api(QueryError { path: "q", message: "not authorized for tenant" }).status_code() == 403u16
+    assert authorization_error_to_api(.Forbidden { permission: "items:read" }).status_code() == 403u16
+
+    // DbError.Query delegates to query_error_to_api
+    assert db_error_to_api(.Query { error: QueryError { path: "q", message: "unknown column" } }).status_code() == 400u16
+    assert db_error_to_api(.Query { error: QueryError { path: "q", message: "permission denied" } }).status_code() == 403u16
+
+    // Conflict variants -> 409
+    let c1 = db_error_to_api(.Conflict { index: 0u64, message: "stale write" })
+    assert c1.status_code() == 409u16
+    assert c1.detail_text() == .Some("stale write")
+    assert db_error_to_api(.Constraint { kind: .Unique, message: "dup" }).status_code() == 409u16
+    assert db_error_to_api(.Constraint { kind: .PrimaryKey, message: "dup pk" }).status_code() == 409u16
+    assert db_error_to_api(.Constraint { kind: .ForeignKey, message: "bad fk" }).status_code() == 409u16
+
+    // Constraint validation variants -> 422
+    assert db_error_to_api(.Constraint { kind: .NotNull, message: "null" }).status_code() == 422u16
+    assert db_error_to_api(.Constraint { kind: .Check, message: "check failed" }).status_code() == 422u16
+    assert db_error_to_api(.Constraint { kind: .Trigger, message: "trigger rejected" }).status_code() == 422u16
+    assert db_error_to_api(.Constraint { kind: .DataType, message: "wrong type" }).status_code() == 422u16
+
+    // Bind -> 400
+    let b = db_error_to_api(.Bind { index: 1u64, sql_type: "int", message: "bad bind" })
+    assert b.status_code() == 400u16
+    assert b.detail_text() == .Some("bad bind")
+
+    // Internal variants -> 500 without leaking internal messages
+    let internals: Vec<ApiError> = [
+        db_error_to_api(.Constraint { kind: .Other, message: "SECRET_OTHER" }),
+        db_error_to_api(.Driver { message: "SECRET_DRIVER" }),
+        db_error_to_api(.Decode { column: "pw", message: "SECRET_DECODE" }),
+        db_error_to_api(.Cardinality { path: "rel", message: "SECRET_CARD" }),
+        db_error_to_api(.Transaction { message: "SECRET_TX" }),
+        db_error_to_api(.DialectMismatch { expected: .Postgres, actual: .Sqlite }),
+    ]
+    for err in internals {
+        assert err.status_code() == 500u16
+        assert err.detail_text().is_none()
+        let json = err.problem_json()
+        assert !json.contains("SECRET_")
+        assert !json.contains("dialect mismatch")
+    }
+
+    // Check internal DialectMismatch message preserves dialect names internally
+    match db_error_to_api(.DialectMismatch { expected: .Postgres, actual: .Sqlite }) {
+        .Internal { message } => {
+            assert message.contains("Postgres")
+            assert message.contains("Sqlite")
+        },
+        _ => assert false,
+    }
+
+    // validation_errors_to_api
+    let verrs = ValidationErrors.from_vec([
+        ValidationError.for_field("[0].title", "min_length", "too short"),
+    ])
+    let ve = validation_errors_to_api(move verrs)
+    assert ve.status_code() == 422u16
+    assert ve.detail_text() == .Some("[0].title: too short")
+}
+
+test "crud_decode_batch and crud_decode_validated_batch enforce bounds and indexed paths" {
+    // Valid batch
+    let ok_batch: Vec<CrudTestItemInput> = [
+        CrudTestItemInput { title: "First" },
+        CrudTestItemInput { title: "Second" },
+    ]
+    let ok_req = ApiRequest.new(.Post, "/items").with_json_body(ok_batch)
+    let items = crud_decode_validated_batch<CrudTestItemInput>(ok_req)?
+    assert items.len() == 2u64
+    assert items[0].title == "First"
+    assert items[1].title == "Second"
+
+    // Empty batch -> 400
+    let empty_req = ApiRequest.new(.Post, "/items").with_body(std.bytes.of_str("[]"))
+    match try crud_decode_batch<CrudTestItemInput>(empty_req) {
+        .Err(.BadRequest { .. }) => {},
+        _ => assert false,
+    }
+
+    // Oversized batch -> 400
+    let over_batch: Vec<CrudTestItemInput> = [
+        CrudTestItemInput { title: "One" },
+        CrudTestItemInput { title: "Two" },
+    ]
+    let over_req = ApiRequest.new(.Post, "/items").with_json_body(over_batch)
+    match try crud_decode_batch<CrudTestItemInput>(over_req, 1u64) {
+        .Err(.BadRequest { detail }) => assert detail.contains("max size"),
+        _ => assert false,
+    }
+
+    // Invalid JSON -> 400
+    let bad_json = ApiRequest.new(.Post, "/items").with_body(std.bytes.of_str("{not an array"))
+    match try crud_decode_batch<CrudTestItemInput>(bad_json) {
+        .Err(.BadRequest { .. }) => {},
+        _ => assert false,
+    }
+
+    // Validation failure -> 422 with indexed field paths
+    let bad_batch: Vec<CrudTestItemInput> = [
+        CrudTestItemInput { title: "Valid Item" },
+        CrudTestItemInput { title: " " },
+    ]
+    let bad_val = ApiRequest.new(.Post, "/items").with_json_body(bad_batch)
+    match try crud_decode_validated_batch<CrudTestItemInput>(bad_val) {
+        .Err(.Validation { errors }) => {
+            assert !errors.is_empty()
+            let saw_indexed = false
+            for e in errors.errors {
+                if e.field == .Some("[1].title") {
+                    saw_indexed = true
+                }
+            }
+            assert saw_indexed
+        },
+        _ => assert false,
+    }
+}
+
+test "MutationOp permission verbs and AllowAllMutations vs DenyAllMutations" {
+    assert MutationOp.Insert.permission_verb() == "create"
+    assert MutationOp.Patch.permission_verb() == "update"
+    assert MutationOp.Merge.permission_verb() == "merge"
+    assert MutationOp.Delete.permission_verb() == "delete"
+
+    provide { AllowAllMutations } {
+        MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, 2u64)?
+        MutationAuthorizer.authorize_mutation("CrudTestItem", .Delete, 1u64)?
+    }
+
+    provide { DenyAllMutations } {
+        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, 1u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Patch, 3u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "crud_query, crud_query_public, crud_execute_mutation, and authorized mutation" {
+    let graph = QueryGraph.new().add<CrudTestItem.Column>()
+    let q_rows = DbRowSet.new(
+        ["id", "title"],
+        [[DbValue.Int { value: 1i64 }, DbValue.Text { value: "Alpha" }]],
+    )
+    let m_rows = DbRowSet.new(
+        ["id", "title"],
+        [[DbValue.Int { value: 2i64 }, DbValue.Text { value: "Beta" }]],
+    )
+    let db = new_crud_fake_db(move q_rows, move m_rows)
+    defer close_crud_fake_db(move db)
+
+    provide { CrudFakeSession(db), AllowAllQueryAuth, AllowAllMutations } {
+        let req = ApiRequest.new(.Get, "/items").with_query("q=%7B%22filters%22%3A%7B%22id%22%3A1%7D%7D")
+        let res = crud_query<CrudTestItem.Column>(req, graph)?
+        assert res.status == 200u16
+        assert res.header("content-type") == .Some("application/json")
+        let body = res.body_text()?
+        assert body.contains("\"title\":\"Alpha\"")
+
+        let pub_req = ApiRequest.new(.Get, "/items")
+        let pub_res = crud_query_public<CrudTestItem.Column>(pub_req, graph)?
+        assert pub_res.status == 200u16
+        assert pub_res.body_text()?.contains("\"id\":1")
+
+        let ins = CrudTestItem.insert([CrudTestItem.Insert { id: 2i64, title: "Beta" }])
+        let mut_res = crud_execute_authorized_mutation("CrudTestItem", .Insert, 1u64, ins, 201u16)?
+        assert mut_res.status == 201u16
+        assert mut_res.header("content-type") == .Some("application/json")
+        let mut_body = mut_res.body_text()?
+        assert mut_body.contains("\"action\":\"Inserted\"")
+        assert mut_body.contains("\"title\":\"Beta\"")
+    }
+
+    provide { CrudFakeSession(db), DenyAllQueryAuth, DenyAllMutations } {
+        let req = ApiRequest.new(.Get, "/items")
+        match try crud_query<CrudTestItem.Column>(req, graph) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        let ins = CrudTestItem.insert([CrudTestItem.Insert { id: 2i64, title: "Beta" }])
+        match try crud_execute_authorized_mutation("CrudTestItem", .Insert, 1u64, ins, 201u16) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "add_crud_routes registers all 5 HTTP routes with full metadata" {
+    let graph = QueryGraph.new().add<CrudTestItem.Column>().add<CrudTestDefaultPerm.Column>()
+    let ids = CrudRouteIds {
+        query: 10u32,
+        insert: 11u32,
+        patch: 12u32,
+        merge: 13u32,
+        delete: 14u32,
+    }
+    let router = add_crud_routes<CrudTestItemInput, CrudTestItemPatch, CrudTestItemDelete>(
+        ApiRouter.new(),
+        "/items",
+        ids,
+        graph,
+        "CrudTestItem",
+        "items",
+        true,
+    )?
+
+    assert router.routes.len() == 5u64
+
+    // GET /items -> items.query
+    let .Some(q_route) = router.find_by_id(10u32) else { assert false; return }
+    assert q_route.kind == .Http { method: .Get }
+    assert q_route.path == "/items"
+    assert q_route.meta.operation_id == .Some("items.query")
+    assert q_route.meta.require_auth
+    assert q_route.meta.batchable
+    assert !q_route.meta.transactional
+    assert q_route.meta.permissions == ["items:read"]
+    assert q_route.meta.query_route.is_some()
+    match q_route.meta.query_route {
+        .Some(spec) => assert spec.root_entity == "CrudTestItem",
+        .None => assert false,
+    }
+
+    // POST /items -> items.insert
+    let .Some(i_route) = router.find_by_id(11u32) else { assert false; return }
+    assert i_route.kind == .Http { method: .Post }
+    assert i_route.meta.operation_id == .Some("items.insert")
+    assert i_route.meta.require_auth
+    assert i_route.meta.transactional
+    assert i_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
+    assert i_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
+
+    // PATCH /items -> items.patch
+    let .Some(p_route) = router.find_by_id(12u32) else { assert false; return }
+    assert p_route.kind == .Http { method: .Patch }
+    assert p_route.meta.operation_id == .Some("items.patch")
+    assert p_route.meta.require_auth
+    assert p_route.meta.transactional
+    assert p_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemPatch>()))
+    assert p_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
+
+    // PUT /items -> items.merge
+    let .Some(m_route) = router.find_by_id(13u32) else { assert false; return }
+    assert m_route.kind == .Http { method: .Put }
+    assert m_route.meta.operation_id == .Some("items.merge")
+    assert m_route.meta.require_auth
+    assert m_route.meta.transactional
+    assert m_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
+    assert m_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
+
+    // DELETE /items -> items.delete
+    let .Some(d_route) = router.find_by_id(14u32) else { assert false; return }
+    assert d_route.kind == .Http { method: .Delete }
+    assert d_route.meta.operation_id == .Some("items.delete")
+    assert d_route.meta.require_auth
+    assert d_route.meta.transactional
+    assert d_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemDelete>()))
+    assert d_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
+
+    // Default read permission when model declares no explicit permissions
+    let def_meta = crud_query_meta(graph, "CrudTestDefaultPerm", "def.query", true)?
+    assert def_meta.permissions == ["crud_default_perm:read"]
+
+    // Public route sets require_auth = false
+    let pub_meta = crud_query_meta(graph, "CrudTestItem", "items.public_query", false)?
+    assert !pub_meta.require_auth
+    assert pub_meta.permissions.is_empty()
+}

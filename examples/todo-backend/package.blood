@@ -8,5 +8,7 @@ Package {
         Dep { name: "ws_api", source: .Path { path: "../../ws_api" } }
         Dep { name: "appframe", source: .Path { path: "../../appframe" } }
         Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "appframe.http", source: .Path { path: "../../appframe_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "appframe.ws", source: .Path { path: "../../appframe_ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

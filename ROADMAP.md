@@ -64,14 +64,14 @@ Separate routing, middleware, authentication, and error envelopes from transport
 
 ---
 
-## Phase 4: DB ↔ API CRUD Bridge (`appframe/crud/`)
+## Phase 4: DB ↔ API CRUD Bridge (`appframe/crud/`) *(Done)*
 
 Eliminate handwritten CRUD boilerplate in services and examples.
 
-- [ ] Generic `query_route`, `insert_route`, `patch_route`, `merge_route`, `delete_route` builders
-- [ ] Per-operation authorizers (`QueryAuthorizer`, `InsertAuthorizer`, `PatchAuthorizer`, `MergeAuthorizer`, `DeleteAuthorizer`)
-- [ ] Standard `DbError` / `ValidationErrors` → `ApiError` conversions
-- [ ] Refactor `examples/todo-backend` and `examples/invoice-service` to use `api` + `crud` routes
+- [x] Generic `crud_query` / `crud_query_public` / `crud_decode_batch` / `crud_decode_validated_batch` / `crud_execute_mutation` / `crud_execute_authorized_mutation` and `add_crud_routes` builders
+- [x] Per-operation write authorization (`MutationOp`, `MutationAuthorizer`, `AllowAllMutations`, `DenyAllMutations`) alongside `QueryAuthorizer`
+- [x] Standard `DbError` / `QueryError` / `AuthorizationError` / `ValidationErrors` → `ApiError` conversions (`appframe/crud/errors.blood`)
+- [x] Wired live end-to-end CRUD HTTP + WebSocket RPC surface in `examples/todo-backend/crud_api.blood` with full SQLite test suite
 
 ---
 

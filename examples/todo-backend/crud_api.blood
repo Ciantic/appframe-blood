@@ -1,0 +1,129 @@
+namespace example_web_server
+
+pub const TODO_CRUD_ROUTE_QUERY: u32 = 100u32
+pub const TODO_CRUD_ROUTE_INSERT: u32 = 101u32
+pub const TODO_CRUD_ROUTE_PATCH: u32 = 102u32
+pub const TODO_CRUD_ROUTE_MERGE: u32 = 103u32
+pub const TODO_CRUD_ROUTE_DELETE: u32 = 104u32
+
+pub fn todo_crud_route_ids() -> appframe.CrudRouteIds {
+    appframe.CrudRouteIds {
+        query: TODO_CRUD_ROUTE_QUERY,
+        insert: TODO_CRUD_ROUTE_INSERT,
+        patch: TODO_CRUD_ROUTE_PATCH,
+        merge: TODO_CRUD_ROUTE_MERGE,
+        delete: TODO_CRUD_ROUTE_DELETE,
+    }
+}
+
+@derive(std.Json, Eq, Show, appframe.Schema, appframe.Validate)
+pub struct TodoInsertInput {
+    pub id: Option<i64> = .None,
+    @appframe.Validate(trimmed_non_empty: true, max_len: 200)
+    @appframe.Schema(min_len: 1, max_len: 200)
+    pub title: str,
+    pub done: Option<bool> = .None,
+}
+
+pub fn TodoInsertInput.to_insert(input: TodoInsertInput) -> Todo.Insert {
+    Todo.Insert {
+        id: input.id,
+        title: input.title.clone(),
+        done: input.done,
+    }
+}
+
+@derive(std.Json, Eq, Show, appframe.Schema, appframe.Validate)
+pub struct TodoPatchInput {
+    pub id: i64,
+    @appframe.Validate(trimmed_non_empty: true, max_len: 200)
+    @appframe.Schema(min_len: 1, max_len: 200)
+    pub title: Option<str> = .None,
+    pub done: Option<bool> = .None,
+}
+
+pub fn TodoPatchInput.to_patch(input: TodoPatchInput) -> Todo.Patch {
+    let title: std.FieldPatch<str> = match input.title {
+        .Some(v) => .Set { value: v.clone() },
+        .None => .Unchanged,
+    }
+    let done: std.FieldPatch<bool> = match input.done {
+        .Some(v) => .Set { value: v },
+        .None => .Unchanged,
+    }
+    Todo.Patch {
+        id: input.id,
+        title,
+        done,
+    }
+}
+
+@derive(std.Json, Eq, Show, appframe.Schema, appframe.Validate)
+pub struct TodoDeleteInput {
+    pub id: i64,
+}
+
+pub fn TodoDeleteInput.to_delete(input: TodoDeleteInput) -> Todo.Delete {
+    Todo.Delete { id: input.id }
+}
+
+pub fn todo_crud_graph() -> appframe.QueryGraph {
+    appframe.QueryGraph.new().add<Todo.Column>()
+}
+
+pub fn todo_crud_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    appframe.add_crud_routes<TodoInsertInput, TodoPatchInput, TodoDeleteInput>(
+        appframe.ApiRouter.new(),
+        "/api/todos",
+        todo_crud_route_ids(),
+        todo_crud_graph(),
+        "Todo",
+        "todos",
+        true,
+    )?
+}
+
+pub layer TodoCrudDispatch: appframe.ApiDispatch needs { appframe.DbSession, appframe.QueryAuthorizer, appframe.MutationAuthorizer } {
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == TODO_CRUD_ROUTE_QUERY {
+            return appframe.crud_query<Todo.Column>(req, todo_crud_graph())?
+        }
+        if route_id == TODO_CRUD_ROUTE_INSERT {
+            let inputs = appframe.crud_decode_validated_batch<TodoInsertInput>(req)?
+            let inserts: Vec<Todo.Insert> = []
+            for item in inputs {
+                inserts.push(item.to_insert())
+            }
+            let count = inserts.len()
+            return appframe.crud_execute_authorized_mutation("Todo", .Insert, count, Todo.insert(inserts), 201u16)?
+        }
+        if route_id == TODO_CRUD_ROUTE_PATCH {
+            let inputs = appframe.crud_decode_validated_batch<TodoPatchInput>(req)?
+            let patches: Vec<Todo.Patch> = []
+            for item in inputs {
+                patches.push(item.to_patch())
+            }
+            let count = patches.len()
+            return appframe.crud_execute_authorized_mutation("Todo", .Patch, count, Todo.patch(patches), 200u16)?
+        }
+        if route_id == TODO_CRUD_ROUTE_MERGE {
+            let inputs = appframe.crud_decode_validated_batch<TodoInsertInput>(req)?
+            let merges: Vec<Todo.Insert> = []
+            for item in inputs {
+                merges.push(item.to_insert())
+            }
+            let count = merges.len()
+            return appframe.crud_execute_authorized_mutation("Todo", .Merge, count, Todo.merge(merges), 200u16)?
+        }
+        if route_id == TODO_CRUD_ROUTE_DELETE {
+            let inputs = appframe.crud_decode_batch<TodoDeleteInput>(req)?
+            let deletes: Vec<Todo.Delete> = []
+            for item in inputs {
+                deletes.push(item.to_delete())
+            }
+            let count = deletes.len()
+            return appframe.crud_execute_authorized_mutation("Todo", .Delete, count, Todo.delete(deletes), 200u16)?
+        }
+        fail appframe.ApiError.NotFound
+    }
+}

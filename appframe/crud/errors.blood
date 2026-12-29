@@ -1,0 +1,57 @@
+namespace appframe
+
+priv fn format_query_error(err: QueryError) -> str {
+    if err.path.is_empty() {
+        err.message.clone()
+    } else {
+        "${err.path}: ${err.message}"
+    }
+}
+
+priv fn is_auth_query_message(message: str) -> bool {
+    let lower = ascii_lower(message)
+    lower.contains("forbidden")
+        || lower.contains("permission")
+        || lower.contains("unauthorized")
+        || lower.contains("not authorized")
+}
+
+/// Maps a `QueryError` to `ApiError.Forbidden` for authorization messages or `ApiError.BadRequest` otherwise.
+pub fn query_error_to_api(err: QueryError) -> ApiError {
+    if is_auth_query_message(err.message) {
+        .Forbidden
+    } else {
+        ApiError.bad_request(format_query_error(err))
+    }
+}
+
+/// Maps a `QueryGraph.authorize` `AuthorizationError` to `ApiError.Forbidden`.
+pub fn authorization_error_to_api(_err: AuthorizationError) -> ApiError {
+    .Forbidden
+}
+
+/// Maps a dialect-independent `DbError` to a transport-agnostic `ApiError`.
+pub fn db_error_to_api(err: DbError) -> ApiError {
+    match err {
+        .Query { error } => query_error_to_api(error),
+        .Conflict { message, .. } => ApiError.conflict(message),
+        .Constraint { kind, message } => match kind {
+            .Unique | .PrimaryKey | .ForeignKey => ApiError.conflict(message),
+            .NotNull | .Check | .Trigger | .DataType => ApiError.unprocessable(message),
+            .Other => ApiError.internal(message),
+        },
+        .Bind { message, .. } => ApiError.bad_request(message),
+        .Driver { message }
+        | .Decode { message, .. }
+        | .Cardinality { message, .. }
+        | .Transaction { message } => ApiError.internal(message),
+        .DialectMismatch { expected, actual } => {
+            ApiError.internal("dialect mismatch: expected ${expected}, got ${actual}")
+        },
+    }
+}
+
+/// Maps accumulated `ValidationErrors` to `ApiError.Validation`.
+pub fn validation_errors_to_api(move errors: ValidationErrors) -> ApiError {
+    ApiError.validation(move errors)
+}
