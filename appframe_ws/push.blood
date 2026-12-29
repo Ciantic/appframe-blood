@@ -1,0 +1,383 @@
+namespace appframe.ws
+
+priv linear struct ActivePushSub {
+    pub id: str,
+    pub cancel: std.tasks.CancelSource,
+}
+
+priv linear struct PushTaskStart {
+    pub route_id: u32,
+    pub sub_id: str,
+    pub req: appframe.ApiRequest,
+    pub cancel: std.tasks.CancelSource,
+}
+
+/// Runs a single server-push stream subscription in a `scope`:
+/// forwards every `StreamEvent` from `ApiPushStreamDispatch.run_stream` to `out_sink`
+/// as `ServerFrame.Event`, and emits `ServerFrame.StreamEnd` (or `ServerFrame.StreamError`)
+/// when the producer finishes.
+priv fn run_single_push_stream(
+    route_id: u32,
+    sub_id: str,
+    req: appframe.ApiRequest,
+    out_sink: std.sync.Sink<ServerFrame>,
+    cancel: std.tasks.CancelSource,
+) needs { appframe.ApiPushStreamDispatch, std.tasks.Tasks } {
+    let ev_ch: std.sync.Channel<appframe.StreamEvent> = std.sync.Channel.new(32u64)
+    let err_box: std.sync.Mutex<Option<appframe.ApiError>> = std.sync.Mutex.new(.None)
+
+    scope {
+        let producer = fork {
+            let ev_sink: std.sync.Sink<appframe.StreamEvent> = ev_ch.sink()
+            defer std.sync.Sink.release(move ev_sink)
+            let prod_cancel = cancel.share()
+            defer std.tasks.CancelSource.close(move prod_cancel)
+            try {
+                appframe.ApiPushStreamDispatch.run_stream(route_id, req, ev_sink, prod_cancel)?
+            } catch {
+                err => {
+                    err_box.with { mut slot =>
+                        slot = .Some(err)
+                    }
+                },
+            }
+        }
+
+        loop {
+            match try ev_ch.recv() {
+                .Ok(ev) => {
+                    let data = stream_event_to_json(ev)
+                    let _ = out_sink.send(.Event { id: sub_id.clone(), data })
+                },
+                .Err(_) => break,
+            }
+        }
+
+        let _ = std.tasks.Task.join_ok(move producer)
+    }
+
+    std.sync.Channel.release(move ev_ch)
+    let stream_err: Option<appframe.ApiError> = std.sync.Mutex.into_inner(move err_box)
+    match stream_err {
+        .Some(err) => {
+            let _ = out_sink.send(api_error_to_ws_frame(.Some(sub_id.clone()), true, err))
+        },
+        .None => {
+            let _ = out_sink.send(.StreamEnd { id: sub_id.clone() })
+        },
+    }
+}
+
+priv fn cancel_push_sub_by_id(mut active: Vec<ActivePushSub>, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < active.len() {
+        if active[i].id == id {
+            match try active.swap_remove(i) {
+                .Ok(removed) => {
+                    let ActivePushSub { id: _, cancel } = move removed
+                    cancel.cancel()
+                    std.tasks.CancelSource.close(move cancel)
+                    return true
+                },
+                .Err(_) => return false,
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cancel_all_push_subs(move active: Vec<ActivePushSub>) {
+    for sub in move active {
+        let ActivePushSub { id: _, cancel } = move sub
+        cancel.cancel()
+        std.tasks.CancelSource.close(move cancel)
+    }
+}
+
+priv fn dispatch_non_push_frame(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    mut state: WsSessionState,
+    move frame: ClientFrame,
+    out_sink: std.sync.Sink<ServerFrame>,
+) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch } {
+    let frames = handle_client_frame(router, config, mut state, move frame)
+    for f in move frames {
+        let _ = out_sink.send(move f)
+    }
+}
+
+/// Runs a multiplexed WebSocket session with true async server-push streams over channels.
+///
+/// - `in_ch` delivers decoded client JSON frame strings; closing `in_ch` cancels all active
+///   push streams and waits for producer tasks to exit cleanly.
+/// - `out_ch` receives all `ServerFrame`s (RPC responses, `Subscribed`, async `Event`s,
+///   `StreamEnd`, `StreamError`, `Pong`, `Error`).
+/// - `.ServerPush` streams are forked concurrently via `ApiPushStreamDispatch`;
+///   `.Bidirectional` streams continue to use `ApiStreamDispatch`.
+pub fn run_push_ws_session(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    headers: [appframe.ApiHeader],
+    in_ch: std.sync.Channel<str>,
+    out_ch: std.sync.Channel<ServerFrame>,
+) needs {
+    appframe.ApiDispatch,
+    appframe.ApiStreamDispatch,
+    appframe.ApiPushStreamDispatch,
+    std.tasks.Tasks,
+} {
+    let out_sink: std.sync.Sink<ServerFrame> = out_ch.sink()
+    defer std.sync.Sink.release(move out_sink)
+
+    let hdrs: Vec<appframe.ApiHeader> = Vec.with_capacity(headers.len())
+    for h in headers {
+        hdrs.push(appframe.ApiHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let state = WsSessionState.new(move hdrs)
+    let active_push: Vec<ActivePushSub> = []
+    let start_ch: std.sync.Channel<PushTaskStart> = std.sync.Channel.new(32u64)
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+
+        loop {
+            let raw: str = match try in_ch.recv() {
+                .Ok(t) => move t,
+                .Err(_) => break,
+            }
+            let frame: ClientFrame = match parse_client_frame(raw) {
+                .Ok(f) => move f,
+                .Err(err_frame) => {
+                    let _ = out_sink.send(move err_frame)
+                    continue
+                },
+            }
+
+            match move frame {
+                .Subscribe { id, operation_id, params, query, body } => {
+                    let .Some(entry) = router.find_operation(operation_id) else {
+                        let _ = out_sink.send(api_error_to_ws_frame(.Some(id), true, .NotFound))
+                        continue
+                    }
+                    if entry.kind != .Stream {
+                        let _ = out_sink.send(api_error_to_ws_frame(
+                            .Some(id),
+                            true,
+                            appframe.ApiError.bad_request("operation '${operation_id}' is not a stream route"),
+                        ))
+                        continue
+                    }
+                    if is_bidirectional_stream(entry.meta) {
+                        dispatch_non_push_frame(
+                            router,
+                            config,
+                            mut state,
+                            .Subscribe { id, operation_id, params, query, body },
+                            out_sink,
+                        )
+                        continue
+                    }
+                    // Async server-push stream: cancel any prior subscription with the same ID.
+                    let _ = cancel_push_sub_by_id(mut active_push, id)
+                    let req = build_api_request(.Get, entry.path, move params, query, state.headers.view_of(), body)
+                    let route_id = entry.id
+                    let _ = out_sink.send(.Subscribed { id: id.clone() })
+                    let cs = std.tasks.CancelSource.new()
+                    let task_cs = cs.share()
+                    let sub_id = id.clone()
+                    active_push.push(ActivePushSub { id, cancel: move cs })
+                    match start_ch.send(PushTaskStart {
+                        route_id,
+                        sub_id: move sub_id,
+                        req: move req,
+                        cancel: move task_cs,
+                    }) {
+                        .Ok(()) => (),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => {
+                            let PushTaskStart { route_id: _, sub_id: _, req: _, cancel } = move item
+                            std.tasks.CancelSource.close(move cancel)
+                        },
+                    }
+                    let t = fork {
+                        let task_sink = out_ch.sink()
+                        defer std.sync.Sink.release(move task_sink)
+                        match try start_ch.recv() {
+                            .Ok(start) => {
+                                let PushTaskStart { route_id: s_rid, sub_id: s_id, req: s_req, cancel: c } = move start
+                                defer std.tasks.CancelSource.close(move c)
+                                run_single_push_stream(s_rid, s_id, s_req, task_sink, c)
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                    tasks.push(move t)
+                },
+                .Unsubscribe { id } => {
+                    let unsub_id = id.clone()
+                    if !cancel_push_sub_by_id(mut active_push, id) {
+                        let frames = handle_unsubscribe(mut state, move unsub_id)
+                        for f in move frames {
+                            let _ = out_sink.send(move f)
+                        }
+                    }
+                },
+                other => {
+                    dispatch_non_push_frame(router, config, mut state, move other, out_sink)
+                },
+            }
+        }
+
+        cancel_all_push_subs(move active_push)
+        for t in move tasks {
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    std.sync.Channel.close_drain(move start_ch) { move item =>
+        let PushTaskStart { route_id: _, sub_id: _, req: _, cancel } = move item
+        std.tasks.CancelSource.close(move cancel)
+    }
+}
+
+priv fn drain_outbound_frames(
+    move d: http.Duplex,
+    out_ch: std.sync.Channel<ServerFrame>,
+) -> (http.Duplex, bool) needs { std.sys.Net } {
+    loop {
+        match out_ch.try_recv() {
+            .Ok(frame) => {
+                let encoded = encode_server_frame(frame)
+                let ws_out = http.ws_encode_frame(
+                    true,
+                    http.WS_OPCODE_TEXT,
+                    std.bytes.of_str(encoded).view_of(),
+                    .None,
+                )
+                let (nd, ok) = duplex_write_all(move d, ws_out.view_of())
+                d = move nd
+                if !ok {
+                    return (move d, false)
+                }
+            },
+            .Err(.Empty) => return (move d, true),
+            .Err(.Closed) => return (move d, false),
+        }
+    }
+}
+
+/// Runs a live WebSocket connection over `http.DetachedConn` with concurrent async server-push
+/// streams (`ApiPushStreamDispatch`), RPC (`ApiDispatch`), and bidirectional streams (`ApiStreamDispatch`).
+pub fn run_ws_connection_push(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    headers: [appframe.ApiHeader],
+    move detached: http.DetachedConn,
+) needs {
+    appframe.ApiDispatch,
+    appframe.ApiStreamDispatch,
+    appframe.ApiPushStreamDispatch,
+    std.tasks.Tasks,
+    std.sys.Net,
+} {
+    let in_ch: std.sync.Channel<str> = std.sync.Channel.new(64u64)
+    let in_sink: std.sync.Sink<str> = in_ch.sink()
+    let out_ch: std.sync.Channel<ServerFrame> = std.sync.Channel.new(64u64)
+
+    scope {
+        let session = fork {
+            run_push_ws_session(router, config, headers, in_ch, out_ch)
+        }
+
+        let d: http.Duplex = http.Duplex.from_detached(move detached)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let buffered = d.buffered_view()
+        if buffered.len() > 0u64 {
+            rx.push_bytes(buffered)
+        }
+
+        let open: bool = true
+
+        while open {
+            let (nd, ok) = drain_outbound_frames(move d, out_ch)
+            d = move nd
+            if !ok {
+                open = false
+                break
+            }
+
+            if rx.is_empty() {
+                let (nd2, flow) = http.Duplex.read(move d, mut rx, 4096u64)
+                d = move nd2
+                match flow {
+                    http.DuplexFlow.Moved { n } => {
+                        if n == 0u64 { open = false }
+                    },
+                    http.DuplexFlow.Blocked => {
+                        let _ = try std.tasks.sleep(std.time.millis(5))
+                    },
+                    http.DuplexFlow.Ended => { open = false },
+                    http.DuplexFlow.Failed { error: _ } => { open = false },
+                }
+            }
+
+            while open {
+                match http.ws_decode_frame(rx.view_of(), config.max_payload) {
+                    http.WsDecoded.Incomplete => break,
+                    http.WsDecoded.TooLarge { len: _, max: _ } => {
+                        let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8], .None)
+                        let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                        d = move nd2
+                        open = false
+                    },
+                    http.WsDecoded.Malformed => {
+                        let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8], .None)
+                        let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                        d = move nd2
+                        open = false
+                    },
+                    http.WsDecoded.Frame { frame, consumed } => {
+                        let rem = rx.len() - consumed
+                        let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+                        if rem > 0u64 {
+                            next_rx.push_bytes(rx.view_of()[consumed..rx.len()])
+                        }
+                        rx = move next_rx
+                        if frame.opcode == http.WS_OPCODE_CLOSE {
+                            let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                            let (nd2, _) = duplex_write_all(move d, reply.view_of())
+                            d = move nd2
+                            open = false
+                        } else if frame.opcode == http.WS_OPCODE_PING {
+                            let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                            let (nd2, ok2) = duplex_write_all(move d, pong.view_of())
+                            d = move nd2
+                            if !ok2 { open = false }
+                        } else if frame.opcode == http.WS_OPCODE_TEXT {
+                            let text: str = try {
+                                std.bytes.to_str(frame.payload.view_of())?
+                            } catch {
+                                _ => {
+                                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xefu8], .None)
+                                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                                    d = move nd2
+                                    open = false
+                                    continue
+                                },
+                            }
+                            let _ = in_sink.send(move text)
+                        }
+                    },
+                }
+            }
+        }
+
+        std.sync.Sink.release(move in_sink)
+        let _ = std.tasks.Task.join_ok(move session)
+        let (nd3, _) = drain_outbound_frames(move d, out_ch)
+        http.Duplex.close(move nd3)
+    }
+
+    std.sync.Channel.release(move in_ch)
+    std.sync.Channel.release(move out_ch)
+}

@@ -19,9 +19,28 @@ pub service ApiStreamDispatch {
     ) -> Vec<StreamEvent> fails { ApiError }
 }
 
+/// Async server-push stream dispatcher (`shareable` so `appframe_ws` can run each
+/// subscription concurrently in a forked task).
+///
+/// Implementations push `StreamEvent`s into `sink` until the stream finishes or
+/// `cancel.is_cancelled()` becomes true. Returning normally emits `StreamEnd`;
+/// failing with `ApiError` emits `StreamError`.
+pub shareable service ApiPushStreamDispatch {
+    fn run_stream(
+        route_id: u32,
+        req: ApiRequest,
+        sink: std.sync.Sink<StreamEvent>,
+        cancel: std.tasks.CancelSource,
+    ) fails { ApiError }
+}
+
 /// Matches `req` against `router`, populates `req.params`, and dispatches via `ApiDispatch`.
+/// Returns `405 Method Not Allowed` when the path exists for a different HTTP method.
 pub fn dispatch_http(router: ApiRouter, move req: ApiRequest) -> ApiResponse needs { ApiDispatch } {
     let .Some(matched) = router.match_http(req.method, req.path) else {
+        if router.has_http_path(req.path) {
+            return ApiResponse.problem(.MethodNotAllowed)
+        }
         return ApiResponse.problem(.NotFound)
     }
     let routed = ApiRequest {
@@ -46,6 +65,9 @@ pub fn dispatch_http_with_auth(
     move req: ApiRequest,
 ) -> ApiResponse needs { ApiDispatch, ApiAuthenticator } {
     let .Some(matched) = router.match_http(req.method, req.path) else {
+        if router.has_http_path(req.path) {
+            return ApiResponse.problem(.MethodNotAllowed)
+        }
         return ApiResponse.problem(.NotFound)
     }
     let routed = ApiRequest {

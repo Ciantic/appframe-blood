@@ -1,0 +1,232 @@
+namespace appframe
+
+/// Pure transaction control effect for multi-request transactional HTTP batches.
+/// Bridged to `DbSession` in `appframe/crud/transaction.blood` (`DbSessionTransaction`)
+/// so `appframe/api` remains decoupled from `appframe/db`.
+pub service ApiTransaction {
+    fn begin(slot: str) fails { ApiError }
+    fn commit() fails { ApiError }
+    fn rollback()
+}
+
+/// One sub-request inside a JSON batch envelope (`POST /api/batch`).
+@derive(Eq, Show, std.Json)
+pub struct BatchSubRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str = "",
+    pub body: Option<std.json.Value> = .None,
+}
+
+/// One sub-response inside a JSON batch response.
+@derive(Eq, Show, std.Json)
+pub struct BatchSubResponse {
+    pub status: u16,
+    @std.Json(omit_empty)
+    pub body: Option<std.json.Value> = .None,
+}
+
+/// Request payload for executing a batch of API requests, optionally in one transaction.
+@derive(Eq, Show, std.Json)
+pub struct BatchEnvelope {
+    pub transactional: bool = false,
+    pub requests: Vec<BatchSubRequest>,
+}
+
+/// Response payload returned by `dispatch_batch_request`.
+@derive(Eq, Show, std.Json)
+pub struct BatchResult {
+    pub responses: Vec<BatchSubResponse>,
+}
+
+priv fn parse_response_json_body(res: ApiResponse) -> Option<std.json.Value> {
+    if res.body.is_empty() {
+        return .None
+    }
+    match try std.json.Value.parse_bytes(res.body.view_of()) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .Some(.Str { value: std.text.from_utf8_lossy(res.body.view_of()) }),
+    }
+}
+
+priv fn sub_request_to_api(sub: BatchSubRequest, base_headers: [ApiHeader]) -> ApiRequest fails { ApiError } {
+    let .Some(method) = ApiMethod.from_str(sub.method) else {
+        fail ApiError.bad_request("unsupported HTTP method in batch: ${sub.method}")
+    }
+    let headers: Vec<ApiHeader> = Vec.with_capacity(base_headers.len() + 1u64)
+    let has_ct: bool = false
+    for h in base_headers {
+        if h.name.eq_ignore_ascii_case("content-type") {
+            has_ct = true
+        }
+        headers.push(ApiHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let body_bytes: Vec<u8> = match sub.body {
+        .Some(v) => {
+            if !has_ct {
+                headers.push(ApiHeader { name: "content-type", value: "application/json" })
+            }
+            std.bytes.of_str(v.encode())
+        },
+        .None => [],
+    }
+    ApiRequest {
+        method,
+        path: sub.path.clone(),
+        params: Map.new(),
+        query: sub.query.clone(),
+        headers,
+        body: body_bytes,
+    }
+}
+
+/// Executes a non-transactional batch of requests against `router`.
+/// Rejects routes marked `batchable == false`.
+pub fn call_batch(
+    router: ApiRouter,
+    move requests: Vec<ApiRequest>,
+) -> Vec<ApiResponse> needs { ApiDispatch } fails { ApiError } {
+    if requests.is_empty() {
+        fail ApiError.bad_request("empty batch")
+    }
+    let resolved: Vec<(u32, ApiRequest)> = Vec.with_capacity(requests.len())
+    for req in move requests {
+        let .Some(matched) = router.match_http(req.method, req.path) else {
+            if router.has_http_path(req.path) {
+                fail ApiError.MethodNotAllowed
+            }
+            fail ApiError.NotFound
+        }
+        if !matched.meta.batchable {
+            fail ApiError.bad_request("route cannot participate in a batch")
+        }
+        let routed = ApiRequest {
+            method: req.method,
+            path: move req.path,
+            params: move matched.params,
+            query: move req.query,
+            headers: move req.headers,
+            body: move req.body,
+        }
+        resolved.push((matched.id, move routed))
+    }
+    let out: Vec<ApiResponse> = Vec.with_capacity(resolved.len())
+    for item in move resolved {
+        let (route_id, routed_req) = move item
+        let res = try {
+            ApiDispatch.handle(route_id, routed_req)?
+        } catch {
+            err => ApiResponse.problem(err),
+        }
+        out.push(move res)
+    }
+    out
+}
+
+/// Executes a batch of requests inside a single database transaction via `ApiTransaction`.
+/// Mirrors Rust `CompiledRouter::call_transaction`:
+/// - rejects empty batches
+/// - requires every route to be `batchable && transactional` with non-empty `database_slots`
+/// - rejects batches spanning multiple database slots
+/// - rolls back if any handler fails or returns a non-2xx status
+pub fn call_transaction(
+    router: ApiRouter,
+    move requests: Vec<ApiRequest>,
+) -> Vec<ApiResponse> needs { ApiDispatch, ApiTransaction } fails { ApiError } {
+    if requests.is_empty() {
+        fail ApiError.bad_request("empty transaction")
+    }
+    let chosen_slot: Option<str> = .None
+    let resolved: Vec<(u32, ApiRequest)> = Vec.with_capacity(requests.len())
+    for req in move requests {
+        let .Some(matched) = router.match_http(req.method, req.path) else {
+            if router.has_http_path(req.path) {
+                fail ApiError.MethodNotAllowed
+            }
+            fail ApiError.NotFound
+        }
+        if !matched.meta.batchable || !matched.meta.transactional || matched.meta.database_slots.is_empty() {
+            fail ApiError.bad_request("route cannot participate in a transaction")
+        }
+        for slot in matched.meta.database_slots {
+            match chosen_slot {
+                .None => { chosen_slot = .Some(slot.clone()) },
+                .Some(prev) => {
+                    if prev != slot {
+                        fail ApiError.bad_request("transaction spans multiple database slots")
+                    }
+                },
+            }
+        }
+        let routed = ApiRequest {
+            method: req.method,
+            path: move req.path,
+            params: move matched.params,
+            query: move req.query,
+            headers: move req.headers,
+            body: move req.body,
+        }
+        resolved.push((matched.id, move routed))
+    }
+    let .Some(slot) = chosen_slot else {
+        fail ApiError.bad_request("empty transaction")
+    }
+
+    ApiTransaction.begin(slot)?
+    let out: Vec<ApiResponse> = Vec.with_capacity(resolved.len())
+    for item in move resolved {
+        let (route_id, routed_req) = move item
+        let res = try {
+            ApiDispatch.handle(route_id, routed_req)?
+        } catch {
+            err => {
+                ApiTransaction.rollback()
+                fail err
+            },
+        }
+        if res.status < 200u16 || res.status >= 300u16 {
+            let status = res.status
+            ApiTransaction.rollback()
+            fail ApiError.conflict("transaction aborted by ${status}")
+        }
+        out.push(move res)
+    }
+    try {
+        ApiTransaction.commit()?
+    } catch {
+        err => {
+            ApiTransaction.rollback()
+            fail err
+        },
+    }
+    out
+}
+
+/// Decodes a `BatchEnvelope` JSON body and dispatches either a non-transactional batch
+/// or a single-slot transactional batch, returning `200 OK` with `BatchResult` JSON.
+pub fn dispatch_batch_request(
+    router: ApiRouter,
+    req: ApiRequest,
+) -> ApiResponse needs { ApiDispatch, ApiTransaction } {
+    try {
+        let env = req.json<BatchEnvelope>()?
+        let sub_reqs: Vec<ApiRequest> = Vec.with_capacity(env.requests.len())
+        for sub in env.requests {
+            sub_reqs.push(sub_request_to_api(sub, req.headers.view_of())?)
+        }
+        let responses = if env.transactional {
+            call_transaction(router, move sub_reqs)?
+        } else {
+            call_batch(router, move sub_reqs)?
+        }
+        let out: Vec<BatchSubResponse> = Vec.with_capacity(responses.len())
+        for r in responses {
+            let status = r.status
+            let body = parse_response_json_body(r)
+            out.push(BatchSubResponse { status, body })
+        }
+        ApiResponse.ok_json(BatchResult { responses: out })
+    } catch {
+        err => ApiResponse.problem(err),
+    }
+}

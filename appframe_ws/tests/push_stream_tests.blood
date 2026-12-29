@@ -1,0 +1,201 @@
+namespace appframe.ws
+
+priv const PUSH_ROUTE_PING_HTTP: u32 = 1u32
+priv const PUSH_ROUTE_TICKS: u32 = 2u32
+priv const PUSH_ROUTE_INFINITE: u32 = 3u32
+
+priv fn push_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    let ping_meta = appframe.RouteMeta.default().with_operation_id("ping.http")
+    let ticks_meta = appframe.RouteMeta {
+        operation_id: .Some("clock.ticks"),
+        ws_rpc: false,
+        stream: .Some(appframe.StreamSpec {
+            kind: .ServerPush,
+            event_schema: appframe.Schema.schema<str>(),
+        }),
+    }
+    let inf_meta = appframe.RouteMeta {
+        operation_id: .Some("clock.forever"),
+        ws_rpc: false,
+        stream: .Some(appframe.StreamSpec {
+            kind: .ServerPush,
+            event_schema: appframe.Schema.schema<i64>(),
+        }),
+    }
+    appframe.ApiRouter.new()
+        .add_http(PUSH_ROUTE_PING_HTTP, .Get, "/ping", move ping_meta)?
+        .add_stream(PUSH_ROUTE_TICKS, "/ws/ticks", move ticks_meta)?
+        .add_stream(PUSH_ROUTE_INFINITE, "/ws/forever", move inf_meta)?
+}
+
+priv layer PushTestHttpDispatch: appframe.ApiDispatch {
+    fn handle(route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == PUSH_ROUTE_PING_HTTP {
+            return appframe.ApiResponse.ok_json("pong-rpc")
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
+
+priv layer PushTestBidiDispatch: appframe.ApiStreamDispatch {
+    fn handle_stream(
+        _route_id: u32,
+        _req: appframe.ApiRequest,
+        _incoming: Vec<std.json.Value>,
+    ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
+        []
+    }
+}
+
+priv layer PushTestAsyncStream: appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
+    fn run_stream(
+        route_id: u32,
+        _req: appframe.ApiRequest,
+        sink: std.sync.Sink<appframe.StreamEvent>,
+        cancel: std.tasks.CancelSource,
+    ) fails { appframe.ApiError } {
+        if route_id == PUSH_ROUTE_TICKS {
+            let i: i64 = 1i64
+            while i <= 3i64 {
+                if cancel.is_cancelled() {
+                    break
+                }
+                let _ = sink.send(appframe.StreamEvent.json("tick-${i}"))
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                i = i + 1i64
+            }
+            return
+        }
+        if route_id == PUSH_ROUTE_INFINITE {
+            let n: i64 = 0i64
+            while !cancel.is_cancelled() {
+                n = n + 1i64
+                let _ = sink.send(appframe.StreamEvent.json(n))
+                let _ = try std.tasks.sleep(std.time.millis(5))
+            }
+            return
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
+
+test "async server-push stream emits Subscribed, async Events, and StreamEnd concurrently with RPC" {
+    let router = push_test_router()?
+    provide {
+        std.tasks.PoolTasks,
+        PushTestHttpDispatch,
+        PushTestBidiDispatch,
+        PushTestAsyncStream,
+    } {
+        let in_ch: std.sync.Channel<str> = std.sync.Channel.new(16u64)
+        let in_sink: std.sync.Sink<str> = in_ch.sink()
+        let out_ch: std.sync.Channel<ServerFrame> = std.sync.Channel.new(32u64)
+
+        scope {
+            let session = fork {
+                run_push_ws_session(router, WsConfig.default(), [], in_ch, out_ch)
+            }
+
+            let _ = in_sink.send("{\"kind\":\"subscribe\",\"id\":\"sub-1\",\"operationId\":\"clock.ticks\"}")
+            let _ = in_sink.send("{\"kind\":\"request\",\"id\":\"rpc-1\",\"operationId\":\"ping.http\"}")
+
+            let got_subscribed: bool = false
+            let got_rpc: bool = false
+            let event_count: u64 = 0u64
+            let got_end: bool = false
+
+            while !(got_end && got_rpc) {
+                match try out_ch.recv() {
+                    .Ok(frame) => {
+                        match frame {
+                            .Subscribed { id } => {
+                                if id == "sub-1" { got_subscribed = true }
+                            },
+                            .Event { id, data: _ } => {
+                                if id == "sub-1" { event_count = event_count + 1u64 }
+                            },
+                            .StreamEnd { id } => {
+                                if id == "sub-1" { got_end = true }
+                            },
+                            .Response { id, status, body: _ } => {
+                                if id == "rpc-1" && status == 200u16 { got_rpc = true }
+                            },
+                            _ => (),
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+
+            assert got_subscribed
+            assert got_rpc
+            assert event_count == 3u64
+            assert got_end
+
+            std.sync.Sink.release(move in_sink)
+            let _ = std.tasks.Task.join_ok(move session)
+        }
+
+        std.sync.Channel.release(move in_ch)
+        std.sync.Channel.release(move out_ch)
+    }
+}
+
+test "Unsubscribe cancels an infinite async server-push stream cleanly" {
+    let router = push_test_router()?
+    provide {
+        std.tasks.PoolTasks,
+        PushTestHttpDispatch,
+        PushTestBidiDispatch,
+        PushTestAsyncStream,
+    } {
+        let in_ch: std.sync.Channel<str> = std.sync.Channel.new(16u64)
+        let in_sink: std.sync.Sink<str> = in_ch.sink()
+        let out_ch: std.sync.Channel<ServerFrame> = std.sync.Channel.new(64u64)
+
+        scope {
+            let session = fork {
+                run_push_ws_session(router, WsConfig.default(), [], in_ch, out_ch)
+            }
+
+            let _ = in_sink.send("{\"kind\":\"subscribe\",\"id\":\"inf-1\",\"operationId\":\"clock.forever\"}")
+
+            let events_seen: u64 = 0u64
+            let unsubscribed: bool = false
+            let got_end: bool = false
+
+            while !got_end {
+                match try out_ch.recv() {
+                    .Ok(frame) => {
+                        match frame {
+                            .Event { id, data: _ } => {
+                                if id == "inf-1" {
+                                    events_seen = events_seen + 1u64
+                                    if events_seen >= 2u64 && !unsubscribed {
+                                        let _ = in_sink.send("{\"kind\":\"unsubscribe\",\"id\":\"inf-1\"}")
+                                        unsubscribed = true
+                                    }
+                                }
+                            },
+                            .StreamEnd { id } => {
+                                if id == "inf-1" { got_end = true }
+                            },
+                            _ => (),
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+
+            assert events_seen >= 2u64
+            assert unsubscribed
+            assert got_end
+
+            std.sync.Sink.release(move in_sink)
+            let _ = std.tasks.Task.join_ok(move session)
+        }
+
+        std.sync.Channel.release(move in_ch)
+        std.sync.Channel.release(move out_ch)
+    }
+}

@@ -1,0 +1,36 @@
+namespace appframe
+
+/// Composable `ApiDispatch` middleware layer that enforces `ApiAuthenticator`
+/// whenever the matched route has `meta.require_auth == true`.
+///
+/// Stack with other `ApiDispatch` layers in a single `provide { BaseDispatch, AuthMiddleware(router), ... }`
+/// block; Blood orders wrapping layers left-to-right above the base provider.
+pub layer AuthMiddleware(router: ApiRouter): ApiDispatch needs { ApiDispatch, ApiAuthenticator } {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        if router.find_by_id(route_id) is .Some(entry) {
+            if entry.meta.require_auth {
+                ApiAuthenticator.authenticate(req, entry.meta)?
+            }
+        }
+        ApiDispatch.handle(route_id, req)?
+    }
+}
+
+/// Composable `ApiDispatch` middleware layer that appends a header to every response.
+pub layer ResponseHeaderMiddleware(name: str, value: str): ApiDispatch needs { ApiDispatch } {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        let res = ApiDispatch.handle(route_id, req)?
+        res.with_header(name, value)
+    }
+}
+
+/// Composable `ApiDispatch` middleware layer that rejects requests whose `route_id`
+/// is not registered in `router` with `ApiError.NotFound`.
+pub layer KnownRouteMiddleware(router: ApiRouter): ApiDispatch needs { ApiDispatch } {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        if router.find_by_id(route_id) is .None {
+            fail ApiError.NotFound
+        }
+        ApiDispatch.handle(route_id, req)?
+    }
+}

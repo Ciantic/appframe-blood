@@ -4,7 +4,10 @@ Package {
     entry: "backend_example.main"
     deps: [
         Dep { name: "appframe", source: .Path { path: "../../appframe" } }
+        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "appframe.ws", source: .Path { path: "../../appframe_ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "invoice_service", source: .Path { path: "../invoice-service" } }
+        Dep { name: "user_service", source: .Path { path: "../../services/user_service" } }
     ]
-    caps: [.Stdio]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

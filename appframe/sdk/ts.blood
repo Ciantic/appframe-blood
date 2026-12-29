@@ -26,12 +26,47 @@ pub struct TsFiles {
 /// Emitted operation descriptor block along with its required imports.
 @derive(Eq, Show)
 pub struct RouteEmit {
-    pub uses_zod: bool,
-    pub sdk_value_imports: Vec<str>,
-    pub sdk_type_imports: Vec<str>,
-    pub schema_imports: Vec<str>,
-    pub type_imports: Vec<str>,
-    pub code: str,
+    pub uses_zod: bool = false,
+    pub sdk_value_imports: Vec<str> = [],
+    pub sdk_type_imports: Vec<str> = [],
+    pub schema_imports: Vec<str> = [],
+    pub type_imports: Vec<str> = [],
+    pub code: str = "",
+}
+
+/// Output produced by a `TsExtension` when emitting extra type declarations in `types.ts`.
+@derive(Eq, Show)
+pub struct TsTypesEmit {
+    pub sdk_type_imports: Vec<str> = [],
+    pub blocks: Vec<str> = [],
+}
+
+/// Output produced by a `TsExtension` when emitting extra schema declarations in `schemas.ts`.
+@derive(Eq, Show)
+pub struct TsSchemasEmit {
+    pub sdk_value_imports: Vec<str> = [],
+    pub sdk_type_imports: Vec<str> = [],
+    pub type_imports: Vec<str> = [],
+    pub blocks: Vec<str> = [],
+}
+
+/// Pluggable TypeScript SDK emitter extension for feature-specific route metadata.
+pub trait TsExtension {
+    fn ext_name(ext: Self) -> str
+    fn emit_types(ext: Self, spec: ApiSpec, opts: TsOptions) -> TsTypesEmit
+    fn emit_schemas(ext: Self, spec: ApiSpec, opts: TsOptions) -> TsSchemasEmit
+    fn emit_route(ext: Self, spec: ApiSpec, opts: TsOptions, op_id: str, route: RouteSpec) -> Option<RouteEmit>
+}
+
+/// Default no-op `TsExtension` used by `emit_ts` / `emit_ts_from_router`.
+@derive(Copy, Eq, Show)
+pub struct NoTsExtension {}
+
+impl TsExtension for NoTsExtension {
+    fn ext_name(_ext: NoTsExtension) -> str { "none" }
+    fn emit_types(_ext: NoTsExtension, _spec: ApiSpec, _opts: TsOptions) -> TsTypesEmit { TsTypesEmit {} }
+    fn emit_schemas(_ext: NoTsExtension, _spec: ApiSpec, _opts: TsOptions) -> TsSchemasEmit { TsSchemasEmit {} }
+    fn emit_route(_ext: NoTsExtension, _spec: ApiSpec, _opts: TsOptions, _op_id: str, _route: RouteSpec) -> Option<RouteEmit> { .None }
 }
 
 priv struct ResolvedSchemaRef {
@@ -411,8 +446,13 @@ priv fn emit_type_def(
     std.text.join(lines, "\n")
 }
 
-/// Emits `types.ts` containing named schema types (including branded & wire types) and query projection types.
-pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+/// Emits `types.ts` containing named schema types (including branded & wire types), query projection types,
+/// and any declarations contributed by `ext`.
+pub fn emit_ts_types_module_with_ext<E: TsExtension>(
+    spec: ApiSpec,
+    opts: TsOptions,
+    ext: E,
+) -> str {
     let preamble: Vec<str> = []
     if opts.zod.header is .Some(h) {
         preamble.push(h.clone())
@@ -422,6 +462,8 @@ pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> st
     }
 
     let (sdk_type_imports, query_blocks) = emit_query_types_for_spec(spec, opts.zod.timestamp_target)
+    let ext_types = TsExtension.emit_types<E>(ext, spec, opts)
+    sdk_extend_unique(mut sdk_type_imports, ext_types.sdk_type_imports)
     if !sdk_type_imports.is_empty() {
         sdk_type_imports.sort()
         let spec_lines: Vec<str> = []
@@ -442,6 +484,9 @@ pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> st
     for qb in move query_blocks {
         body.push(qb)
     }
+    for eb in move ext_types.blocks {
+        body.push(eb)
+    }
 
     if body.is_empty() {
         if preamble.is_empty() {
@@ -456,17 +501,31 @@ pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> st
     }
 }
 
-/// Emits `schemas.ts` containing Zod v4 schemas for all named registry definitions and query field/include schemas.
-pub fn emit_ts_schemas_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+/// Emits `types.ts` containing named schema types (including branded & wire types) and query projection types.
+pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    emit_ts_types_module_with_ext<NoTsExtension>(spec, opts, NoTsExtension {})
+}
+
+/// Emits `schemas.ts` containing Zod v4 schemas for all named registry definitions, query schemas,
+/// and any schemas contributed by `ext`.
+pub fn emit_ts_schemas_module_with_ext<E: TsExtension>(
+    spec: ApiSpec,
+    opts: TsOptions,
+    ext: E,
+) -> str {
     let (sdk_value_imports, sdk_type_imports, query_type_imports, query_blocks) =
         emit_query_schemas_for_spec(spec, opts.zod.timestamp_target)
+    let ext_schemas = TsExtension.emit_schemas<E>(ext, spec, opts)
+    sdk_extend_unique(mut sdk_value_imports, ext_schemas.sdk_value_imports)
+    sdk_extend_unique(mut sdk_type_imports, ext_schemas.sdk_type_imports)
+    sdk_extend_unique(mut query_type_imports, ext_schemas.type_imports)
 
     let preamble: Vec<str> = []
     if opts.zod.header is .Some(h) {
         preamble.push(h.clone())
     }
 
-    if spec.registry.is_empty() && query_blocks.is_empty() {
+    if spec.registry.is_empty() && query_blocks.is_empty() && ext_schemas.blocks.is_empty() {
         if preamble.is_empty() {
             return "export {};\n"
         }
@@ -526,8 +585,16 @@ pub fn emit_ts_schemas_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> 
     for qb in move query_blocks {
         blocks.push(qb)
     }
+    for eb in move ext_schemas.blocks {
+        blocks.push(eb)
+    }
 
     "${std.text.join(preamble, "\n")}\n\n${std.text.join(blocks, "\n\n")}\n"
+}
+
+/// Emits `schemas.ts` containing Zod v4 schemas for all named registry definitions and query field/include schemas.
+pub fn emit_ts_schemas_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    emit_ts_schemas_module_with_ext<NoTsExtension>(spec, opts, NoTsExtension {})
 }
 
 priv fn resolve_schema_ref(
@@ -772,17 +839,25 @@ priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) ->
     }
 }
 
-/// Emits `operations.ts` containing query, HTTP, and stream operation descriptors.
-pub fn emit_ts_operations_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+/// Emits `operations.ts` containing query, HTTP, and stream operation descriptors,
+/// allowing `ext` to override individual HTTP route emissions.
+pub fn emit_ts_operations_module_with_ext<E: TsExtension>(
+    spec: ApiSpec,
+    opts: TsOptions,
+    ext: E,
+) -> str {
     let emitted: Vec<RouteEmit> = []
     for r in spec.routes {
         if r.metadata.operation_id is .Some(op_id) {
             if opts.exclude_operation_ids.contains(op_id) {
                 continue
             }
-            let emit = match r.metadata.query_route {
-                .Some(qr) => emit_query_route_op(op_id, r, qr, opts.zod.timestamp_target),
-                .None => emit_default_operation_op(op_id, r, opts.zod.timestamp_target),
+            let emit = match TsExtension.emit_route<E>(ext, spec, opts, op_id, r) {
+                .Some(custom) => move custom,
+                .None => match r.metadata.query_route {
+                    .Some(qr) => emit_query_route_op(op_id, r, qr, opts.zod.timestamp_target),
+                    .None => emit_default_operation_op(op_id, r, opts.zod.timestamp_target),
+                },
             }
             let code = if opts.zod.emit_js_doc {
                 let doc = sdk_meta_jsdoc("${r.method} ${r.path}", r.metadata)
@@ -890,6 +965,11 @@ pub fn emit_ts_operations_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) 
     "${std.text.join(preamble, "\n")}\n\n${std.text.join(fns, "\n\n")}\n"
 }
 
+/// Emits `operations.ts` containing query, HTTP, and stream operation descriptors.
+pub fn emit_ts_operations_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    emit_ts_operations_module_with_ext<NoTsExtension>(spec, opts, NoTsExtension {})
+}
+
 /// Emits `index.ts` re-exporting types, schemas, and operations.
 pub fn emit_ts_index_module(opts: TsOptions = TsOptions {}) -> str {
     let lines: Vec<str> = []
@@ -902,14 +982,29 @@ pub fn emit_ts_index_module(opts: TsOptions = TsOptions {}) -> str {
     "${std.text.join(lines, "\n")}\n"
 }
 
-/// Emits all four TypeScript SDK modules from an `ApiSpec`.
-pub fn emit_ts(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> TsFiles {
+/// Emits all four TypeScript SDK modules from an `ApiSpec` with a custom `TsExtension`.
+pub fn emit_ts_with_ext<E: TsExtension>(spec: ApiSpec, opts: TsOptions, ext: E) -> TsFiles {
     TsFiles {
-        types_ts: emit_ts_types_module(spec, opts),
-        schemas_ts: emit_ts_schemas_module(spec, opts),
-        operations_ts: emit_ts_operations_module(spec, opts),
+        types_ts: emit_ts_types_module_with_ext<E>(spec, opts, ext),
+        schemas_ts: emit_ts_schemas_module_with_ext<E>(spec, opts, ext),
+        operations_ts: emit_ts_operations_module_with_ext<E>(spec, opts, ext),
         index_ts: emit_ts_index_module(opts),
     }
+}
+
+/// Emits all four TypeScript SDK modules from an `ApiSpec`.
+pub fn emit_ts(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> TsFiles {
+    emit_ts_with_ext<NoTsExtension>(spec, opts, NoTsExtension {})
+}
+
+/// Extracts an `ApiSpec` from `router` and emits all four TypeScript SDK modules with a custom `TsExtension`.
+pub fn emit_ts_from_router_with_ext<E: TsExtension>(
+    router: ApiRouter,
+    opts: TsOptions,
+    ext: E,
+) -> TsFiles fails { ApiSpecError } {
+    let spec = ApiSpec.from_router(router)?
+    emit_ts_with_ext<E>(spec, opts, ext)
 }
 
 /// Extracts an `ApiSpec` from `router` and emits all four TypeScript SDK modules.

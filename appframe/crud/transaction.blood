@@ -1,0 +1,32 @@
+namespace appframe
+
+/// Bridges `ApiTransaction` to `DbSession` for a single named database slot (default `"db"`).
+/// When an outer transaction is opened by `call_transaction`, nested `Mutation.execute` calls
+/// automatically use SQL savepoints via `with_transaction`, so rolling back here reverts every
+/// sub-request in the batch atomically.
+pub layer DbSessionTransaction(expected_slot: str): ApiTransaction needs { DbSession } {
+    fn begin(slot: str) fails { ApiError } {
+        if slot != expected_slot {
+            fail ApiError.bad_request("unknown database slot '${slot}' (expected '${expected_slot}')")
+        }
+        try {
+            DbSession.begin(DbSession.dialect() == .Sqlite)?
+        } catch {
+            e => fail db_error_to_api(e),
+        }
+    }
+
+    fn commit() fails { ApiError } {
+        try {
+            DbSession.commit()?
+        } catch {
+            e => fail db_error_to_api(e),
+        }
+    }
+
+    fn rollback() {
+        if DbSession.in_transaction() {
+            let _ = try DbSession.rollback()
+        }
+    }
+}

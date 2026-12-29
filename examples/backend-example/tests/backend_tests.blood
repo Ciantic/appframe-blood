@@ -1,0 +1,150 @@
+namespace backend_example
+
+priv fn seed_tenant_row(tid: str) needs { appframe.DbSession } fails { appframe.DbError } {
+    appframe.DbSession.exec_script(
+        "INSERT INTO \"tenant\" (\"id\", \"name\") VALUES ('${tid}', 'Acme');",
+    )?
+}
+
+test "backend_example composes user_service + invoice_service, runs CRUD, transactional batch, async clock stream, and SDK gen" {
+    let db_schema = business_schema()?
+    let ddl = db_schema.generate_ddl(appframe.Dialect.Sqlite)?
+    assert ddl.contains("CREATE TABLE \"tenant\"")
+    assert ddl.contains("CREATE TABLE \"customer\"")
+
+    let router = build_backend_router()?
+    let graph = invoice_service.invoice_query_graph()
+
+    // SDK generation produces valid TypeScript + Zod v4 for CRUD + clock stream.
+    let sdk = appframe.emit_ts_from_router(router)?
+    assert sdk.types_ts.contains("export type ClockTick =")
+    assert sdk.operations_ts.contains("export const clock = defineStreamOperation")
+    assert sdk.operations_ts.contains("export const customers_query") || sdk.operations_ts.contains("\"customers.query\"")
+
+    provide { std.sys.Host } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        db.exec_script(ddl)?
+
+        let tid = invoice_service.TenantId {
+            value: appframe.UuidV7.parse("01900000-0000-7000-8000-000000000001")?,
+        }
+        let uid = user_service.UserId {
+            value: appframe.UuidV7.parse("01900000-0000-7000-8000-000000000002")?,
+        }
+        let user_tid = user_service.TenantId { value: tid.value }
+        let session = user_service.AuthSession.new(uid, .Some(user_tid))
+            .with_global_grant("*")
+
+        provide {
+            std.tasks.PoolTasks,
+            appframe.sqlite.SqliteSession(db),
+            user_service.SessionQueryAuth(session),
+            user_service.SessionMutationAuth(session),
+            user_service.SessionRouteAuth(.Some(session.clone())),
+            appframe.DbSessionTransaction("business"),
+            BackendDispatch(graph),
+            appframe.AuthMiddleware(router),
+            appframe.ResponseHeaderMiddleware("x-service", "backend-example"),
+            BackendBidiStream,
+            BackendClockStream(2i64),
+        } {
+            seed_tenant_row(tid.value.text())?
+
+            // 1. Public health check passes through ResponseHeaderMiddleware.
+            let health = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/health"))
+            assert health.status == 200u16
+            assert health.header("x-service") == .Some("backend-example")
+
+            // 2. CRUD insert + query via crud_try_dispatch.
+            let seller_insert: Vec<invoice_service.Seller.Insert> = [
+                invoice_service.Seller.Insert {
+                    tenant_id: tid,
+                    name: "Nordic Supplies",
+                    business_id: "FI1234567",
+                },
+            ]
+            let ins_req = appframe.ApiRequest.new(.Post, "/api/sellers")
+                .with_json_body(seller_insert)
+            let ins_res = appframe.dispatch_http(router, move ins_req)
+            assert ins_res.status == 201u16
+
+            let q_res = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/sellers"))
+            assert q_res.status == 200u16
+            assert q_res.body_text()?.contains("Nordic Supplies")
+
+            // 3. Atomic transactional batch: second request fails -> entire transaction rolls back!
+            let cust_ok: Vec<invoice_service.Customer.Insert> = [
+                invoice_service.Customer.Insert {
+                    tenant_id: tid,
+                    name: "Rollback Co",
+                    email: "rb@example.test",
+                    address: "Oulu",
+                    business_id: "FI9999999",
+                },
+            ]
+            let bad_reqs: Vec<appframe.ApiRequest> = [
+                appframe.ApiRequest.new(.Post, "/api/customers").with_json_body(cust_ok),
+                appframe.ApiRequest.new(.Post, "/api/customers").with_body(std.bytes.of_str("not-json")),
+            ]
+            let tx_fail = try appframe.call_transaction(router, move bad_reqs)
+            assert tx_fail is .Err(_)
+
+            // Verify "Rollback Co" was NOT committed!
+            let cust_after_rb = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/customers"))
+            assert cust_after_rb.status == 200u16
+            assert !cust_after_rb.body_text()?.contains("Rollback Co")
+        }
+    }
+}
+
+priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
+    fn handle(route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == ROUTE_HEALTH {
+            return appframe.ApiResponse.ok_json("ok")
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
+
+test "backend_example streams async ClockTick events over WebSocket" {
+    let router = build_backend_router()?
+    provide {
+        std.tasks.PoolTasks,
+        BackendHealthOnlyDispatch,
+        BackendBidiStream,
+        BackendClockStream(2i64),
+    } {
+        let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
+        let out_ch: std.sync.Channel<appframe.ws.ServerFrame> = std.sync.Channel.new(16u64)
+
+        scope {
+            let client_task = fork {
+                let in_sink: std.sync.Sink<str> = in_ch.sink()
+                defer std.sync.Sink.release(move in_sink)
+                let _ = in_sink.send("{\"kind\":\"subscribe\",\"id\":\"c1\",\"operationId\":\"clock\"}")
+
+                let ticks: u64 = 0u64
+                let ended: bool = false
+                while !ended {
+                    match try out_ch.recv() {
+                        .Ok(.Event { id, data: _ }) => {
+                            if id == "c1" { ticks = ticks + 1u64 }
+                        },
+                        .Ok(.StreamEnd { id }) => {
+                            if id == "c1" { ended = true }
+                        },
+                        .Ok(_) => (),
+                        .Err(_) => break,
+                    }
+                }
+                assert ticks == 2u64
+                assert ended
+            }
+            appframe.ws.run_push_ws_session(router, appframe.ws.WsConfig.default(), [], in_ch, out_ch)
+            let _ = std.tasks.Task.join_ok(move client_task)
+        }
+        std.sync.Channel.release(move in_ch)
+        std.sync.Channel.release(move out_ch)
+    }
+}

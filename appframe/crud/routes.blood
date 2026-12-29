@@ -46,6 +46,7 @@ priv fn crud_mutation_meta<T: Schema>(
     op: MutationOp,
     operation_id: str,
     require_auth: bool,
+    database_slot: str = "db",
 ) -> RouteMeta {
     let permissions: Vec<str> = if require_auth {
         ["${model_name}:${op.permission_verb()}"]
@@ -56,6 +57,7 @@ priv fn crud_mutation_meta<T: Schema>(
         operation_id: .Some(operation_id.clone()),
         batchable: true,
         transactional: true,
+        database_slots: [database_slot.clone()],
         permissions,
         require_auth,
         body_schema: .Some(SchemaExpr.array(Schema.schema<T>())),
@@ -68,8 +70,9 @@ pub fn crud_insert_meta<I: Schema>(
     model_name: str,
     operation_id: str,
     require_auth: bool = true,
+    database_slot: str = "db",
 ) -> RouteMeta {
-    crud_mutation_meta<I>(model_name, .Insert, operation_id, require_auth)
+    crud_mutation_meta<I>(model_name, .Insert, operation_id, require_auth, database_slot)
 }
 
 /// Builds route metadata for a CRUD patch endpoint (`PATCH`).
@@ -77,8 +80,9 @@ pub fn crud_patch_meta<P: Schema>(
     model_name: str,
     operation_id: str,
     require_auth: bool = true,
+    database_slot: str = "db",
 ) -> RouteMeta {
-    crud_mutation_meta<P>(model_name, .Patch, operation_id, require_auth)
+    crud_mutation_meta<P>(model_name, .Patch, operation_id, require_auth, database_slot)
 }
 
 /// Builds route metadata for a CRUD merge endpoint (`PUT`).
@@ -86,8 +90,9 @@ pub fn crud_merge_meta<I: Schema>(
     model_name: str,
     operation_id: str,
     require_auth: bool = true,
+    database_slot: str = "db",
 ) -> RouteMeta {
-    crud_mutation_meta<I>(model_name, .Merge, operation_id, require_auth)
+    crud_mutation_meta<I>(model_name, .Merge, operation_id, require_auth, database_slot)
 }
 
 /// Builds route metadata for a CRUD delete endpoint (`DELETE`).
@@ -95,8 +100,9 @@ pub fn crud_delete_meta<D: Schema>(
     model_name: str,
     operation_id: str,
     require_auth: bool = true,
+    database_slot: str = "db",
 ) -> RouteMeta {
-    crud_mutation_meta<D>(model_name, .Delete, operation_id, require_auth)
+    crud_mutation_meta<D>(model_name, .Delete, operation_id, require_auth, database_slot)
 }
 
 /// Route IDs assigned to the five standard CRUD HTTP endpoints.
@@ -109,6 +115,17 @@ pub struct CrudRouteIds {
     pub delete: u32,
 }
 
+/// Allocates 5 consecutive route IDs starting at `base`.
+pub fn CrudRouteIds.from_base(base: u32) -> CrudRouteIds {
+    CrudRouteIds {
+        query: base,
+        insert: base + 1u32,
+        patch: base + 2u32,
+        merge: base + 3u32,
+        delete: base + 4u32,
+    }
+}
+
 /// Registers `GET`, `POST`, `PATCH`, `PUT`, and `DELETE` CRUD routes at `base_path` with full metadata.
 pub fn add_crud_routes<I: Schema, P: Schema, D: Schema>(
     move router: ApiRouter,
@@ -118,12 +135,13 @@ pub fn add_crud_routes<I: Schema, P: Schema, D: Schema>(
     root_model: str,
     op_prefix: str,
     require_auth: bool = true,
+    database_slot: str = "db",
 ) -> ApiRouter fails { ApiError } {
     let q_meta = crud_query_meta(graph, root_model, "${op_prefix}.query", require_auth)?
-    let i_meta = crud_insert_meta<I>(root_model, "${op_prefix}.insert", require_auth)
-    let p_meta = crud_patch_meta<P>(root_model, "${op_prefix}.patch", require_auth)
-    let m_meta = crud_merge_meta<I>(root_model, "${op_prefix}.merge", require_auth)
-    let d_meta = crud_delete_meta<D>(root_model, "${op_prefix}.delete", require_auth)
+    let i_meta = crud_insert_meta<I>(root_model, "${op_prefix}.insert", require_auth, database_slot)
+    let p_meta = crud_patch_meta<P>(root_model, "${op_prefix}.patch", require_auth, database_slot)
+    let m_meta = crud_merge_meta<I>(root_model, "${op_prefix}.merge", require_auth, database_slot)
+    let d_meta = crud_delete_meta<D>(root_model, "${op_prefix}.delete", require_auth, database_slot)
 
     let r = router
     r = ApiRouter.add_http(move r, ids.query, .Get, base_path, move q_meta)?
@@ -132,4 +150,39 @@ pub fn add_crud_routes<I: Schema, P: Schema, D: Schema>(
     r = ApiRouter.add_http(move r, ids.merge, .Put, base_path, move m_meta)?
     r = ApiRouter.add_http(move r, ids.delete, .Delete, base_path, move d_meta)?
     r
+}
+
+/// Dispatches `route_id` if it belongs to `ids` (`query`, `insert`, `patch`, `merge`, `delete`),
+/// returning `.None` for unrelated route IDs so callers can chain multiple models cleanly.
+pub fn crud_try_dispatch<
+    C: Queryable,
+    M,
+    I: std.Json + MutationInput,
+    P: std.Json + MutationInput,
+    D: std.Json + MutationInput,
+>(
+    route_id: u32,
+    ids: CrudRouteIds,
+    req: ApiRequest,
+    graph: QueryGraph,
+    model: str,
+    limits: QueryLimits = QueryLimits {},
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> Option<ApiResponse> needs { DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    if route_id == ids.query {
+        return .Some(crud_query<C>(req, graph, limits)?)
+    }
+    if route_id == ids.insert {
+        return .Some(crud_insert<C, M, I>(req, model, max_batch)?)
+    }
+    if route_id == ids.patch {
+        return .Some(crud_patch<C, M, P>(req, model, max_batch)?)
+    }
+    if route_id == ids.merge {
+        return .Some(crud_merge<C, M, I>(req, model, max_batch)?)
+    }
+    if route_id == ids.delete {
+        return .Some(crud_delete<C, M, D>(req, model, max_batch)?)
+    }
+    .None
 }

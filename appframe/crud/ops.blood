@@ -105,3 +105,87 @@ pub fn crud_execute_authorized_mutation<C: Queryable, M>(
     MutationAuthorizer.authorize_mutation(model, op, batch_len)?
     crud_execute_mutation<C, M>(mutation, status)?
 }
+
+/// Decodes a batch of inserts, populates client defaults, authorizes `.Insert`, executes, and returns `201 Created`.
+pub fn crud_insert<C: Queryable, M, I: std.Json + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let entries = crud_decode_batch<I>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = try {
+        build_insert<C, M, I>(entries.view_of()).with_defaults(DbSession.dialect())?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    crud_execute_authorized_mutation<C, M>(model, .Insert, batch_len, m, 201u16)?
+}
+
+/// Decodes and validates a batch of inserts, populates defaults, authorizes `.Insert`, executes, and returns `201 Created`.
+pub fn crud_insert_validated<C: Queryable, M, I: std.Json + Validate + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let entries = crud_decode_validated_batch<I>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = try {
+        build_insert<C, M, I>(entries.view_of()).with_defaults(DbSession.dialect())?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    crud_execute_authorized_mutation<C, M>(model, .Insert, batch_len, m, 201u16)?
+}
+
+/// Decodes a batch of patches, authorizes `.Patch`, executes, and returns `200 OK`.
+pub fn crud_patch<C: Queryable, M, P: std.Json + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer } fails { ApiError } {
+    let entries = crud_decode_batch<P>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = build_patch<C, M, P>(entries.view_of())
+    crud_execute_authorized_mutation<C, M>(model, .Patch, batch_len, m, 200u16)?
+}
+
+/// Decodes and validates a batch of patches, authorizes `.Patch`, executes, and returns `200 OK`.
+pub fn crud_patch_validated<C: Queryable, M, P: std.Json + Validate + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer } fails { ApiError } {
+    let entries = crud_decode_validated_batch<P>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = build_patch<C, M, P>(entries.view_of())
+    crud_execute_authorized_mutation<C, M>(model, .Patch, batch_len, m, 200u16)?
+}
+
+/// Decodes a batch of merge inputs, populates defaults, authorizes `.Merge`, executes, and returns `200 OK`.
+pub fn crud_merge<C: Queryable, M, I: std.Json + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let entries = crud_decode_batch<I>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = try {
+        build_merge<C, M, I>(entries.view_of()).with_defaults(DbSession.dialect())?
+    } catch {
+        e => fail db_error_to_api(e),
+    }
+    crud_execute_authorized_mutation<C, M>(model, .Merge, batch_len, m, 200u16)?
+}
+
+/// Decodes a batch of delete keys, authorizes `.Delete`, executes, and returns `200 OK`.
+pub fn crud_delete<C: Queryable, M, D: std.Json + MutationInput>(
+    req: ApiRequest,
+    model: str,
+    max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
+) -> ApiResponse needs { DbSession, MutationAuthorizer } fails { ApiError } {
+    let entries = crud_decode_batch<D>(req, max_batch)?
+    let batch_len = entries.len()
+    let m = build_delete<C, M, D>(entries.view_of())
+    crud_execute_authorized_mutation<C, M>(model, .Delete, batch_len, m, 200u16)?
+}

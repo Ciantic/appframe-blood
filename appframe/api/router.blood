@@ -74,6 +74,23 @@ pub fn RouteMeta.without_ws_rpc(move m: RouteMeta) -> RouteMeta {
     m
 }
 
+pub fn RouteMeta.with_batchable(move m: RouteMeta, batchable: bool) -> RouteMeta {
+    m.batchable = batchable
+    m
+}
+
+pub fn RouteMeta.with_transactional(move m: RouteMeta, transactional: bool) -> RouteMeta {
+    m.transactional = transactional
+    m
+}
+
+pub fn RouteMeta.add_database_slot(move m: RouteMeta, slot: str) -> RouteMeta {
+    if !m.database_slots.contains(slot) {
+        m.database_slots.push(slot.clone())
+    }
+    m
+}
+
 /// Registered route entry stored in an `ApiRouter`.
 @derive(Eq, Show)
 pub struct RouteEntry {
@@ -312,6 +329,20 @@ pub fn ApiRouter.match_http(r: ApiRouter, method: ApiMethod, path: str) -> Optio
         }
     }
     best_match
+}
+
+/// Returns true when any HTTP route matches `path` regardless of method (for `405 Method Not Allowed`).
+pub fn ApiRouter.has_http_path(r: ApiRouter, path: str) -> bool {
+    let req_segs = path_segments(path)
+    for entry in r.routes {
+        if entry.kind is .Http { .. } {
+            let pat_segs = path_segments(entry.path)
+            if match_segments(pat_segs.view_of(), req_segs.view_of()) is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub fn ApiRouter.find_by_id(r: ApiRouter, id: u32) -> Option<view RouteEntry> from { r } {

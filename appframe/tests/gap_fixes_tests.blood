@@ -1,0 +1,231 @@
+namespace appframe
+
+priv const GAP_ROUTE_ITEMS_GET: u32 = 101u32
+priv const GAP_ROUTE_ITEMS_POST: u32 = 102u32
+priv const GAP_ROUTE_ITEMS_SLOT_B: u32 = 103u32
+priv const GAP_ROUTE_HEALTH: u32 = 104u32
+
+priv fn gap_test_router() -> ApiRouter fails { ApiError } {
+    let get_meta = RouteMeta.default()
+        .with_operation_id("items.list")
+        .with_require_auth()
+    let post_meta = RouteMeta.default()
+        .with_operation_id("items.create")
+        .with_transactional(true)
+        .add_database_slot("primary")
+    let slot_b_meta = RouteMeta.default()
+        .with_operation_id("audit.create")
+        .with_transactional(true)
+        .add_database_slot("analytics")
+    let health_meta = RouteMeta.default()
+        .with_operation_id("health")
+        .with_batchable(false)
+        .without_ws_rpc()
+
+    ApiRouter.new()
+        .add_http(GAP_ROUTE_ITEMS_GET, .Get, "/api/items", move get_meta)?
+        .add_http(GAP_ROUTE_ITEMS_POST, .Post, "/api/items", move post_meta)?
+        .add_http(GAP_ROUTE_ITEMS_SLOT_B, .Post, "/api/audit", move slot_b_meta)?
+        .add_http(GAP_ROUTE_HEALTH, .Get, "/health", move health_meta)?
+}
+
+priv layer GapBaseDispatch(fail_on_body: str): ApiDispatch {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        if route_id == GAP_ROUTE_HEALTH {
+            return ApiResponse.ok_json("ok")
+        }
+        if route_id == GAP_ROUTE_ITEMS_GET {
+            let items: Vec<str> = ["a", "b"]
+            return ApiResponse.ok_json(items)
+        }
+        if route_id == GAP_ROUTE_ITEMS_POST || route_id == GAP_ROUTE_ITEMS_SLOT_B {
+            let body_str = std.text.from_utf8_lossy(req.body.view_of())
+            if !fail_on_body.is_empty() && body_str.contains(fail_on_body) {
+                fail ApiError.conflict("forced failure")
+            }
+            return ApiResponse.created_json(body_str)
+        }
+        fail ApiError.NotFound
+    }
+}
+
+priv layer GapHeaderAuth(expected_token: str): ApiAuthenticator {
+    fn authenticate(req: ApiRequest, _meta: RouteMeta) fails { ApiError } {
+        match req.header("authorization") {
+            .Some(tok) => {
+                if tok != expected_token {
+                    fail ApiError.Unauthorized
+                }
+            },
+            .None => fail ApiError.Unauthorized,
+        }
+    }
+}
+
+priv struct TxLog {
+    pub begins: Vec<str>,
+    pub commits: u64,
+    pub rollbacks: u64,
+}
+
+priv fn release_tx_log(move log: std.sync.Shared<std.sync.Mutex<TxLog>>) {
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv layer RecordingTx(move log: std.sync.Shared<std.sync.Mutex<TxLog>>): ApiTransaction {
+    defer release_tx_log(move log)
+
+    fn begin(slot: str) fails { ApiError } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.begins.push(slot.clone())
+        }
+    }
+    fn commit() fails { ApiError } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.commits = l.commits + 1u64
+        }
+    }
+    fn rollback() {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.rollbacks = l.rollbacks + 1u64
+        }
+    }
+}
+
+test "dispatch_http distinguishes 405 Method Not Allowed from 404 Not Found" {
+    let router = gap_test_router()?
+    provide { GapBaseDispatch("") } {
+        let wrong_method = dispatch_http(router, ApiRequest.new(.Delete, "/api/items"))
+        assert wrong_method.status == 405u16
+        assert wrong_method.body_text()?.contains("Method Not Allowed")
+
+        let missing = dispatch_http(router, ApiRequest.new(.Get, "/api/nonexistent"))
+        assert missing.status == 404u16
+    }
+}
+
+test "composable ApiDispatch middleware layers stack left-to-right" {
+    let router = gap_test_router()?
+    provide {
+        GapHeaderAuth("Bearer secret"),
+        GapBaseDispatch(""),
+        AuthMiddleware(router),
+        ResponseHeaderMiddleware("x-frame-options", "DENY"),
+        ResponseHeaderMiddleware("x-powered-by", "appframe-blood"),
+    } {
+        // Unauthenticated request to auth-required route fails with 401 before reaching base.
+        let unauth = dispatch_http(router, ApiRequest.new(.Get, "/api/items"))
+        assert unauth.status == 401u16
+
+        // Authenticated request passes through auth + both response header layers.
+        let authed_req = ApiRequest.new(.Get, "/api/items")
+            .with_header("authorization", "Bearer secret")
+        let authed = dispatch_http(router, move authed_req)
+        assert authed.status == 200u16
+        assert authed.header("x-frame-options") == .Some("DENY")
+        assert authed.header("x-powered-by") == .Some("appframe-blood")
+
+        // Public route skips auth but still receives response headers.
+        let health = dispatch_http(router, ApiRequest.new(.Get, "/health"))
+        assert health.status == 200u16
+        assert health.header("x-powered-by") == .Some("appframe-blood")
+    }
+}
+
+test "call_transaction commits single-slot batch and rolls back on failure" {
+    let router = gap_test_router()?
+    let log = std.sync.Shared.new_mutex(TxLog { begins: [], commits: 0u64, rollbacks: 0u64 })
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide { GapBaseDispatch("BOOM"), RecordingTx(log.share()) } {
+        // Happy path: two POST /api/items in one transaction.
+        let ok_reqs: Vec<ApiRequest> = [
+            ApiRequest.new(.Post, "/api/items").with_json_body("first"),
+            ApiRequest.new(.Post, "/api/items").with_json_body("second"),
+        ]
+        let ok_res = call_transaction(router, move ok_reqs)?
+        assert ok_res.len() == 2u64
+        assert ok_res[0].status == 201u16
+        assert ok_res[1].status == 201u16
+
+        // Failure on second item rolls back transaction.
+        let fail_reqs: Vec<ApiRequest> = [
+            ApiRequest.new(.Post, "/api/items").with_json_body("first"),
+            ApiRequest.new(.Post, "/api/items").with_json_body("BOOM"),
+        ]
+        let err = match try call_transaction(router, move fail_reqs) {
+            .Ok(_) => fail ApiError.internal("expected rollback"),
+            .Err(e) => e,
+        }
+        assert err.status_code() == 409u16
+
+        // Spanning multiple database slots is rejected before begin().
+        let multi_slot: Vec<ApiRequest> = [
+            ApiRequest.new(.Post, "/api/items").with_json_body("a"),
+            ApiRequest.new(.Post, "/api/audit").with_json_body("b"),
+        ]
+        let slot_err = match try call_transaction(router, move multi_slot) {
+            .Ok(_) => fail ApiError.internal("expected multi-slot rejection"),
+            .Err(e) => e,
+        }
+        assert slot_err.status_code() == 400u16
+
+        // Non-transactional route is rejected before begin().
+        let non_tx: Vec<ApiRequest> = [ApiRequest.new(.Get, "/health")]
+        let non_tx_err = match try call_transaction(router, move non_tx) {
+            .Ok(_) => fail ApiError.internal("expected non-tx rejection"),
+            .Err(e) => e,
+        }
+        assert non_tx_err.status_code() == 400u16
+    }
+
+    std.sync.Shared.with_mutex(log) { l =>
+        assert l.begins.len() == 2u64
+        assert l.begins[0] == "primary"
+        assert l.commits == 1u64
+        assert l.rollbacks == 1u64
+    }
+}
+
+priv struct CustomSdkExt {}
+
+impl TsExtension for CustomSdkExt {
+    fn ext_name(_ext: CustomSdkExt) -> str { "custom" }
+
+    fn emit_types(_ext: CustomSdkExt, _spec: ApiSpec, _opts: TsOptions) -> TsTypesEmit {
+        TsTypesEmit {
+            blocks: ["export type CustomExtBrand = string & { readonly __ext: true };"],
+        }
+    }
+
+    fn emit_schemas(_ext: CustomSdkExt, _spec: ApiSpec, _opts: TsOptions) -> TsSchemasEmit {
+        TsSchemasEmit {
+            blocks: ["export const CustomExtSchema = z.string();"],
+        }
+    }
+
+    fn emit_route(
+        _ext: CustomSdkExt,
+        _spec: ApiSpec,
+        _opts: TsOptions,
+        op_id: str,
+        _route: RouteSpec,
+    ) -> Option<RouteEmit> {
+        if op_id == "health" {
+            return .Some(RouteEmit {
+                uses_zod: false,
+                sdk_value_imports: ["defineOperation"],
+                code: "export const health = defineOperation({ method: \"GET\", path: \"/health\", customExt: true });",
+            })
+        }
+        .None
+    }
+}
+
+test "TsExtension injects custom types, schemas, and route overrides" {
+    let router = gap_test_router()?
+    let files = emit_ts_from_router_with_ext<CustomSdkExt>(router, TsOptions {}, CustomSdkExt {})?
+    assert files.types_ts.contains("export type CustomExtBrand =")
+    assert files.schemas_ts.contains("export const CustomExtSchema = z.string();")
+    assert files.operations_ts.contains("customExt: true")
+}

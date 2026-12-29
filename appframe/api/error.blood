@@ -7,6 +7,7 @@ pub enum ApiError {
     Unauthorized,
     Forbidden,
     NotFound,
+    MethodNotAllowed,
     Conflict { detail: str },
     Unprocessable { detail: str },
     Validation { errors: ValidationErrors },
@@ -40,6 +41,7 @@ pub fn ApiError.status_code(err: ApiError) -> u16 {
         .Unauthorized => 401u16,
         .Forbidden => 403u16,
         .NotFound => 404u16,
+        .MethodNotAllowed => 405u16,
         .Conflict { .. } => 409u16,
         .Unprocessable { .. } => 422u16,
         .Validation { .. } => 422u16,
@@ -54,6 +56,7 @@ pub fn ApiError.title(err: ApiError) -> str {
         .Unauthorized => "Unauthorized",
         .Forbidden => "Forbidden",
         .NotFound => "Not Found",
+        .MethodNotAllowed => "Method Not Allowed",
         .Conflict { .. } => "Conflict",
         .Unprocessable { .. } => "Unprocessable Entity",
         .Validation { .. } => "Unprocessable Entity",
@@ -85,6 +88,7 @@ pub fn ApiError.detail_text(err: ApiError) -> Option<str> {
         .Unauthorized => .None,
         .Forbidden => .None,
         .NotFound => .None,
+        .MethodNotAllowed => .None,
         .Internal { .. } => .None,
     }
 }

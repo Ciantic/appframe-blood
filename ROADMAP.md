@@ -58,9 +58,9 @@ Finish the remaining `db` parity items from [TODO.md](TODO.md).
 
 Separate routing, middleware, authentication, and error envelopes from transport specifics.
 
-- [x] **`appframe/api/`**: Transport-agnostic `ApiRouter`, `RouteEntry`, `RouteMeta`, `ApiRequest`/`ApiResponse`, `ApiError` (RFC 9457 `problem_json`), `StreamEvent`/`StreamSpec`, and `ApiDispatch`/`ApiAuthenticator`/`ApiStreamDispatch` services (`caps: []`, zero `db/` coupling)
-- [x] **`appframe_http`**: Adapter compiling `ApiRouter` onto Blood’s `http` package (`register_api_routes`, `ApiHttpExchange`, `AuthApiHttpExchange`), RFC 9457 `error_to_http_response`, and `websocket_upgrade_outcome`
-- [x] **`appframe_ws`**: Unified WebSocket adapter supporting multiplexed JSON RPC + `ServerPush`/`Bidirectional` streams (`ClientFrame`/`ServerFrame`, `WsConfig`, `WsSessionState`, `run_ws_connection`, `ApiHttpWsExchange`, auth hooks)
+- [x] **`appframe/api/`**: Transport-agnostic `ApiRouter`, `RouteEntry`, `RouteMeta`, `ApiRequest`/`ApiResponse`, `ApiError` (RFC 9457 `problem_json`, including `405 Method Not Allowed`), `StreamEvent`/`StreamSpec`, composable `ApiDispatch` middleware layers (`AuthMiddleware`, `ResponseHeaderMiddleware`, `KnownRouteMiddleware`), `ApiTransaction` + `call_batch`/`call_transaction`/`dispatch_batch_request`, and `ApiDispatch`/`ApiAuthenticator`/`ApiStreamDispatch`/`ApiPushStreamDispatch` services (`caps: []`, zero `db/` coupling)
+- [x] **`appframe_http`**: Adapter compiling `ApiRouter` onto Blood’s `http` package (`register_api_routes`, `ApiHttpExchange`, `AuthApiHttpExchange`, `handle_batch_http_request`), RFC 9457 `error_to_http_response`, and `websocket_upgrade_outcome`
+- [x] **`appframe_ws`**: Unified WebSocket adapter supporting multiplexed JSON RPC + `ServerPush` (true concurrent async push via `ApiPushStreamDispatch` + `run_push_ws_session` / `run_ws_connection_push`) and `Bidirectional` streams (`ClientFrame`/`ServerFrame`, `WsConfig`, `WsSessionState`, `run_ws_connection`, `ApiHttpWsExchange`, auth hooks)
 
 ---
 
@@ -68,20 +68,20 @@ Separate routing, middleware, authentication, and error envelopes from transport
 
 Eliminate handwritten CRUD boilerplate in services and examples.
 
-- [x] Generic `crud_query` / `crud_query_public` / `crud_decode_batch` / `crud_decode_validated_batch` / `crud_execute_mutation` / `crud_execute_authorized_mutation` and `add_crud_routes` builders
+- [x] Generic `crud_query` / `crud_query_public` / `crud_insert` / `crud_insert_validated` / `crud_patch` / `crud_patch_validated` / `crud_merge` / `crud_delete` / `crud_try_dispatch`, `DbSessionTransaction` (bridging `DbSession` to `ApiTransaction`), and `add_crud_routes` builders
 - [x] Per-operation write authorization (`MutationOp`, `MutationAuthorizer`, `AllowAllMutations`, `DenyAllMutations`) alongside `QueryAuthorizer`
 - [x] Standard `DbError` / `QueryError` / `AuthorizationError` / `ValidationErrors` → `ApiError` conversions (`appframe/crud/errors.blood`)
 - [x] Wired live end-to-end CRUD HTTP + WebSocket RPC surface in `examples/todo-backend/crud_api.blood` with full SQLite test suite
 
 ---
 
-## Phase 5: TypeScript & Zod SDK Generation (`appframe/sdk/`) *(Done)*
+## Phase 5: TypeScript & Zod SDK Generation (`appframe/sdk/` & `sdk-ts/`) *(Done)*
 
 Generate end-to-end typed client SDKs from `ApiRouter` and `schema` descriptors (`caps: []`, zero `db/` coupling).
 
 - [x] `ApiSpec`, `RouteSpec`, `StreamRouteSpec`, and `ApiSpecError` extracted from `ApiRouter` (`appframe/sdk/spec.blood`)
 - [x] Query route schema & projection type generation from `QueryRouteSpec` (`appframe/sdk/query.blood`)
-- [x] TypeScript + Zod v4 emitters (`appframe/sdk/zod.blood`, `appframe/sdk/ts.blood`: `emit_ts`, `emit_ts_from_router`, `write_ts`) and unit/`MemFs` tests (`appframe/tests/sdk_tests.blood`)
+- [x] TypeScript + Zod v4 emitters with pluggable `TsExtension` trait (`appframe/sdk/zod.blood`, `appframe/sdk/ts.blood`: `emit_ts`, `emit_ts_with_ext`, `emit_ts_from_router`, `emit_ts_from_router_with_ext`, `write_ts`) and companion `sdk-ts/` TypeScript runtime client package
 
 ---
 
@@ -89,4 +89,4 @@ Generate end-to-end typed client SDKs from `ApiRouter` and `schema` descriptors 
 
 - [x] **`user_service`** (`services/user_service`, `caps: []`): `Tenant`, `User`, `UserSession` models, `Permission` / `AuthSession`, and `SessionQueryAuth` / `SessionMutationAuth` / `SessionRouteAuth` layers
 - [x] **`email_service`** (`services/email_service`, `caps: []`): `EmailId`, `Email`, `QueueEmailInput`, `email_schema`, and queue ops (`queue_email`, `list_pending_emails`, `mark_email_sent`)
-- [x] **Examples**: `examples/websocket-chat` (bidirectional `chat` + server-push `history` over `appframe_ws` + SDK check) and `examples/http-custom-permissions` (composed `user_service` + tenant-scoped `Document` + `appframe_http` + SDK check)
+- [x] **Examples**: `examples/backend-example` (multi-service `user_service` + `invoice_service` CRUD, transactional batching, middleware, async `clock` WS stream, SDK check), `examples/websocket-chat` (bidirectional `chat` + server-push `history` over `appframe_ws` + SDK check), and `examples/http-custom-permissions` (composed `user_service` + tenant-scoped `Document` + `appframe_http` + SDK check)

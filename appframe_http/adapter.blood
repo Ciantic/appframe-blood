@@ -200,6 +200,19 @@ pub fn handle_http_request_with_auth(
     to_http_response(appframe.dispatch_http_with_auth(router, move api_req))
 }
 
+/// Adapts a Blood `http.Request` + body bytes through `appframe.dispatch_batch_request`.
+pub fn handle_batch_http_request(
+    router: appframe.ApiRouter,
+    req: http.Request,
+    body: [u8],
+) -> http.Response needs { appframe.ApiDispatch, appframe.ApiTransaction } {
+    let api_req = match try to_api_request(req, body) {
+        .Ok(r) => move r,
+        .Err(err) => return error_to_http_response(err),
+    }
+    to_http_response(appframe.dispatch_batch_request(router, api_req))
+}
+
 /// Validates `Sec-WebSocket-Key` on `req` and returns either a `101 Switching Protocols`
 /// `http.Outcome.Upgrade` or an RFC 9457 `400 Bad Request` reply.
 pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outcome {
