@@ -1,0 +1,67 @@
+namespace user_service
+
+/// Strongly-typed UUIDv7 identifier for tenant records.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct TenantId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for TenantId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("TenantId", .UuidV7)
+    }
+}
+
+pub fn TenantId.text(id: TenantId) -> str {
+    id.value.text()
+}
+
+/// Strongly-typed UUIDv7 identifier for user records.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct UserId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for UserId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("UserId", .UuidV7)
+    }
+}
+
+pub fn UserId.text(id: UserId) -> str {
+    id.value.text()
+}
+
+/// Strongly-typed UUIDv7 identifier for user session records.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct UserSessionId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for UserSessionId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("UserSessionId", .UuidV7)
+    }
+}
+
+pub fn UserSessionId.text(id: UserSessionId) -> str {
+    id.value.text()
+}
+
+/// Transparent database wrapper for email addresses.
+@derive(Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "text", sqlite_type: "text")
+pub struct EmailAddress { pub value: str }
+
+impl appframe.Schema for EmailAddress {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("EmailAddress", .Email)
+    }
+}
+
+/// Transparent database wrapper for hashed session tokens.
+@derive(Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "text", sqlite_type: "text")
+pub struct SessionTokenHash { pub value: str }

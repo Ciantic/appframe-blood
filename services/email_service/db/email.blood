@@ -1,0 +1,70 @@
+namespace email_service
+
+/// Strongly-typed UUIDv7 identifier for queued email records.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct EmailId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for EmailId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("EmailId", .UuidV7)
+    }
+}
+
+/// Persistent queued email row (`email` table).
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "email")
+pub struct Email {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
+    pub id: EmailId,
+    pub from_addr: str,
+    @appframe.Model(query_ops: "eq, ilike")
+    pub to_addr: str,
+    @appframe.Model(query_ops: "eq, ilike")
+    pub subject: str,
+    pub body: str,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "is_null, is_not_null, gte, lte",
+        orderable: true,
+    )
+    pub sent_at: Option<str> = .None,
+    @appframe.Model(
+        created_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+        orderable: true,
+    )
+    pub created_at: str,
+    @appframe.Model(
+        updated_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+    )
+    pub updated_at: str,
+    @appframe.Model(version: true, pg_default: "0", sqlite_default: "0")
+    pub version: i64,
+}
+
+/// Validated input DTO for queueing a new outbound email.
+@derive(Eq, Show, std.Json, appframe.Schema, appframe.Validate)
+pub struct QueueEmailInput {
+    @appframe.Validate(email: true)
+    @appframe.Schema(email: true)
+    pub from_addr: str,
+    @appframe.Validate(email: true)
+    @appframe.Schema(email: true)
+    pub to_addr: str,
+    @appframe.Validate(trimmed_non_empty: true, max_len: 200)
+    @appframe.Schema(min_len: 1, max_len: 200)
+    pub subject: str,
+    @appframe.Validate(non_empty: true)
+    @appframe.Schema(min_len: 1)
+    pub body: str,
+}

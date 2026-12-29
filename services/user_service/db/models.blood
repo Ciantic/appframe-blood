@@ -1,0 +1,145 @@
+namespace user_service
+
+/// Persistent tenant row (`tenant` table).
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "tenant")
+pub struct Tenant {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
+    pub id: TenantId,
+    @appframe.Model(query_ops: "eq, ilike")
+    pub name: str,
+    @appframe.Model(
+        created_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+        orderable: true,
+    )
+    pub created_at: str,
+    @appframe.Model(
+        updated_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+    )
+    pub updated_at: str,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "is_null, is_not_null, gte, lte",
+        orderable: true,
+    )
+    pub deleted_at: Option<str> = .None,
+    @appframe.Model(version: true, pg_default: "0", sqlite_default: "0")
+    pub version: i64,
+}
+
+/// Persistent user row (`user` table).
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(
+    table: "user",
+    relations: "sessions: UserSession | Many | id -> user_id [inverse = user]",
+)
+pub struct User {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
+    pub id: UserId,
+    @appframe.Model(unique: true, query_ops: "eq, ilike")
+    pub email: EmailAddress,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "is_null, is_not_null, gte, lte",
+        orderable: true,
+    )
+    pub email_verified_at: Option<str> = .None,
+    @appframe.Model(
+        created_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+        orderable: true,
+    )
+    pub created_at: str,
+    @appframe.Model(
+        updated_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+    )
+    pub updated_at: str,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "is_null, is_not_null, gte, lte",
+        orderable: true,
+    )
+    pub deleted_at: Option<str> = .None,
+    @appframe.Model(version: true, pg_default: "0", sqlite_default: "0")
+    pub version: i64,
+}
+
+/// Persistent user session row (`user_session` table).
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "user_session")
+pub struct UserSession {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
+    pub id: UserSessionId,
+    @appframe.Model(fk_table: "user", fk_column: "id", fk_on_delete: .Cascade, query_ops: "eq, any")
+    pub user_id: UserId,
+    @appframe.Model(unique: true, query_ops: "eq")
+    pub token_hash: SessionTokenHash,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "gte, lte",
+        orderable: true,
+    )
+    pub expires_at: str,
+    @appframe.Model(
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        query_ops: "is_null, is_not_null, gte, lte",
+        orderable: true,
+    )
+    pub revoked_at: Option<str> = .None,
+    @appframe.Model(
+        created_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+        orderable: true,
+    )
+    pub created_at: str,
+    @appframe.Model(
+        updated_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+    )
+    pub updated_at: str,
+    @appframe.Model(version: true, pg_default: "0", sqlite_default: "0")
+    pub version: i64,
+}
+
+/// Schema descriptor for the reusable `user` service.
+pub fn user_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("user")
+        .add_model(Tenant.meta())
+        .add_model(User.meta())
+        .add_model(UserSession.meta())
+}
+
+/// Query graph registering `Tenant`, `User`, and `UserSession` with derived inverse relations.
+pub fn user_query_graph() -> appframe.QueryGraph fails { appframe.QueryError } {
+    appframe.QueryGraph.new()
+        .add<Tenant.Column>()
+        .add<User.Column>()
+        .add<UserSession.Column>()
+        .derive_inverses()?
+}

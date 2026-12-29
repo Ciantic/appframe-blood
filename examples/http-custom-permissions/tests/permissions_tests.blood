@@ -1,0 +1,178 @@
+namespace http_custom_permissions
+
+priv fn parse_raw_request(raw: str) -> http.Request fails { appframe.ApiError } {
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let last_scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut last_scan, 1024u64 * 1024u64) {
+        .Whole { req } => http.Request.from_wire(req, move rx),
+        other => fail appframe.ApiError.bad_request("expected whole HTTP request, got: ${std.text.show(other)}"),
+    }
+}
+
+priv fn make_http_request(method: str, target: str, body: str) -> http.Request fails { appframe.ApiError } {
+    let raw = if body.is_empty() {
+        "${method} ${target} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    } else {
+        "${method} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+    }
+    parse_raw_request(raw)?
+}
+
+priv fn make_uuid(suffix: str) -> appframe.UuidV7 fails { std.Malformed } {
+    appframe.UuidV7.parse("01950000-0000-7000-8000-${suffix}")?
+}
+
+test "composed docs schema validates, applies ddl, and verifies live sqlite" {
+    assert DocumentId.db_type().pg_type == "uuid"
+    assert DocumentId.db_type().sqlite_type == "text"
+    assert DocumentId.db_type().default_fn == "uuidv7"
+    assert appframe.Schema.schema<DocumentId>().describe() == "named(\"DocumentId\")"
+
+    let schema = docs_schema()?
+    assert schema.has_service("user")
+    assert schema.has_service("docs")
+    assert schema.has_table("tenant")
+    assert schema.has_table("user")
+    assert schema.has_table("user_session")
+    assert schema.has_table("document")
+
+    let bound = appframe.BoundDatabase.new(move schema)?
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            bound.apply_ddl()?
+            let verification = bound.verify()?
+            assert verification.is_ok()
+            verification.assert_ok()?
+        }
+    }
+}
+
+test "custom permissions enforce auth, tenant isolation, scoped mutations, and global admin audit" {
+    let router = docs_router()?
+    let bound = appframe.BoundDatabase.new(docs_schema()?)?
+
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide {
+            appframe.sqlite.SqliteSession(db),
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+        } {
+            bound.apply_ddl()?
+
+            // Seed two tenants with explicit UUIDs for deterministic isolation assertions.
+            let tenant_a_id = user_service.TenantId { value: make_uuid("000000000001")? }
+            let tenant_b_id = user_service.TenantId { value: make_uuid("000000000002")? }
+            let user_a_id = user_service.UserId { value: make_uuid("000000000011")? }
+            let admin_id = user_service.UserId { value: make_uuid("000000000099")? }
+
+            let _tenants: Vec<user_service.Tenant> = user_service.Tenant.insert([
+                user_service.Tenant.Insert { id: .Some(tenant_a_id), name: "Tenant A" },
+                user_service.Tenant.Insert { id: .Some(tenant_b_id), name: "Tenant B" },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+
+            let _docs: Vec<Document> = Document.insert([
+                Document.Insert {
+                    id: .Some(DocumentId { value: make_uuid("000000000101")? }),
+                    tenant_id: tenant_a_id,
+                    title: "Tenant A Roadmap",
+                    classification: "internal",
+                },
+                Document.Insert {
+                    id: .Some(DocumentId { value: make_uuid("000000000102")? }),
+                    tenant_id: tenant_a_id,
+                    title: "Tenant A Budget",
+                    classification: "confidential",
+                },
+                Document.Insert {
+                    id: .Some(DocumentId { value: make_uuid("000000000201")? }),
+                    tenant_id: tenant_b_id,
+                    title: "Tenant B Secret",
+                    classification: "restricted",
+                },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+
+            // Tenant A reader session (only documents:read on Tenant A).
+            let tenant_a_reader = user_service.AuthSession.new(user_a_id, .Some(tenant_a_id))
+                .with_tenant_grant(tenant_a_id, "documents:read")
+
+            // Unauthenticated -> 401 Unauthorized.
+            provide {
+                user_service.SessionRouteAuth(.None),
+                user_service.SessionQueryAuth(tenant_a_reader.clone()),
+                user_service.SessionMutationAuth(tenant_a_reader.clone()),
+                DocsDispatch(tenant_a_id),
+            } {
+                let req = make_http_request("GET", "/documents", "")?
+                let res = appframe.http.handle_http_request_with_auth(router, req, req.body_bytes())
+                assert res.status == 401u16
+            }
+
+            // Tenant A reader -> GET /documents returns only Tenant A's documents.
+            provide {
+                user_service.SessionRouteAuth(.Some(tenant_a_reader.clone())),
+                user_service.SessionQueryAuth(tenant_a_reader.clone()),
+                user_service.SessionMutationAuth(tenant_a_reader.clone()),
+                DocsDispatch(tenant_a_id),
+            } {
+                let q_req = make_http_request("GET", "/documents", "")?
+                let q_res = appframe.http.handle_http_request_with_auth(router, q_req, q_req.body_bytes())
+                assert q_res.status == 200u16
+                let q_text = std.text.from_utf8_slice(q_res.body.as_bytes())?
+                assert q_text.contains("Tenant A Roadmap")
+                assert q_text.contains("Tenant A Budget")
+                assert !q_text.contains("Tenant B Secret")
+
+                // Without documents:create -> POST /documents returns 403 Forbidden.
+                let c_req = make_http_request(
+                    "POST",
+                    "/documents",
+                    r#"{"title":"Unauthorized Doc","classification":"internal"}"#,
+                )?
+                let c_res = appframe.http.handle_http_request_with_auth(router, c_req, c_req.body_bytes())
+                assert c_res.status == 403u16
+
+                // Without global audit:run -> POST /admin/audit returns 403 Forbidden.
+                let a_req = make_http_request("POST", "/admin/audit", "")?
+                let a_res = appframe.http.handle_http_request_with_auth(router, a_req, a_req.body_bytes())
+                assert a_res.status == 403u16
+            }
+
+            // Global admin with audit:run -> POST /admin/audit returns 200 OK.
+            let global_admin = user_service.AuthSession.new(admin_id)
+                .with_global_grant("audit:run")
+            provide {
+                user_service.SessionRouteAuth(.Some(global_admin.clone())),
+                user_service.SessionQueryAuth(global_admin.clone()),
+                user_service.SessionMutationAuth(global_admin.clone()),
+                DocsDispatch(tenant_a_id),
+            } {
+                let a_req = make_http_request("POST", "/admin/audit", "")?
+                let a_res = appframe.http.handle_http_request_with_auth(router, a_req, a_req.body_bytes())
+                assert a_res.status == 200u16
+                let a_text = std.text.from_utf8_slice(a_res.body.as_bytes())?
+                let summary = std.json.decode<AuditSummary>(a_text)?
+                assert summary.status == "ok"
+                assert summary.total_documents == 3u64
+            }
+        }
+    }
+}
+
+test "emit_ts_from_router emits requireAuth, permissions, and scopedPermissions" {
+    let files = appframe.emit_ts_from_router(docs_router()?)?
+    assert files.operations_ts.contains("requireAuth: true")
+    assert files.operations_ts.contains("scopedPermissions: [\"documents:read\"]")
+    assert files.operations_ts.contains("scopedPermissions: [\"documents:create\"]")
+    assert files.operations_ts.contains("permissions: [\"audit:run\"]")
+    assert files.operations_ts.contains("operationId: \"documents.query\"")
+    assert files.operations_ts.contains("operationId: \"documents.create\"")
+    assert files.operations_ts.contains("operationId: \"admin.audit\"")
+}

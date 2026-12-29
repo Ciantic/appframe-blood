@@ -1,0 +1,236 @@
+namespace user_service
+
+/// One permission check: global, tenant-scoped, user-scoped, or tenant+user-scoped.
+@derive(Eq, Show)
+pub enum Permission {
+    Global { scope: str, action: str },
+    Tenant { tenant_id: TenantId, scope: str, action: str },
+    User { user_id: UserId, scope: str, action: str },
+    TenantUser { tenant_id: TenantId, user_id: UserId, scope: str, action: str },
+}
+
+pub fn Permission.global(scope: str, action: str) -> Permission {
+    .Global { scope: scope.clone(), action: action.clone() }
+}
+
+pub fn Permission.tenant(tenant_id: TenantId, scope: str, action: str) -> Permission {
+    .Tenant { tenant_id, scope: scope.clone(), action: action.clone() }
+}
+
+pub fn Permission.user(user_id: UserId, scope: str, action: str) -> Permission {
+    .User { user_id, scope: scope.clone(), action: action.clone() }
+}
+
+pub fn Permission.tenant_user(
+    tenant_id: TenantId,
+    user_id: UserId,
+    scope: str,
+    action: str,
+) -> Permission {
+    .TenantUser { tenant_id, user_id, scope: scope.clone(), action: action.clone() }
+}
+
+/// Splits a `"scope:action"` grant string on the first `:`.
+/// Returns `.None` if `:` is absent or either side is empty.
+pub fn Permission.parse_grant(s: str) -> Option<(str, str)> {
+    match try s.find(":") {
+        .Ok(idx) => {
+            if idx == 0u64 || idx + 1u64 >= s.len() {
+                return .None
+            }
+            .Some((s[0..idx].clone(), s[(idx + 1u64)..s.len()].clone()))
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn grant_matches(grant: str, scope: str, action: str) -> bool {
+    if grant == "*" {
+        return true
+    }
+    match Permission.parse_grant(grant) {
+        .Some((gs, ga)) => gs == scope && (ga == "*" || ga == action),
+        .None => false,
+    }
+}
+
+priv fn grants_match(grants: [str], scope: str, action: str) -> bool {
+    for grant in grants {
+        if grant_matches(grant, scope, action) {
+            return true
+        }
+    }
+    false
+}
+
+/// Authenticated session carrying global, per-tenant, and user-scoped `scope:action` grants.
+@derive(Eq, Show)
+pub struct AuthSession {
+    pub user_id: UserId,
+    pub tenant_id: Option<TenantId> = .None,
+    pub global_grants: Vec<str> = [],
+    pub tenant_grants: Map<str, Vec<str>>,
+    pub user_grants: Vec<str> = [],
+}
+
+pub fn AuthSession.new(user_id: UserId, tenant_id: Option<TenantId> = .None) -> AuthSession {
+    AuthSession {
+        user_id,
+        tenant_id,
+        global_grants: [],
+        tenant_grants: Map.new(),
+        user_grants: [],
+    }
+}
+
+pub fn AuthSession.with_global_grant(move s: AuthSession, grant: str) -> AuthSession {
+    if !s.global_grants.contains(grant) {
+        s.global_grants.push(grant.clone())
+    }
+    s
+}
+
+pub fn AuthSession.with_tenant_grant(
+    move s: AuthSession,
+    tenant_id: TenantId,
+    grant: str,
+) -> AuthSession {
+    let key = tenant_id.text()
+    let list: Vec<str> = match s.tenant_grants.lookup(key) {
+        .Some(existing) => existing,
+        .None => [],
+    }
+    if !list.contains(grant) {
+        list.push(grant.clone())
+    }
+    s.tenant_grants.insert(move key, move list)
+    s
+}
+
+pub fn AuthSession.with_user_grant(move s: AuthSession, grant: str) -> AuthSession {
+    if !s.user_grants.contains(grant) {
+        s.user_grants.push(grant.clone())
+    }
+    s
+}
+
+priv fn has_tenant_grant(s: AuthSession, tenant_id: TenantId, scope: str, action: str) -> bool {
+    match s.tenant_grants.get_view(tenant_id.text()) {
+        .Some(grants) => grants_match(grants.view_of(), scope, action),
+        .None => false,
+    }
+}
+
+/// Evaluates whether `s` satisfies `perm`.
+///
+/// - A global grant (`"scope:action"`, `"scope:*"`, or `"*"`) satisfies all permission shapes.
+/// - A tenant grant on `tenant_id` satisfies `Tenant` and `TenantUser` for that tenant.
+/// - A user grant satisfies `User` when `user_id == s.user_id`, and `TenantUser` when
+///   `user_id == s.user_id` and `s.tenant_id == .Some(tenant_id)`.
+pub fn AuthSession.has_permission(s: AuthSession, perm: Permission) -> bool {
+    match perm {
+        .Global { scope, action } => grants_match(s.global_grants.view_of(), scope, action),
+        .Tenant { tenant_id, scope, action } => {
+            grants_match(s.global_grants.view_of(), scope, action)
+                || has_tenant_grant(s, tenant_id, scope, action)
+        },
+        .User { user_id, scope, action } => {
+            grants_match(s.global_grants.view_of(), scope, action)
+                || (user_id == s.user_id && grants_match(s.user_grants.view_of(), scope, action))
+        },
+        .TenantUser { tenant_id, user_id, scope, action } => {
+            grants_match(s.global_grants.view_of(), scope, action)
+                || has_tenant_grant(s, tenant_id, scope, action)
+                || (user_id == s.user_id
+                    && s.tenant_id == .Some(tenant_id)
+                    && grants_match(s.user_grants.view_of(), scope, action))
+        },
+    }
+}
+
+/// Fails with `ApiError.Forbidden` when `s` does not satisfy `perm`.
+pub fn AuthSession.authorize(s: AuthSession, perm: Permission) fails { appframe.ApiError } {
+    if !s.has_permission(perm) {
+        fail .Forbidden
+    }
+}
+
+/// `QueryAuthorizer` effect layer backed by an authenticated `AuthSession`.
+/// Global checks require global grants; tenant grants are never promoted to global access.
+pub layer SessionQueryAuth(session: AuthSession): appframe.QueryAuthorizer {
+    fn scope() -> appframe.QueryScope {
+        match session.tenant_id {
+            .Some(tid) => .Tenant { id: std.json.Value.Str(tid.text()) },
+            .None => .Global,
+        }
+    }
+
+    fn allows(scope: appframe.QueryScope, permission: str) -> bool {
+        let .Some((perm_scope, perm_action)) = Permission.parse_grant(permission) else {
+            return false
+        }
+        match scope {
+            .Global => session.has_permission(Permission.global(perm_scope, perm_action)),
+            .Tenant { id } => {
+                match id {
+                    .Str(text) => {
+                        match try appframe.UuidV7.parse(text) {
+                            .Ok(uuid) => {
+                                session.has_permission(
+                                    Permission.tenant(TenantId { value: uuid }, perm_scope, perm_action),
+                                )
+                            },
+                            .Err(_) => false,
+                        }
+                    },
+                    _ => false,
+                }
+            },
+        }
+    }
+}
+
+/// `MutationAuthorizer` effect layer backed by an authenticated `AuthSession`.
+/// Checks `"${model}:${op.permission_verb()}"` against the session's tenant scope when set,
+/// or globally otherwise.
+pub layer SessionMutationAuth(session: AuthSession): appframe.MutationAuthorizer {
+    fn authorize_mutation(
+        model: str,
+        op: appframe.MutationOp,
+        _batch_len: u64,
+    ) fails { appframe.ApiError } {
+        let action = op.permission_verb()
+        let perm = match session.tenant_id {
+            .Some(tid) => Permission.tenant(tid, model, action),
+            .None => Permission.global(model, action),
+        }
+        session.authorize(perm)?
+    }
+}
+
+/// `ApiAuthenticator` effect layer backed by an optional `AuthSession`.
+/// Fails with `ApiError.Unauthorized` when `.None`, and checks every declared global and
+/// scoped permission on `meta` when `.Some(s)`.
+pub layer SessionRouteAuth(session: Option<AuthSession>): appframe.ApiAuthenticator {
+    fn authenticate(_req: appframe.ApiRequest, meta: appframe.RouteMeta) fails { appframe.ApiError } {
+        let .Some(s) = session else {
+            fail .Unauthorized
+        }
+        for p in meta.permissions {
+            let .Some((perm_scope, perm_action)) = Permission.parse_grant(p) else {
+                fail .Forbidden
+            }
+            s.authorize(Permission.global(perm_scope, perm_action))?
+        }
+        for p in meta.scoped_permissions {
+            let .Some((perm_scope, perm_action)) = Permission.parse_grant(p) else {
+                fail .Forbidden
+            }
+            let perm = match s.tenant_id {
+                .Some(tid) => Permission.tenant(tid, perm_scope, perm_action),
+                .None => Permission.global(perm_scope, perm_action),
+            }
+            s.authorize(perm)?
+        }
+    }
+}

@@ -1,0 +1,67 @@
+namespace email_service
+
+/// Validates `input`, generates a UUIDv7 primary key when the dialect has no SQL default,
+/// inserts a new row into `email`, and returns the stored [[Email]].
+pub fn queue_email(
+    input: QueueEmailInput,
+) -> Email needs { appframe.DbSession, std.sys.Clock, std.sys.Random } fails { appframe.ApiError } {
+    match appframe.validate(input) {
+        .Ok(()) => (),
+        .Err(errors) => fail appframe.ApiError.validation(move errors),
+    }
+
+    let inserted: Vec<Email> = try {
+        Email.insert([
+            Email.Insert {
+                from_addr: input.from_addr.clone(),
+                to_addr: input.to_addr.clone(),
+                subject: input.subject.clone(),
+                body: input.body.clone(),
+            },
+        ])
+            .with_defaults(appframe.DbSession.dialect())?
+            .execute_full()?
+    } catch {
+        err => fail appframe.db_error_to_api(err),
+    }
+
+    if inserted.len() != 1u64 {
+        fail appframe.ApiError.internal("expected 1 inserted email row, got ${inserted.len()}")
+    }
+    inserted[0].clone()
+}
+
+/// Returns up to `limit` queued emails that have not yet been marked sent, oldest first.
+pub fn list_pending_emails(
+    limit: u32 = 50u32,
+) -> Vec<Email> needs { appframe.DbSession } fails { appframe.DbError } {
+    let f = Email.fields()
+    Email.query()
+        .filters([f.sent_at__is_null.bind(true)])
+        .order_by([f.created_at__order.asc()])
+        .limit(limit)
+        .fetch_all()?
+}
+
+/// Marks the email identified by `id` as sent at `sent_at`, guarding against stale `version`.
+pub fn mark_email_sent(
+    id: EmailId,
+    version: i64,
+    sent_at: str,
+) -> Email needs { appframe.DbSession } fails { appframe.DbError } {
+    let updated: Vec<Email> = Email.patch([
+        Email.Patch {
+            id,
+            version,
+            sent_at: .Set { value: sent_at.clone() },
+        },
+    ]).execute_full()?
+
+    if updated.len() != 1u64 {
+        fail appframe.DbError.Cardinality {
+            path: "email",
+            message: "expected 1 updated email row, got ${updated.len()}",
+        }
+    }
+    updated[0].clone()
+}

@@ -85,8 +85,8 @@ Generate end-to-end typed client SDKs from `ApiRouter` and `schema` descriptors 
 
 ---
 
-## Phase 6: Reusable Services & Examples
+## Phase 6: Reusable Services & Examples *(Done)*
 
-- [ ] **`user_service`**: Tenants, users, sessions, roles, and permission policies built on `appframe`
-- [ ] **`email_service`**: Email queue and template models built on `appframe`
-- [ ] **Examples**: WebSocket chat (`example-websocket-chat` equivalent) and custom HTTP permissions (`http-custom-permissions` equivalent)
+- [x] **`user_service`** (`services/user_service`, `caps: []`): `Tenant`, `User`, `UserSession` models, `Permission` / `AuthSession`, and `SessionQueryAuth` / `SessionMutationAuth` / `SessionRouteAuth` layers
+- [x] **`email_service`** (`services/email_service`, `caps: []`): `EmailId`, `Email`, `QueueEmailInput`, `email_schema`, and queue ops (`queue_email`, `list_pending_emails`, `mark_email_sent`)
+- [x] **Examples**: `examples/websocket-chat` (bidirectional `chat` + server-push `history` over `appframe_ws` + SDK check) and `examples/http-custom-permissions` (composed `user_service` + tenant-scoped `Document` + `appframe_http` + SDK check)

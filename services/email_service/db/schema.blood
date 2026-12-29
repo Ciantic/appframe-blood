@@ -1,0 +1,13 @@
+namespace email_service
+
+/// Schema descriptor for the reusable `email` service.
+pub fn email_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("email")
+        .add_model(Email.meta())
+}
+
+/// Query graph registering the models reachable through exposed email queries.
+pub fn email_query_graph() -> appframe.QueryGraph {
+    appframe.QueryGraph.new()
+        .add<Email.Column>()
+}

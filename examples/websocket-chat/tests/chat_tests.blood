@@ -1,0 +1,171 @@
+namespace example_websocket_chat
+
+priv layer SeqRandom(move counter: std.sync.Atomic<u64>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seq = counter.fetch_add(1u64, .Relaxed)
+        let out: Vec<u8> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(if i == 1u64 { (seq & 255u64).to_u8() } else { 0u8 })
+            i = i + 1u64
+        }
+        out
+    }
+}
+
+priv layer NoRpcDispatch: appframe.ApiDispatch {
+    fn handle(_route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        fail appframe.ApiError.NotFound
+    }
+}
+
+test "chat schema validates and verifies live sqlite" {
+    assert ChatMessageId.db_type().pg_type == "uuid"
+    assert ChatMessageId.db_type().sqlite_type == "text"
+    assert ChatMessageId.db_type().default_fn == "uuidv7"
+    assert appframe.Schema.schema<ChatMessageId>().describe() == "named(\"ChatMessageId\")"
+
+    let schema = chat_schema()
+    schema.validate([])?
+    let ddl = schema.ddl(appframe.Dialect.Sqlite)
+    assert ddl.contains("CREATE TABLE \"chat_message\"")
+    assert ddl.contains("\"sender\" text NOT NULL")
+    assert ddl.contains("\"text\" text NOT NULL")
+    assert ddl.contains("\"sent_at\" text NOT NULL DEFAULT CURRENT_TIMESTAMP")
+
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            appframe.DbSession.exec_script(ddl)?
+            let live = appframe.DbSession.introspect()?
+            let drifts = schema.verify(live, appframe.Dialect.Sqlite)
+            assert drifts.is_empty()
+        }
+    }
+}
+
+test "multiplexed WebSocket chat persists messages, validates input, replays history, and unsubscribes" {
+    let router = chat_router()?
+    let config = appframe.ws.WsConfig.streams_only()
+
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        let rng = std.sync.Atomic.new(1u64)
+        provide {
+            appframe.sqlite.SqliteSession(db),
+            std.sys.Clock.Fixed,
+            SeqRandom(move rng),
+            NoRpcDispatch,
+            ChatStreamDispatch,
+        } {
+            appframe.DbSession.exec_script(chat_schema().ddl(appframe.Dialect.Sqlite))?
+            let state = appframe.ws.WsSessionState.new()
+
+            // Subscribe to bidirectional chat stream.
+            let sub_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"subscribe","id":"c1","operationId":"chat"}"#,
+            )
+            assert sub_frames.len() == 1u64
+            assert sub_frames[0] == r#"{"kind":"subscribed","id":"c1"}"#
+
+            // Send valid chat message -> event with persisted ChatEvent.
+            let msg1_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"stream_message","id":"c1","body":{"sender":"alice","text":"hello"}}"#,
+            )
+            assert msg1_frames.len() == 1u64
+            let msg1_json = std.json.Value.parse(msg1_frames[0])?
+            assert msg1_json.get_view("kind") == .Some(.Str { value: "event" })
+            assert msg1_json.get_view("id") == .Some(.Str { value: "c1" })
+            let ev1_str = match msg1_json.get_view("data") {
+                .Some(d) => d.encode(),
+                .None => {
+                    std.test.fail_msg("missing data in chat event: ${msg1_frames[0]}")
+                    ""
+                },
+            }
+            let ev1 = std.json.decode<ChatEvent>(ev1_str)?
+            assert ev1.sender == "alice"
+            assert ev1.text == "hello"
+            assert !ev1.sent_at.is_empty()
+
+            // Send second valid chat message.
+            let msg2_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"stream_message","id":"c1","body":{"sender":"bob","text":"world"}}"#,
+            )
+            assert msg2_frames.len() == 1u64
+            let msg2_json = std.json.Value.parse(msg2_frames[0])?
+            let ev2_str = match msg2_json.get_view("data") {
+                .Some(d) => d.encode(),
+                .None => {
+                    std.test.fail_msg("missing data in second chat event: ${msg2_frames[0]}")
+                    ""
+                },
+            }
+            let ev2 = std.json.decode<ChatEvent>(ev2_str)?
+            assert ev2.sender == "bob"
+            assert ev2.text == "world"
+
+            // Send blank text -> stream_error 422 validation error.
+            let bad_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"stream_message","id":"c1","body":{"sender":"alice","text":"   "}}"#,
+            )
+            assert bad_frames.len() == 1u64
+            assert bad_frames[0].contains("\"kind\":\"stream_error\"")
+            assert bad_frames[0].contains("\"status\":422")
+
+            // Subscribe to history -> subscribed, persisted events in chronological order, stream_end.
+            let hist_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"subscribe","id":"h1","operationId":"history"}"#,
+            )
+            assert hist_frames.len() == 4u64
+            assert hist_frames[0] == r#"{"kind":"subscribed","id":"h1"}"#
+            assert hist_frames[1].contains("\"kind\":\"event\"")
+            assert hist_frames[1].contains("\"sender\":\"alice\"")
+            assert hist_frames[1].contains("\"text\":\"hello\"")
+            assert hist_frames[2].contains("\"kind\":\"event\"")
+            assert hist_frames[2].contains("\"sender\":\"bob\"")
+            assert hist_frames[2].contains("\"text\":\"world\"")
+            assert hist_frames[3] == r#"{"kind":"stream_end","id":"h1"}"#
+
+            // Unsubscribe from chat -> stream_end.
+            let unsub_frames = appframe.ws.handle_ws_text(
+                router,
+                config,
+                mut state,
+                r#"{"kind":"unsubscribe","id":"c1"}"#,
+            )
+            assert unsub_frames.len() == 1u64
+            assert unsub_frames[0] == r#"{"kind":"stream_end","id":"c1"}"#
+        }
+    }
+}
+
+test "emit_ts_from_router emits defineStreamOperation for chat and history" {
+    let files = appframe.emit_ts_from_router(chat_router()?)?
+    assert files.operations_ts.contains("defineStreamOperation")
+    assert files.operations_ts.contains("export const chat = defineStreamOperation({")
+    assert files.operations_ts.contains("export const history = defineStreamOperation({")
+    assert files.operations_ts.contains("operationId: \"chat\"")
+    assert files.operations_ts.contains("operationId: \"history\"")
+    assert files.operations_ts.contains("kind: \"bidirectional\"")
+    assert files.operations_ts.contains("kind: \"server_push\"")
+    assert files.schemas_ts.contains("ChatEventSchema")
+    assert files.schemas_ts.contains("ChatInputSchema")
+}

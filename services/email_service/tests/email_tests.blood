@@ -1,0 +1,115 @@
+namespace email_service
+
+test "email schema validates and generates postgres and sqlite ddl" {
+    let id_dt = EmailId.db_type()
+    assert id_dt.pg_type == "uuid"
+    assert id_dt.sqlite_type == "text"
+    assert id_dt.pg_default == "uuidv7()"
+    assert id_dt.default_fn == "uuidv7"
+    assert appframe.Schema.schema<EmailId>().describe() == "named(\"EmailId\")"
+
+    let schema = email_schema()
+    schema.validate([])?
+
+    let sqlite_ddl = schema.ddl(appframe.Dialect.Sqlite)
+    assert sqlite_ddl.contains("CREATE TABLE \"email\"")
+    assert sqlite_ddl.contains("\"id\" text NOT NULL")
+    assert sqlite_ddl.contains("PRIMARY KEY (\"id\")")
+    assert sqlite_ddl.contains("\"from_addr\" text NOT NULL")
+    assert sqlite_ddl.contains("\"to_addr\" text NOT NULL")
+    assert sqlite_ddl.contains("\"subject\" text NOT NULL")
+    assert sqlite_ddl.contains("\"body\" text NOT NULL")
+    assert sqlite_ddl.contains("\"sent_at\" text")
+    assert sqlite_ddl.contains("\"created_at\" text NOT NULL DEFAULT CURRENT_TIMESTAMP")
+    assert sqlite_ddl.contains("\"updated_at\" text NOT NULL DEFAULT CURRENT_TIMESTAMP")
+    assert sqlite_ddl.contains("\"version\" integer NOT NULL DEFAULT 0")
+    assert !sqlite_ddl.contains("DEFAULT uuidv7()")
+
+    let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
+    assert pg_ddl.contains("CREATE TABLE \"email\"")
+    assert pg_ddl.contains("\"id\" uuid NOT NULL DEFAULT uuidv7()")
+    assert pg_ddl.contains("CONSTRAINT \"email_pkey\" PRIMARY KEY (\"id\")")
+    assert pg_ddl.contains("\"sent_at\" timestamptz")
+    assert pg_ddl.contains("\"created_at\" timestamptz NOT NULL DEFAULT now()")
+    assert pg_ddl.contains("\"updated_at\" timestamptz NOT NULL DEFAULT now()")
+    assert pg_ddl.contains("\"version\" bigint NOT NULL DEFAULT 0")
+
+    let graph = email_query_graph()
+    let parsed = graph.parse<Email.Column>(r#"{"filters":{"sent_at__is_null":true,"to_addr__ilike":"%@example.test"},"order_by":["created_at asc"],"limit":10}"#)?
+    assert parsed.raw().limit == .Some(10u32)
+}
+
+test "email schema verifies against live sqlite" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            appframe.DbSession.exec_script(email_schema().ddl(appframe.Dialect.Sqlite))?
+            let live = appframe.DbSession.introspect()?
+            let drifts = email_schema().verify(live, appframe.Dialect.Sqlite)
+            assert drifts.is_empty()
+        }
+    }
+}
+
+test "queue_email validates input, lists pending emails, and marks sent with optimistic lock" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            appframe.DbSession.exec_script(email_schema().ddl(appframe.Dialect.Sqlite))?
+
+            // Invalid email input fails with HTTP 422 validation error.
+            let bad_res = try queue_email(QueueEmailInput {
+                from_addr: "not-an-email",
+                to_addr: "also-bad",
+                subject: "   ",
+                body: "",
+            })
+            match bad_res {
+                .Err(err) => {
+                    assert err.status_code() == 422u16
+                    match err {
+                        appframe.ApiError.Validation { errors } => assert errors.len() == 4u64,
+                        _ => assert false,
+                    }
+                },
+                .Ok(_) => assert false,
+            }
+            assert list_pending_emails()?.is_empty()
+
+            // Valid email queues successfully with UUIDv7 id and version 0.
+            let queued = queue_email(QueueEmailInput {
+                from_addr: "noreply@example.test",
+                to_addr: "alice@example.test",
+                subject: "Welcome",
+                body: "Hello Alice!",
+            })?
+            assert queued.id.value.text().starts_with("00000000-0000-7")
+            assert queued.from_addr == "noreply@example.test"
+            assert queued.to_addr == "alice@example.test"
+            assert queued.subject == "Welcome"
+            assert queued.body == "Hello Alice!"
+            assert queued.sent_at is .None
+            assert queued.version == 0i64
+
+            let pending = list_pending_emails()?
+            assert pending.len() == 1u64
+            assert pending[0].id == queued.id
+
+            // Mark email as sent; version increments to 1 and pending list becomes empty.
+            let sent = mark_email_sent(queued.id, queued.version, "2026-12-29T23:05:00Z")?
+            assert sent.id == queued.id
+            assert sent.sent_at == .Some("2026-12-29T23:05:00Z")
+            assert sent.version == 1i64
+            assert list_pending_emails()?.is_empty()
+
+            // Re-marking with stale version fails with DbError.Conflict.
+            let stale_res = try mark_email_sent(queued.id, 0i64, "2026-12-29T23:06:00Z")
+            match stale_res {
+                .Err(appframe.DbError.Conflict { index, .. }) => assert index == 0u64,
+                _ => assert false,
+            }
+        }
+    }
+}

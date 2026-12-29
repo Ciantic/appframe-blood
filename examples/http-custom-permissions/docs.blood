@@ -1,0 +1,148 @@
+namespace http_custom_permissions
+
+pub const DOCS_ROUTE_QUERY: u32 = 1u32
+pub const DOCS_ROUTE_CREATE: u32 = 2u32
+pub const DOCS_ROUTE_AUDIT: u32 = 3u32
+
+/// Strongly-typed UUIDv7 identifier for document records.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct DocumentId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for DocumentId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("DocumentId", .UuidV7)
+    }
+}
+
+pub fn DocumentId.text(id: DocumentId) -> str {
+    id.value.text()
+}
+
+/// Tenant-scoped document model guarded by `documents:read`.
+@derive(Eq, Show, std.Json, appframe.Table, appframe.Schema)
+@appframe.Model(table: "document", permissions: "documents:read")
+pub struct Document {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq")
+    pub id: DocumentId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", query_ops: "eq")
+    pub tenant_id: user_service.TenantId,
+    @appframe.Model(orderable: true, query_ops: "eq, ilike")
+    pub title: str,
+    @appframe.Model(query_ops: "eq")
+    pub classification: str,
+    @appframe.Model(version: true, pg_default: "0", sqlite_default: "0")
+    pub version: i64,
+}
+
+/// Input payload for creating a tenant-scoped document.
+@derive(Eq, Show, std.Json, appframe.Schema, appframe.Validate)
+pub struct CreateDocumentInput {
+    @appframe.Validate(trimmed_non_empty: true)
+    @appframe.Schema(min_len: 1)
+    pub title: str,
+    @appframe.Validate(trimmed_non_empty: true)
+    @appframe.Schema(min_len: 1)
+    pub classification: str,
+}
+
+/// Summary payload returned by the global admin audit endpoint.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct AuditSummary {
+    pub status: str,
+    pub total_documents: u64,
+}
+
+/// Service schema fragment for the `docs` service depending on `user`.
+pub fn docs_service_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("docs")
+        .add_dependency("user")
+        .add_model(Document.meta())
+}
+
+/// Composed database schema combining `user_service.user_schema()` and `docs_service_schema()`.
+pub fn docs_schema() -> appframe.DatabaseSchema fails { appframe.SchemaError } {
+    appframe.DatabaseSchema.combine([
+        user_service.user_schema(),
+        docs_service_schema(),
+    ])?
+}
+
+/// Query graph registering `Document`.
+pub fn docs_query_graph() -> appframe.QueryGraph {
+    appframe.QueryGraph.new().add<Document.Column>()
+}
+
+/// HTTP router declaring global and tenant-scoped custom permission requirements.
+pub fn docs_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    let query_meta = appframe.RouteMeta.default()
+        .with_operation_id("documents.query")
+        .with_require_auth()
+        .add_scoped_permission("documents:read")
+
+    let create_meta = appframe.RouteMeta {
+        operation_id: .Some("documents.create"),
+        require_auth: true,
+        scoped_permissions: ["documents:create"],
+        body_schema: .Some(appframe.Schema.schema<CreateDocumentInput>()),
+        output_schema: .Some(appframe.Schema.schema<Document>()),
+    }
+
+    let audit_meta = appframe.RouteMeta {
+        operation_id: .Some("admin.audit"),
+        require_auth: true,
+        permissions: ["audit:run"],
+        output_schema: .Some(appframe.Schema.schema<AuditSummary>()),
+    }
+
+    appframe.ApiRouter.new()
+        .add_http(DOCS_ROUTE_QUERY, .Get, "/documents", move query_meta)?
+        .add_http(DOCS_ROUTE_CREATE, .Post, "/documents", move create_meta)?
+        .add_http(DOCS_ROUTE_AUDIT, .Post, "/admin/audit", move audit_meta)?
+}
+
+/// Request dispatcher executing tenant-scoped document queries, creations, and global audits.
+pub layer DocsDispatch(tenant_id: user_service.TenantId): appframe.ApiDispatch needs {
+    appframe.DbSession,
+    appframe.QueryAuthorizer,
+    appframe.MutationAuthorizer,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == DOCS_ROUTE_QUERY {
+            return appframe.crud_query<Document.Column>(req, docs_query_graph())?
+        }
+        if route_id == DOCS_ROUTE_CREATE {
+            let input = req.validated_json<CreateDocumentInput>()?
+            appframe.MutationAuthorizer.authorize_mutation("documents", .Insert, 1u64)?
+            let inserted: Vec<Document> = try {
+                Document.insert([
+                    Document.Insert {
+                        tenant_id,
+                        title: input.title.clone(),
+                        classification: input.classification.clone(),
+                    },
+                ])
+                    .with_defaults(appframe.DbSession.dialect())?
+                    .execute_full()?
+            } catch {
+                e => fail appframe.db_error_to_api(e),
+            }
+            return appframe.ApiResponse.created_json(inserted[0].clone())
+        }
+        if route_id == DOCS_ROUTE_AUDIT {
+            let docs: Vec<Document> = try {
+                Document.query().fetch_all()?
+            } catch {
+                e => fail appframe.db_error_to_api(e),
+            }
+            return appframe.ApiResponse.ok_json(AuditSummary {
+                status: "ok",
+                total_documents: docs.len(),
+            })
+        }
+        fail appframe.ApiError.NotFound
+    }
+}

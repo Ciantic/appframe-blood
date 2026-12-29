@@ -1,0 +1,352 @@
+namespace user_service
+
+priv layer OkDispatch: appframe.ApiDispatch {
+    fn handle(_route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        appframe.ApiResponse.text(200u16, "ok")
+    }
+}
+
+priv fn make_uuid(suffix: str) -> appframe.UuidV7 fails { std.Malformed } {
+    appframe.UuidV7.parse("01950000-0000-7000-8000-${suffix}")?
+}
+
+test "user schema validates, generates postgres and sqlite ddl, and verifies live sqlite" {
+    assert TenantId.db_type().pg_type == "uuid"
+    assert TenantId.db_type().sqlite_type == "text"
+    assert TenantId.db_type().pg_default == "uuidv7()"
+    assert TenantId.db_type().default_fn == "uuidv7"
+    assert appframe.Schema.schema<TenantId>().describe() == "named(\"TenantId\")"
+    assert appframe.Schema.schema<UserId>().describe() == "named(\"UserId\")"
+    assert appframe.Schema.schema<UserSessionId>().describe() == "named(\"UserSessionId\")"
+    assert appframe.Schema.schema<EmailAddress>().describe() == "named(\"EmailAddress\")"
+    assert EmailAddress.db_type().pg_type == "text"
+    assert EmailAddress.db_type().sqlite_type == "text"
+    assert SessionTokenHash.db_type().pg_type == "text"
+    assert SessionTokenHash.db_type().sqlite_type == "text"
+
+    let schema = user_schema()
+    schema.validate([])?
+
+    let sqlite_ddl = schema.ddl(appframe.Dialect.Sqlite)
+    assert sqlite_ddl.contains("CREATE TABLE \"tenant\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"user\"")
+    assert sqlite_ddl.contains("CREATE TABLE \"user_session\"")
+    assert sqlite_ddl.contains("REFERENCES \"user\" (\"id\") ON DELETE CASCADE")
+    assert sqlite_ddl.contains("\"email\" text NOT NULL UNIQUE")
+    assert sqlite_ddl.contains("\"token_hash\" text NOT NULL UNIQUE")
+    assert sqlite_ddl.contains("\"deleted_at\" text")
+    assert sqlite_ddl.contains("\"revoked_at\" text")
+    assert !sqlite_ddl.contains("DEFAULT uuidv7()")
+
+    let pg_ddl = schema.ddl(appframe.Dialect.Postgres)
+    assert pg_ddl.contains("CREATE TABLE \"tenant\"")
+    assert pg_ddl.contains("CREATE TABLE \"user\"")
+    assert pg_ddl.contains("CREATE TABLE \"user_session\"")
+    assert pg_ddl.contains("\"id\" uuid NOT NULL DEFAULT uuidv7()")
+    assert pg_ddl.contains("CONSTRAINT \"tenant_pkey\" PRIMARY KEY (\"id\")")
+    assert pg_ddl.contains("CONSTRAINT \"user_pkey\" PRIMARY KEY (\"id\")")
+    assert pg_ddl.contains("CONSTRAINT \"user_session_pkey\" PRIMARY KEY (\"id\")")
+    assert pg_ddl.contains("REFERENCES \"user\" (\"id\") ON DELETE CASCADE")
+    assert pg_ddl.contains("\"email_verified_at\" timestamptz")
+    assert pg_ddl.contains("\"expires_at\" timestamptz NOT NULL")
+    assert pg_ddl.contains("\"revoked_at\" timestamptz")
+    assert pg_ddl.contains("\"version\" bigint NOT NULL DEFAULT 0")
+
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            appframe.DbSession.exec_script(sqlite_ddl)?
+            let live = appframe.DbSession.introspect()?
+            let drifts = schema.verify(live, appframe.Dialect.Sqlite)
+            assert drifts.is_empty()
+        }
+    }
+}
+
+test "tenant, user, and session CRUD with cascade delete, soft delete, revocation, optimistic lock, and inverse relation" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            appframe.DbSession.exec_script(user_schema().ddl(appframe.Dialect.Sqlite))?
+
+            // Create and soft-delete a Tenant.
+            let inserted_tenants: Vec<Tenant> = Tenant.insert([
+                Tenant.Insert { name: "Acme Corp" },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+            assert inserted_tenants.len() == 1u64
+            let tenant = inserted_tenants[0].clone()
+            assert tenant.name == "Acme Corp"
+            assert tenant.deleted_at is .None
+            assert tenant.version == 0i64
+
+            let soft_deleted_tenants: Vec<Tenant> = Tenant.patch([
+                Tenant.Patch {
+                    id: tenant.id,
+                    version: tenant.version,
+                    deleted_at: .Set { value: "2026-12-29T23:10:00Z" },
+                },
+            ]).execute_full()?
+            assert soft_deleted_tenants.len() == 1u64
+            assert soft_deleted_tenants[0].deleted_at == .Some("2026-12-29T23:10:00Z")
+            assert soft_deleted_tenants[0].version == 1i64
+
+            // Optimistic locking conflict on stale tenant version.
+            let stale_tenant = try Tenant.patch([
+                Tenant.Patch {
+                    id: tenant.id,
+                    version: 0i64,
+                    name: .Set { value: "Stale Name" },
+                },
+            ]).execute_full()
+            match stale_tenant {
+                .Err(appframe.DbError.Conflict { index, .. }) => assert index == 0u64,
+                _ => assert false,
+            }
+
+            // Create a User and a UserSession linked by FK.
+            let inserted_users: Vec<User> = User.insert([
+                User.Insert { email: EmailAddress { value: "alice@example.test" } },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+            assert inserted_users.len() == 1u64
+            let user = inserted_users[0].clone()
+            assert user.email == EmailAddress { value: "alice@example.test" }
+            assert user.email_verified_at is .None
+            assert user.deleted_at is .None
+            assert user.version == 0i64
+
+            let inserted_sessions: Vec<UserSession> = UserSession.insert([
+                UserSession.Insert {
+                    user_id: user.id,
+                    token_hash: SessionTokenHash { value: "sha256:tok-1" },
+                    expires_at: "2027-01-01T00:00:00Z",
+                },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+            assert inserted_sessions.len() == 1u64
+            let sess = inserted_sessions[0].clone()
+            assert sess.user_id == user.id
+            assert sess.token_hash == SessionTokenHash { value: "sha256:tok-1" }
+            assert sess.revoked_at is .None
+            assert sess.version == 0i64
+
+            // Derived inverse relation UserSession -> user works in QueryGraph.
+            let graph = user_query_graph()?
+            let _inverse = graph.relation<UserSession.Column, User.Column>(
+                appframe.relation_key<UserSession.Column>("user"),
+            )?
+            let spec = graph.route_spec("UserSession")?
+            let saw_user_rel = false
+            for ent in spec.entities {
+                if ent.entity_name == "UserSession" {
+                    for rel in ent.relations {
+                        if rel.name == "user" && rel.target_entity == "User" && rel.cardinality == .OptionalOne {
+                            saw_user_rel = true
+                        }
+                    }
+                }
+            }
+            assert saw_user_rel
+
+            let inv_q = graph.parse<UserSession.Column>(
+                r#"{"select":["token_hash"],"include":{"user":{"select":["email"]}}}"#,
+            )?
+            let inv_rows = graph.plan(inv_q, .Sqlite)?.execute()?
+            assert inv_rows.len() == 1u64
+            let inv_json = std.json.encode(inv_rows)
+            assert inv_json.contains("sha256:tok-1")
+            assert inv_json.contains("alice@example.test")
+
+            // Revoke the session and verify optimistic lock conflict on stale version.
+            let revoked: Vec<UserSession> = UserSession.patch([
+                UserSession.Patch {
+                    id: sess.id,
+                    version: sess.version,
+                    revoked_at: .Set { value: "2026-12-29T23:15:00Z" },
+                },
+            ]).execute_full()?
+            assert revoked.len() == 1u64
+            assert revoked[0].revoked_at == .Some("2026-12-29T23:15:00Z")
+            assert revoked[0].version == 1i64
+
+            let stale_sess = try UserSession.patch([
+                UserSession.Patch {
+                    id: sess.id,
+                    version: 0i64,
+                    revoked_at: .Set { value: "2026-12-29T23:16:00Z" },
+                },
+            ]).execute_full()
+            match stale_sess {
+                .Err(appframe.DbError.Conflict { index, .. }) => assert index == 0u64,
+                _ => assert false,
+            }
+
+            // Soft-delete the User.
+            let soft_users: Vec<User> = User.patch([
+                User.Patch {
+                    id: user.id,
+                    version: user.version,
+                    deleted_at: .Set { value: "2026-12-29T23:20:00Z" },
+                },
+            ]).execute_full()?
+            assert soft_users.len() == 1u64
+            assert soft_users[0].deleted_at == .Some("2026-12-29T23:20:00Z")
+            assert soft_users[0].version == 1i64
+
+            // Hard-deleting User cascades to UserSession via FK ON DELETE CASCADE.
+            let deleted_users = User.delete([
+                User.Delete { id: user.id, version: soft_users[0].version },
+            ]).execute()?
+            assert deleted_users.len() == 1u64
+            assert deleted_users[0].action == .Deleted
+
+            let remaining_sessions: Vec<UserSession> = UserSession.query().fetch_all()?
+            assert remaining_sessions.is_empty()
+        }
+    }
+}
+
+test "permission matrix covers global, tenant, user, tenant_user, wildcards, and cross-tenant denial" {
+    assert Permission.parse_grant("invoice:read") == .Some(("invoice", "read"))
+    assert Permission.parse_grant("invoice:*") == .Some(("invoice", "*"))
+    assert Permission.parse_grant("no_colon") is .None
+    assert Permission.parse_grant(":read") is .None
+    assert Permission.parse_grant("invoice:") is .None
+    assert Permission.parse_grant("") is .None
+
+    let t1 = TenantId { value: make_uuid("000000000001")? }
+    let t2 = TenantId { value: make_uuid("000000000002")? }
+    let u1 = UserId { value: make_uuid("000000000011")? }
+    let u2 = UserId { value: make_uuid("000000000012")? }
+
+    // Wildcard global grant "*" satisfies every permission shape.
+    let super_admin = AuthSession.new(u1).with_global_grant("*")
+    assert super_admin.has_permission(Permission.global("invoice", "delete"))
+    assert super_admin.has_permission(Permission.tenant(t2, "invoice", "read"))
+    assert super_admin.has_permission(Permission.user(u2, "profile", "update"))
+    assert super_admin.has_permission(Permission.tenant_user(t2, u2, "note", "write"))
+
+    // Scoped wildcard global grant "invoice:*" satisfies invoice actions everywhere, not other scopes.
+    let inv_admin = AuthSession.new(u1).with_global_grant("invoice:*")
+    assert inv_admin.has_permission(Permission.global("invoice", "read"))
+    assert inv_admin.has_permission(Permission.tenant(t1, "invoice", "delete"))
+    assert inv_admin.has_permission(Permission.user(u2, "invoice", "read"))
+    assert inv_admin.has_permission(Permission.tenant_user(t2, u2, "invoice", "create"))
+    assert !inv_admin.has_permission(Permission.global("tenant", "read"))
+
+    // Tenant grant on t1 does not leak to t2 or global.
+    let scoped = AuthSession.new(u1, .Some(t1))
+        .with_tenant_grant(t1, "invoice:read")
+        .with_tenant_grant(t1, "report:*")
+        .with_user_grant("profile:update")
+
+    assert !scoped.has_permission(Permission.global("invoice", "read"))
+    assert scoped.has_permission(Permission.tenant(t1, "invoice", "read"))
+    assert !scoped.has_permission(Permission.tenant(t1, "invoice", "delete"))
+    assert scoped.has_permission(Permission.tenant(t1, "report", "export"))
+    assert !scoped.has_permission(Permission.tenant(t2, "invoice", "read"))
+    assert scoped.has_permission(Permission.tenant_user(t1, u2, "invoice", "read"))
+    assert !scoped.has_permission(Permission.tenant_user(t2, u1, "invoice", "read"))
+
+    // User grant applies only to own user_id (and matching tenant for TenantUser).
+    assert scoped.has_permission(Permission.user(u1, "profile", "update"))
+    assert !scoped.has_permission(Permission.user(u1, "profile", "delete"))
+    assert !scoped.has_permission(Permission.user(u2, "profile", "update"))
+    assert scoped.has_permission(Permission.tenant_user(t1, u1, "profile", "update"))
+    assert !scoped.has_permission(Permission.tenant_user(t2, u1, "profile", "update"))
+    assert !scoped.has_permission(Permission.tenant_user(t1, u2, "profile", "update"))
+
+    // authorize() fails with ApiError.Forbidden when denied.
+    scoped.authorize(Permission.tenant(t1, "invoice", "read"))?
+    match try scoped.authorize(Permission.tenant(t2, "invoice", "read")) {
+        .Err(.Forbidden) => {},
+        _ => assert false,
+    }
+}
+
+test "SessionQueryAuth, SessionMutationAuth, and SessionRouteAuth enforce scope and permissions" {
+    let t1 = TenantId { value: make_uuid("000000000001")? }
+    let t2 = TenantId { value: make_uuid("000000000002")? }
+    let u1 = UserId { value: make_uuid("000000000011")? }
+
+    let tenant_sess = AuthSession.new(u1, .Some(t1))
+        .with_tenant_grant(t1, "user:read")
+        .with_tenant_grant(t1, "User:create")
+        .with_tenant_grant(t1, "invoice:read")
+
+    // SessionQueryAuth returns tenant scope and never promotes tenant grants to global.
+    provide { SessionQueryAuth(tenant_sess) } {
+        assert appframe.QueryAuthorizer.scope() == .Tenant { id: std.json.Value.Str(t1.text()) }
+        assert appframe.QueryAuthorizer.allows(.Tenant { id: std.json.Value.Str(t1.text()) }, "user:read")
+        assert !appframe.QueryAuthorizer.allows(.Tenant { id: std.json.Value.Str(t2.text()) }, "user:read")
+        assert !appframe.QueryAuthorizer.allows(.Global, "user:read")
+        assert !appframe.QueryAuthorizer.allows(.Tenant { id: std.json.Value.Str(t1.text()) }, "malformed")
+    }
+
+    // SessionQueryAuth with global session.
+    let global_sess = AuthSession.new(u1)
+        .with_global_grant("user:read")
+        .with_global_grant("admin:access")
+    provide { SessionQueryAuth(global_sess) } {
+        assert appframe.QueryAuthorizer.scope() == .Global
+        assert appframe.QueryAuthorizer.allows(.Global, "user:read")
+        assert !appframe.QueryAuthorizer.allows(.Global, "user:write")
+    }
+
+    // SessionMutationAuth allows granted op and rejects missing op.
+    provide { SessionMutationAuth(tenant_sess) } {
+        appframe.MutationAuthorizer.authorize_mutation("User", .Insert, 1u64)?
+        match try appframe.MutationAuthorizer.authorize_mutation("User", .Delete, 1u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+
+    // SessionRouteAuth with ApiRouter + dispatch_http_with_auth: 401, 403, 200.
+    let scoped_meta = appframe.RouteMeta.default()
+        .with_require_auth()
+        .add_scoped_permission("invoice:read")
+    let global_meta = appframe.RouteMeta.default()
+        .with_require_auth()
+        .add_permission("admin:access")
+    let router = appframe.ApiRouter.new()
+        .add_http(1u32, .Get, "/invoices", move scoped_meta)?
+        .add_http(2u32, .Get, "/admin", move global_meta)?
+
+    // Unauthenticated -> 401
+    let res_401 = provide { OkDispatch, SessionRouteAuth(.None) } {
+        appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/invoices"))
+    }
+    assert res_401.status == 401u16
+
+    // Tenant session authorized for scoped /invoices -> 200
+    let res_200 = provide { OkDispatch, SessionRouteAuth(.Some(tenant_sess.clone())) } {
+        appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/invoices"))
+    }
+    assert res_200.status == 200u16
+
+    // Tenant session missing global permission for /admin -> 403
+    let res_403_global = provide { OkDispatch, SessionRouteAuth(.Some(tenant_sess.clone())) } {
+        appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/admin"))
+    }
+    assert res_403_global.status == 403u16
+
+    // Wrong tenant session for scoped /invoices -> 403
+    let wrong_tenant_sess = AuthSession.new(u1, .Some(t2)).with_tenant_grant(t1, "invoice:read")
+    let res_403_tenant = provide { OkDispatch, SessionRouteAuth(.Some(wrong_tenant_sess)) } {
+        appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/invoices"))
+    }
+    assert res_403_tenant.status == 403u16
+
+    // Global session authorized for /admin and scoped /invoices -> 200
+    let res_admin_200 = provide { OkDispatch, SessionRouteAuth(.Some(global_sess)) } {
+        appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/admin"))
+    }
+    assert res_admin_200.status == 200u16
+}

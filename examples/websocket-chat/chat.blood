@@ -1,0 +1,159 @@
+namespace example_websocket_chat
+
+pub const CHAT_STREAM_CHAT: u32 = 1u32
+pub const CHAT_STREAM_HISTORY: u32 = 2u32
+
+/// Strongly-typed UUIDv7 identifier for persisted chat messages.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
+@std.Json(transparent)
+@appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
+pub struct ChatMessageId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for ChatMessageId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("ChatMessageId", .UuidV7)
+    }
+}
+
+pub fn ChatMessageId.text(id: ChatMessageId) -> str {
+    id.value.text()
+}
+
+/// Persistent chat message row (`chat_message` table).
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "chat_message")
+pub struct ChatMessage {
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq", orderable: true)
+    pub id: ChatMessageId,
+    @appframe.Model(query_ops: "eq")
+    pub sender: str,
+    pub text: str,
+    @appframe.Model(
+        created_at: true,
+        pg_type: "timestamptz",
+        sqlite_type: "text",
+        pg_default: "now()",
+        sqlite_default: "CURRENT_TIMESTAMP",
+        orderable: true,
+    )
+    pub sent_at: str,
+}
+
+/// Client message payload accepted by the bidirectional `chat` stream.
+@derive(Eq, Show, std.Json, appframe.Schema, appframe.Validate)
+pub struct ChatInput {
+    @appframe.Validate(trimmed_non_empty: true, max_len: 64)
+    @appframe.Schema(min_len: 1, max_len: 64)
+    pub sender: str,
+    @appframe.Validate(trimmed_non_empty: true, max_len: 1000)
+    @appframe.Schema(min_len: 1, max_len: 1000)
+    pub text: str,
+}
+
+/// Server event payload emitted on both `chat` and `history` streams.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct ChatEvent {
+    pub id: ChatMessageId,
+    pub sender: str,
+    pub text: str,
+    pub sent_at: str,
+}
+
+pub fn ChatMessage.to_event(msg: ChatMessage) -> ChatEvent {
+    ChatEvent {
+        id: msg.id,
+        sender: msg.sender.clone(),
+        text: msg.text.clone(),
+        sent_at: msg.sent_at.clone(),
+    }
+}
+
+/// Schema descriptor for the chat example service.
+pub fn chat_schema() -> appframe.ServiceSchema {
+    appframe.ServiceSchema.new("chat")
+        .add_model(ChatMessage.meta())
+}
+
+/// Stream-only router exposing `chat` (bidirectional) and `history` (server push).
+pub fn chat_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    let chat_meta = appframe.RouteMeta {
+        operation_id: .Some("chat"),
+        stream: .Some(appframe.StreamSpec {
+            kind: .Bidirectional,
+            event_schema: appframe.Schema.schema<ChatEvent>(),
+            client_message_schema: .Some(appframe.Schema.schema<ChatInput>()),
+        }),
+    }
+    let history_meta = appframe.RouteMeta {
+        operation_id: .Some("history"),
+        stream: .Some(appframe.StreamSpec {
+            kind: .ServerPush,
+            event_schema: appframe.Schema.schema<ChatEvent>(),
+        }),
+    }
+    appframe.ApiRouter.new()
+        .add_stream(CHAT_STREAM_CHAT, "/streams/chat", move chat_meta)?
+        .add_stream(CHAT_STREAM_HISTORY, "/streams/history", move history_meta)?
+}
+
+/// Stream dispatcher persisting incoming `chat` messages and replaying the latest 50 on `history`.
+pub layer ChatStreamDispatch: appframe.ApiStreamDispatch needs { appframe.DbSession, std.sys.Clock, std.sys.Random } {
+    fn handle_stream(
+        route_id: u32,
+        _req: appframe.ApiRequest,
+        incoming: Vec<std.json.Value>,
+    ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
+        if route_id == CHAT_STREAM_CHAT {
+            if incoming.is_empty() {
+                return []
+            }
+            let events: Vec<appframe.StreamEvent> = []
+            for raw_msg in incoming {
+                let input: ChatInput = try {
+                    std.json.decode<ChatInput>(raw_msg.encode())?
+                } catch {
+                    e => fail appframe.ApiError.bad_request("invalid chat message: ${e.format()}"),
+                }
+                match appframe.validate(input) {
+                    .Ok(()) => {},
+                    .Err(errs) => fail appframe.validation_errors_to_api(move errs),
+                }
+                let inserted: Vec<ChatMessage> = try {
+                    ChatMessage.insert([
+                        ChatMessage.Insert {
+                            sender: input.sender.clone(),
+                            text: input.text.clone(),
+                        },
+                    ])
+                        .with_defaults(appframe.DbSession.dialect())?
+                        .execute_full()?
+                } catch {
+                    e => fail appframe.db_error_to_api(e),
+                }
+                for row in inserted {
+                    events.push(appframe.StreamEvent.json(row.to_event()))
+                }
+            }
+            return events
+        }
+        if route_id == CHAT_STREAM_HISTORY {
+            let f = ChatMessage.fields()
+            let latest: Vec<ChatMessage> = try {
+                ChatMessage.query()
+                    .order_by([f.sent_at__order.desc(), f.id__order.desc()])
+                    .limit(50u32)
+                    .fetch_all()?
+            } catch {
+                e => fail appframe.db_error_to_api(e),
+            }
+            let events: Vec<appframe.StreamEvent> = Vec.with_capacity(latest.len())
+            let i: u64 = latest.len()
+            while i > 0u64 {
+                i = i - 1u64
+                events.push(appframe.StreamEvent.json(latest[i].to_event()))
+            }
+            return events
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
