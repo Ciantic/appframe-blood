@@ -1,0 +1,230 @@
+/// PostgreSQL `DbSession` provider backed by a serialized `pg.Conn` handle.
+namespace appframe.postgres
+
+/// Shareable handle to a PostgreSQL connection with a 1-permit session gate so concurrent
+/// `PgSession` scopes cannot interleave statements or transactions.
+pub linear struct PgDb {
+    priv store: std.sync.Shared<std.sync.Mutex<pg.Conn>>,
+    priv gate: std.sync.Shared<std.sync.Semaphore>,
+}
+
+/// Wraps an already-open `pg.Conn`.
+pub fn PgDb.from_conn(move conn: pg.Conn) -> PgDb {
+    PgDb {
+        store: std.sync.Shared.new_mutex(move conn),
+        gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+    }
+}
+
+/// Connects to PostgreSQL using `config`.
+pub fn PgDb.connect(
+    config: pg.Config,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let conn = try {
+        pg.connect(config)?
+    } catch {
+        e => fail map_error(e),
+    }
+    PgDb.from_conn(move conn)
+}
+
+/// Parses a `postgres://` or `postgresql://` URL and connects to PostgreSQL.
+pub fn PgDb.connect_url(
+    url: str,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let config = try {
+        pg.Config.from_url(url)?
+    } catch {
+        e => fail map_error(e),
+    }
+    PgDb.connect(config)?
+}
+
+pub fn PgDb.share(db: PgDb) -> PgDb {
+    PgDb {
+        store: db.store.share(),
+        gate: db.gate.share(),
+    }
+}
+
+pub fn PgDb.close(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+    let PgDb { store, gate } = move db
+    std.sync.Shared.release(move gate)
+    std.sync.Shared.release_mutex_with(move store) { move conn =>
+        pg.Conn.close(move conn)
+    }
+}
+
+pub fn PgDb.exec_script(db: PgDb, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
+    }
+}
+
+pub fn PgDb.introspect(
+    db: PgDb,
+    schema_name: str = "public",
+) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        introspect_postgres(mut conn, schema_name)?
+    }
+}
+
+pub fn PgDb.acquire_gate(db: PgDb) {
+    std.sync.Shared.with(db.gate) { sem =>
+        sem.acquire(1u64)
+    }
+}
+
+pub fn PgDb.release_gate(db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        if conn.tx_status() != pg.TxStatus.Idle {
+            let _ = try conn.simple_query("ROLLBACK")
+        }
+    }
+    std.sync.Shared.with(db.gate) { sem =>
+        sem.release(1u64)
+    }
+}
+
+priv fn exec_control(db: PgDb, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
+    }
+}
+
+pub fn PgDb.query(
+    db: PgDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let bound = encode_params(params)?
+    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
+        } catch {
+            e => fail map_error(e),
+        }
+    }
+    decode_query_result(raw)?
+}
+
+pub fn PgDb.exec(
+    db: PgDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let bound = encode_params(params)?
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.exec(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
+        } catch {
+            e => fail map_error(e),
+        }
+    }
+}
+
+pub fn PgDb.returning(
+    db: PgDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let bound = encode_params(params)?
+    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
+        } catch {
+            e => fail map_error(e),
+        }
+    }
+    decode_query_result(raw)?
+}
+
+pub fn PgDb.in_transaction(db: PgDb) -> bool needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        conn.tx_status() != pg.TxStatus.Idle
+    }
+}
+
+pub fn PgDb.begin(db: PgDb, immediate: bool) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let _ = immediate
+    exec_control(db, "BEGIN")?
+}
+
+pub fn PgDb.commit(db: PgDb) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control(db, "COMMIT")?
+}
+
+pub fn PgDb.rollback(db: PgDb) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control(db, "ROLLBACK")?
+}
+
+pub fn PgDb.savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control(db, "SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
+pub fn PgDb.release_savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control(db, "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
+pub fn PgDb.rollback_to_savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control(db, "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
+/// Provides `appframe.DbSession` for PostgreSQL using `db`, isolating the session for its scope.
+pub layer PgSession(db: PgDb): appframe.DbSession needs { std.sys.Net, std.sys.Poll } {
+    let _acquired: () = PgDb.acquire_gate(db)
+    defer PgDb.release_gate(db)
+
+    fn dialect() -> appframe.Dialect {
+        appframe.Dialect.Postgres
+    }
+
+    fn query(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
+        db.query(sql, params)?
+    }
+
+    fn exec(sql: str, params: [appframe.SqlParam]) -> i64 fails { appframe.DbError } {
+        db.exec(sql, params)?
+    }
+
+    fn returning(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
+        db.returning(sql, params)?
+    }
+
+    fn exec_script(sql: str) -> () fails { appframe.DbError } {
+        exec_control(db, sql)?
+    }
+
+    fn in_transaction() -> bool {
+        db.in_transaction()
+    }
+
+    fn begin(immediate: bool) -> () fails { appframe.DbError } {
+        db.begin(immediate)?
+    }
+
+    fn commit() -> () fails { appframe.DbError } {
+        db.commit()?
+    }
+
+    fn rollback() -> () fails { appframe.DbError } {
+        db.rollback()?
+    }
+
+    fn savepoint(name: str) -> () fails { appframe.DbError } {
+        db.savepoint(name)?
+    }
+
+    fn release_savepoint(name: str) -> () fails { appframe.DbError } {
+        db.release_savepoint(name)?
+    }
+
+    fn rollback_to_savepoint(name: str) -> () fails { appframe.DbError } {
+        db.rollback_to_savepoint(name)?
+    }
+
+    fn introspect() -> appframe.LiveSchema fails { appframe.DbError } {
+        db.introspect("public")?
+    }
+}

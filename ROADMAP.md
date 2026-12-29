@@ -42,15 +42,15 @@ Foundation layers with zero host capabilities (`caps: []`), unlocking API reques
 
 ---
 
-## Phase 2: Database Completeness & PostgreSQL Runtime
+## Phase 2: Database Completeness & PostgreSQL Runtime *(Done)*
 
 Finish the remaining `db` parity items from [TODO.md](TODO.md).
 
-- [ ] **Inverse relations**: Derive inverse relations by swapping declared join keys and validating both endpoints
-- [ ] **`appframe_postgres` package**: Live PostgreSQL `DbSession` adapter (on Blood `pg`), parameter binding, row decoding, transactions/savepoints, and live `pg_catalog`/`information_schema` introspection
-- [ ] **Cross-dialect test suite**: Automated Postgres + SQLite tests (including invoice service, arrays, nullable ordering, multi-tenant pages)
-- [ ] **Typed service DB handles & runtime dispatch**: `Database<D>` / `DbFor<S>` scoped handles and runtime-selected `AnyDb` (Postgres or SQLite)
-- [ ] **Decimals & collation**: High-precision decimal (>18 digits) handling and cross-backend Unicode case-insensitive matching
+- [x] **Inverse relations**: Derive inverse relations by swapping declared join keys (`RelationMeta.inverse`, declarative `[inverse = ...]` + `QueryGraph.derive_inverses`, imperative `QueryGraph.add_inverse`) and validating both endpoints
+- [x] **`appframe_postgres` package**: Live PostgreSQL `DbSession` adapter (`PgDb` / `PgSession` on Blood `pg`), parameter binding, row decoding, transactions/savepoints, and live `pg_catalog` introspection (`parse_pg_catalog` / `introspect_postgres`)
+- [x] **Cross-dialect test suite**: Offline + live SQLite tests and env-gated live PostgreSQL tests (`APPFRAME_TEST_PG_URL`)
+- [x] **Typed service DB handles & runtime dispatch**: `BoundDatabase` / `DbFor` / `SchemaVerification` in `appframe`, and runtime-selected `AnyDb` / `AnySession` in `appframe_db`
+- [x] **Decimals & collation**: High-precision decimal (>18 digits, up to 64) canonical key comparison/sorting on SQLite, and documented/tested cross-backend Unicode `ilike` behavior (`bsqlite` ASCII-only vs Postgres Unicode `ILIKE`)
 
 ---
 

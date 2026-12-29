@@ -12,7 +12,7 @@ namespace appframe
         make_model, make_column, make_fk, make_unique, make_index, make_relation,
         new_cols, new_fks, new_uniques, new_indexes, new_relations, new_strs,
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
-        std.Vec,
+        std.Option, std.Vec,
     ],
 )
 pub trait Model {}
@@ -84,6 +84,7 @@ priv fn dm_emit_meta_fn(mut b: std.meta.Builder, s: std.meta.Schema, plan: Plann
     let ty_autoinc = std.meta.declared_use(s, "appframe.AutoIncrement")?
     let ty_on_action = std.meta.declared_use(s, "appframe.OnAction")?
     let ty_card = std.meta.declared_use(s, "appframe.Cardinality")?
+    let ty_opt = std.meta.declared_use(s, "std.Option")?
     let ty_vec = std.meta.declared_use(s, "std.Vec")?
     let ty_col = std.meta.declared_use(s, "appframe.ColumnMeta")?
     let ty_fk = std.meta.declared_use(s, "appframe.ForeignKeyMeta")?
@@ -171,6 +172,15 @@ priv fn dm_emit_meta_fn(mut b: std.meta.Builder, s: std.meta.Schema, plan: Plann
     let ri: u64 = plan.relations.len()
     while ri > 0u64 {
         let r = plan.relations[ri - 1u64]
+        let card_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ty_card, args: [] })
+        let inv_card_expr: std.meta.Expr = if r.inverse_cardinality.is_empty() {
+            dm_enum_typed(mut b, ty_opt, [card_ty], "None", [])
+        } else {
+            let ic = dm_enum(mut b, ty_card, r.inverse_cardinality, [])
+            dm_enum_typed(mut b, ty_opt, [card_ty], "Some", [
+                std.meta.FieldInit { name: "value", value: ic },
+            ])
+        }
         let rv = dm_call(mut b, fn_make_rel, [
             dm_read(dm_str(mut b, r.name)),
             dm_read(dm_str(mut b, r.target)),
@@ -178,6 +188,8 @@ priv fn dm_emit_meta_fn(mut b: std.meta.Builder, s: std.meta.Schema, plan: Plann
             dm_read(dm_str(mut b, r.local_keys_csv)),
             dm_read(dm_str(mut b, r.target_keys_csv)),
             dm_read(dm_bool(mut b, r.includable)),
+            dm_read(dm_str(mut b, r.inverse_name)),
+            dm_read(inv_card_expr),
         ])
         body = dm_seq(mut b, dm_call(mut b, fn_push_rel, [dm_inout(std.meta.local(mut b, "_dm_rels")), dm_move(rv)]), body)
         ri = ri - 1u64

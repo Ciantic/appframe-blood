@@ -28,6 +28,14 @@ pub enum Cardinality {
     Many,
 }
 
+/// Default cardinality of an inverse relation: `One`/`OptionalOne` -> `Many`, `Many` -> `OptionalOne`.
+pub fn Cardinality.default_inverse(c: Cardinality) -> Cardinality {
+    match c {
+        Cardinality.One | Cardinality.OptionalOne => Cardinality.Many,
+        Cardinality.Many => Cardinality.OptionalOne,
+    }
+}
+
 /// Auto-increment identity generation mode.
 @derive(Copy, Eq, Show)
 pub enum AutoIncrement {
@@ -157,6 +165,29 @@ pub struct RelationMeta {
     pub local_keys: Vec<str>,
     pub target_keys: Vec<str>,
     pub includable: bool = true,
+    pub inverse_name: str = "",
+    pub inverse_cardinality: Option<Cardinality> = .None,
+}
+
+/// Derives the inverse relation edge pointing back to `source_model` with `local_keys` and
+/// `target_keys` swapped. Clears `inverse_name` / `inverse_cardinality` on the derived edge.
+pub fn RelationMeta.inverse(
+    edge: RelationMeta,
+    source_model: str,
+    name: str,
+    cardinality: Cardinality,
+    includable: bool = true,
+) -> RelationMeta {
+    RelationMeta {
+        name: name.clone(),
+        target: source_model.clone(),
+        cardinality,
+        local_keys: edge.target_keys.clone(),
+        target_keys: edge.local_keys.clone(),
+        includable,
+        inverse_name: "",
+        inverse_cardinality: .None,
+    }
 }
 
 /// Metadata describing one schema model (table, subquery, view, or fragment).

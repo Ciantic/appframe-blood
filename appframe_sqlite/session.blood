@@ -75,13 +75,13 @@ pub fn SqliteDb.introspect(db: SqliteDb) -> appframe.LiveSchema needs { std.sys.
     }
 }
 
-priv fn acquire_sqlite_gate(db: SqliteDb) {
+pub fn SqliteDb.acquire_gate(db: SqliteDb) {
     std.sync.Shared.with(db.gate) { sem =>
         sem.acquire(1u64)
     }
 }
 
-priv fn release_sqlite_gate(db: SqliteDb) needs { std.sys.Fs } {
+pub fn SqliteDb.release_gate(db: SqliteDb) needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(db.store) { mut conn =>
         if conn.is_in_transaction() {
             let _ = try conn.exec("ROLLBACK")
@@ -92,105 +92,138 @@ priv fn release_sqlite_gate(db: SqliteDb) needs { std.sys.Fs } {
     }
 }
 
+pub fn SqliteDb.query(
+    db: SqliteDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Fs } fails { appframe.DbError } {
+    let bound = bind_params(params)?
+    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.query_params(sql, bound.view_of())?
+        } catch {
+            e => fail map_error(conn, e),
+        }
+    }
+    rowset_from_bsqlite(raw)?
+}
+
+pub fn SqliteDb.exec(
+    db: SqliteDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> i64 needs { std.sys.Fs } fails { appframe.DbError } {
+    let bound = bind_params(params)?
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.exec_params(sql, bound.view_of())?
+        } catch {
+            e => fail map_error(conn, e),
+        }
+    }
+}
+
+pub fn SqliteDb.returning(
+    db: SqliteDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Fs } fails { appframe.DbError } {
+    let bound = bind_params(params)?
+    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
+        try {
+            conn.returning_params(sql, bound.view_of())?
+        } catch {
+            e => fail map_error(conn, e),
+        }
+    }
+    rowset_from_bsqlite(raw)?
+}
+
+pub fn SqliteDb.in_transaction(db: SqliteDb) -> bool needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(db.store) { mut conn =>
+        conn.is_in_transaction()
+    }
+}
+
+pub fn SqliteDb.begin(db: SqliteDb, immediate: bool) needs { std.sys.Fs } fails { appframe.DbError } {
+    let stmt = if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" }
+    db.exec_script(stmt)?
+}
+
+pub fn SqliteDb.commit(db: SqliteDb) needs { std.sys.Fs } fails { appframe.DbError } {
+    db.exec_script("COMMIT")?
+}
+
+pub fn SqliteDb.rollback(db: SqliteDb) needs { std.sys.Fs } fails { appframe.DbError } {
+    db.exec_script("ROLLBACK")?
+}
+
+pub fn SqliteDb.savepoint(db: SqliteDb, name: str) needs { std.sys.Fs } fails { appframe.DbError } {
+    db.exec_script("SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
+pub fn SqliteDb.release_savepoint(db: SqliteDb, name: str) needs { std.sys.Fs } fails { appframe.DbError } {
+    db.exec_script("RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
+pub fn SqliteDb.rollback_to_savepoint(db: SqliteDb, name: str) needs { std.sys.Fs } fails { appframe.DbError } {
+    db.exec_script("ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
+}
+
 /// Provides `appframe.DbSession` for SQLite using `db`, isolating the session for its scope.
 pub layer SqliteSession(db: SqliteDb): appframe.DbSession needs { std.sys.Fs } {
-    let _acquired: () = acquire_sqlite_gate(db)
-    defer release_sqlite_gate(db)
+    let _acquired: () = SqliteDb.acquire_gate(db)
+    defer SqliteDb.release_gate(db)
 
     fn dialect() -> appframe.Dialect {
         appframe.Dialect.Sqlite
     }
 
     fn query(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
-        let bound = bind_params(params)?
-        let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
-            try {
-                conn.query_params(sql, bound.view_of())?
-            } catch {
-                e => fail map_error(conn, e),
-            }
-        }
-        rowset_from_bsqlite(raw)?
+        db.query(sql, params)?
     }
 
     fn exec(sql: str, params: [appframe.SqlParam]) -> i64 fails { appframe.DbError } {
-        let bound = bind_params(params)?
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            try {
-                conn.exec_params(sql, bound.view_of())?
-            } catch {
-                e => fail map_error(conn, e),
-            }
-        }
+        db.exec(sql, params)?
     }
 
     fn returning(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
-        let bound = bind_params(params)?
-        let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
-            try {
-                conn.returning_params(sql, bound.view_of())?
-            } catch {
-                e => fail map_error(conn, e),
-            }
-        }
-        rowset_from_bsqlite(raw)?
+        db.returning(sql, params)?
     }
 
     fn exec_script(sql: str) -> () fails { appframe.DbError } {
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec(sql)? } catch { e => fail map_error(conn, e) }
-        }
+        db.exec_script(sql)?
     }
 
     fn in_transaction() -> bool {
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            conn.is_in_transaction()
-        }
+        db.in_transaction()
     }
 
     fn begin(immediate: bool) -> () fails { appframe.DbError } {
-        let stmt = if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" }
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec(stmt)? } catch { e => fail map_error(conn, e) }
-        }
+        db.begin(immediate)?
     }
 
     fn commit() -> () fails { appframe.DbError } {
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec("COMMIT")? } catch { e => fail map_error(conn, e) }
-        }
+        db.commit()?
     }
 
     fn rollback() -> () fails { appframe.DbError } {
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec("ROLLBACK")? } catch { e => fail map_error(conn, e) }
-        }
+        db.rollback()?
     }
 
     fn savepoint(name: str) -> () fails { appframe.DbError } {
-        let stmt = "SAVEPOINT ${appframe.ddl_quote_ident(name)}"
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec(stmt)? } catch { e => fail map_error(conn, e) }
-        }
+        db.savepoint(name)?
     }
 
     fn release_savepoint(name: str) -> () fails { appframe.DbError } {
-        let stmt = "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}"
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec(stmt)? } catch { e => fail map_error(conn, e) }
-        }
+        db.release_savepoint(name)?
     }
 
     fn rollback_to_savepoint(name: str) -> () fails { appframe.DbError } {
-        let stmt = "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}"
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            let _ = try { conn.exec(stmt)? } catch { e => fail map_error(conn, e) }
-        }
+        db.rollback_to_savepoint(name)?
     }
 
     fn introspect() -> appframe.LiveSchema fails { appframe.DbError } {
-        std.sync.Shared.with_mutex(db.store) { mut conn =>
-            try { introspect_sqlite(mut conn)? } catch { e => fail map_error(conn, e) }
-        }
+        db.introspect()?
     }
 }

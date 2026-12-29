@@ -1,0 +1,525 @@
+/// Live PostgreSQL schema introspection using `pg_catalog` queries, with pure
+/// offline row-parsing helpers (`parse_pg_catalog` / `parse_pg_live_schema`).
+namespace appframe.postgres
+
+/// Detailed PostgreSQL column metadata extracted from `pg_attribute` + `pg_attrdef`.
+@derive(Eq, Show)
+pub struct PgColumnInfo {
+    pub name: str,
+    pub sql_type: str,
+    pub nullable: bool,
+    pub primary_key: bool = false,
+    pub generated: bool = false,
+    pub generated_kind: str = "",
+    pub default_expr: Option<str> = .None,
+    pub generated_expr: Option<str> = .None,
+    pub identity_kind: str = "",
+}
+
+/// Detailed PostgreSQL foreign key constraint extracted from `pg_constraint`.
+@derive(Eq, Show)
+pub struct PgForeignKeyInfo {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub target_table: str,
+    pub target_columns: Vec<str>,
+    pub on_delete: appframe.OnAction = .NoAction,
+    pub on_update: appframe.OnAction = .NoAction,
+}
+
+/// Detailed PostgreSQL unique constraint extracted from `pg_constraint`.
+@derive(Eq, Show)
+pub struct PgUniqueInfo {
+    pub name: str,
+    pub columns: Vec<str>,
+}
+
+/// Detailed PostgreSQL non-constraint index extracted from `pg_index`.
+@derive(Eq, Show)
+pub struct PgIndexInfo {
+    pub name: str,
+    pub is_unique: bool,
+    pub columns: Vec<str>,
+}
+
+/// Detailed PostgreSQL trigger extracted from `pg_trigger`.
+@derive(Eq, Show)
+pub struct PgTriggerInfo {
+    pub table: str,
+    pub name: str,
+    pub tgtype: i64,
+    pub definition: str,
+    pub function_name: str,
+    pub language: str,
+    pub body: str,
+}
+
+/// Detailed PostgreSQL view extracted from `pg_class` / `pg_get_viewdef`.
+@derive(Eq, Show)
+pub struct PgViewInfo {
+    pub name: str,
+    pub definition: str,
+}
+
+/// Detailed PostgreSQL table extracted from `pg_catalog`.
+@derive(Eq, Show)
+pub struct PgTableInfo {
+    pub name: str,
+    pub columns: Vec<PgColumnInfo> = [],
+    pub primary_key_name: Option<str> = .None,
+    pub primary_key_columns: Vec<str> = [],
+    pub uniques: Vec<PgUniqueInfo> = [],
+    pub foreign_keys: Vec<PgForeignKeyInfo> = [],
+    pub indexes: Vec<PgIndexInfo> = [],
+    pub triggers: Vec<PgTriggerInfo> = [],
+}
+
+/// Complete PostgreSQL catalog snapshot for a schema.
+@derive(Eq, Show)
+pub struct PgCatalogSnapshot {
+    pub schema_name: str,
+    pub tables: Vec<PgTableInfo> = [],
+    pub views: Vec<PgViewInfo> = [],
+}
+
+/// Converts a rich `PgCatalogSnapshot` into a dialect-neutral `appframe.LiveSchema`.
+pub fn PgCatalogSnapshot.to_live_schema(snap: PgCatalogSnapshot) -> appframe.LiveSchema {
+    let tables: Vec<appframe.LiveTable> = []
+    for t in snap.tables {
+        let cols: Vec<appframe.LiveColumn> = []
+        for c in t.columns {
+            cols.push(appframe.LiveColumn {
+                name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                primary_key: c.primary_key,
+                generated: c.generated,
+            })
+        }
+        let fks: Vec<appframe.LiveForeignKey> = []
+        for fk in t.foreign_keys {
+            fks.push(appframe.LiveForeignKey {
+                columns: fk.columns.clone(),
+                target_table: fk.target_table.clone(),
+                target_columns: fk.target_columns.clone(),
+            })
+        }
+        let indexes: Vec<appframe.LiveIndex> = []
+        for idx in t.indexes {
+            indexes.push(appframe.LiveIndex {
+                name: idx.name.clone(),
+                columns: idx.columns.clone(),
+            })
+        }
+        tables.push(appframe.LiveTable {
+            name: t.name.clone(),
+            columns: cols,
+            foreign_keys: fks,
+            indexes,
+        })
+    }
+    let views: Vec<str> = []
+    for v in snap.views {
+        views.push(v.name.clone())
+    }
+    appframe.LiveSchema { tables, views }
+}
+
+priv fn cell_opt_str(rs: appframe.DbRowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell_at(row, col) {
+        .Some(appframe.DbValue.Text { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn cell_str(rs: appframe.DbRowSet, row: u64, col: u64) -> str {
+    cell_opt_str(rs, row, col) ?? ""
+}
+
+priv fn cell_bool(rs: appframe.DbRowSet, row: u64, col: u64) -> bool {
+    match rs.cell_at(row, col) {
+        .Some(appframe.DbValue.Bool { value }) => value,
+        .Some(appframe.DbValue.Int { value }) => value != 0i64,
+        .Some(appframe.DbValue.Text { value }) => value == "t" || value == "true" || value == "1",
+        _ => false,
+    }
+}
+
+priv fn cell_i64(rs: appframe.DbRowSet, row: u64, col: u64) -> i64 {
+    match rs.cell_at(row, col) {
+        .Some(appframe.DbValue.Int { value }) => value,
+        .Some(appframe.DbValue.Text { value }) => (try std.num.parse_i64(value)).ok() ?? 0i64,
+        _ => 0i64,
+    }
+}
+
+priv fn cell_str_list(rs: appframe.DbRowSet, row: u64, col: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match rs.cell_at(row, col) {
+        .Some(appframe.DbValue.Json { value }) => {
+            let i: u64 = 0u64
+            let n = value.len()
+            while i < n {
+                if value.at_view(i) is .Some(std.json.Value.Str { value: s }) {
+                    out.push(s.clone())
+                }
+                i = i + 1u64
+            }
+        },
+        .Some(appframe.DbValue.Text { value }) => {
+            if value.starts_with("{") {
+                if (try pg.decode_text_array(value)) is .Ok(parts) {
+                    for part in parts {
+                        if part is .Some(s) {
+                            out.push(s.clone())
+                        }
+                    }
+                }
+            } else if (try std.json.Value.parse(value)) is .Ok(parsed) {
+                let i: u64 = 0u64
+                let n = parsed.len()
+                while i < n {
+                    if parsed.at_view(i) is .Some(std.json.Value.Str { value: s }) {
+                        out.push(s.clone())
+                    }
+                    i = i + 1u64
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn parse_fk_action(code: str) -> appframe.OnAction {
+    if code == "r" { appframe.OnAction.Restrict }
+    else if code == "c" { appframe.OnAction.Cascade }
+    else if code == "n" { appframe.OnAction.SetNull }
+    else if code == "d" { appframe.OnAction.SetDefault }
+    else { appframe.OnAction.NoAction }
+}
+
+priv fn find_table_idx(tables: [PgTableInfo], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tables.len() {
+        if tables[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Pure parser that assembles a `PgCatalogSnapshot` from the six `pg_catalog` query result sets.
+///
+/// Expected column orders:
+/// - `tables`: `(table_name)`
+/// - `columns`: `(table_name, column_name, sql_type, nullable, generated_kind, default_expr, identity_kind)`
+/// - `constraints`: `(table_name, constraint_name, constraint_type, target_table, columns, target_columns, on_delete, on_update)`
+/// - `indexes`: `(table_name, index_name, is_unique, columns)`
+/// - `views`: `(view_name, definition)`
+/// - `triggers`: `(table_name, trigger_name, tgtype, definition, function_name, language, body)`
+pub fn parse_pg_catalog(
+    schema_name: str,
+    tables_rs: appframe.DbRowSet,
+    columns_rs: appframe.DbRowSet,
+    constraints_rs: appframe.DbRowSet,
+    indexes_rs: appframe.DbRowSet,
+    views_rs: appframe.DbRowSet,
+    triggers_rs: appframe.DbRowSet,
+) -> PgCatalogSnapshot {
+    let tables: Vec<PgTableInfo> = []
+    let ti: u64 = 0u64
+    while ti < tables_rs.len() {
+        let name = cell_str(tables_rs, ti, 0u64)
+        if !name.is_empty() {
+            tables.push(PgTableInfo { name })
+        }
+        ti = ti + 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < columns_rs.len() {
+        let tname = cell_str(columns_rs, ci, 0u64)
+        if find_table_idx(tables.view_of(), tname) is .Some(idx) {
+            let cname = cell_str(columns_rs, ci, 1u64)
+            let ctype = cell_str(columns_rs, ci, 2u64)
+            let nullable = cell_bool(columns_rs, ci, 3u64)
+            let gen_kind = cell_str(columns_rs, ci, 4u64)
+            let expr = cell_opt_str(columns_rs, ci, 5u64)
+            let ident_kind = cell_str(columns_rs, ci, 6u64)
+            let is_gen = !gen_kind.is_empty()
+            let default_expr: Option<str> = if is_gen { .None } else { expr.clone() }
+            let generated_expr: Option<str> = if is_gen { expr } else { .None }
+            tables[idx].columns.push(PgColumnInfo {
+                name: cname,
+                sql_type: ctype,
+                nullable,
+                primary_key: false,
+                generated: is_gen,
+                generated_kind: gen_kind,
+                default_expr,
+                generated_expr,
+                identity_kind: ident_kind,
+            })
+        }
+        ci = ci + 1u64
+    }
+
+    let ki: u64 = 0u64
+    while ki < constraints_rs.len() {
+        let tname = cell_str(constraints_rs, ki, 0u64)
+        if find_table_idx(tables.view_of(), tname) is .Some(idx) {
+            let con_name = cell_str(constraints_rs, ki, 1u64)
+            let con_type = cell_str(constraints_rs, ki, 2u64)
+            let target_table = cell_str(constraints_rs, ki, 3u64)
+            let cols = cell_str_list(constraints_rs, ki, 4u64)
+            let target_cols = cell_str_list(constraints_rs, ki, 5u64)
+            let on_delete = parse_fk_action(cell_str(constraints_rs, ki, 6u64))
+            let on_update = parse_fk_action(cell_str(constraints_rs, ki, 7u64))
+
+            if con_type == "p" {
+                tables[idx].primary_key_name = .Some(con_name)
+                tables[idx].primary_key_columns = cols.clone()
+                let col_i: u64 = 0u64
+                while col_i < tables[idx].columns.len() {
+                    if cols.contains(tables[idx].columns[col_i].name) {
+                        tables[idx].columns[col_i].primary_key = true
+                    }
+                    col_i = col_i + 1u64
+                }
+            } else if con_type == "u" {
+                tables[idx].uniques.push(PgUniqueInfo {
+                    name: con_name,
+                    columns: cols,
+                })
+            } else if con_type == "f" {
+                tables[idx].foreign_keys.push(PgForeignKeyInfo {
+                    name: con_name,
+                    columns: cols,
+                    target_table,
+                    target_columns: target_cols,
+                    on_delete,
+                    on_update,
+                })
+            }
+        }
+        ki = ki + 1u64
+    }
+
+    let ii: u64 = 0u64
+    while ii < indexes_rs.len() {
+        let tname = cell_str(indexes_rs, ii, 0u64)
+        if find_table_idx(tables.view_of(), tname) is .Some(idx) {
+            let idx_name = cell_str(indexes_rs, ii, 1u64)
+            let is_unique = cell_bool(indexes_rs, ii, 2u64)
+            let cols = cell_str_list(indexes_rs, ii, 3u64)
+            tables[idx].indexes.push(PgIndexInfo {
+                name: idx_name,
+                is_unique,
+                columns: cols,
+            })
+        }
+        ii = ii + 1u64
+    }
+
+    let views: Vec<PgViewInfo> = []
+    let vi: u64 = 0u64
+    while vi < views_rs.len() {
+        let vname = cell_str(views_rs, vi, 0u64)
+        let vdef = cell_str(views_rs, vi, 1u64)
+        if !vname.is_empty() {
+            views.push(PgViewInfo { name: vname, definition: vdef })
+        }
+        vi = vi + 1u64
+    }
+
+    let tri: u64 = 0u64
+    while tri < triggers_rs.len() {
+        let tname = cell_str(triggers_rs, tri, 0u64)
+        if find_table_idx(tables.view_of(), tname) is .Some(idx) {
+            tables[idx].triggers.push(PgTriggerInfo {
+                table: tname,
+                name: cell_str(triggers_rs, tri, 1u64),
+                tgtype: cell_i64(triggers_rs, tri, 2u64),
+                definition: cell_str(triggers_rs, tri, 3u64),
+                function_name: cell_str(triggers_rs, tri, 4u64),
+                language: cell_str(triggers_rs, tri, 5u64),
+                body: cell_str(triggers_rs, tri, 6u64),
+            })
+        }
+        tri = tri + 1u64
+    }
+
+    PgCatalogSnapshot {
+        schema_name: schema_name.clone(),
+        tables,
+        views,
+    }
+}
+
+/// Pure parser returning an `appframe.LiveSchema` from the six `pg_catalog` query result sets.
+pub fn parse_pg_live_schema(
+    tables_rs: appframe.DbRowSet,
+    columns_rs: appframe.DbRowSet,
+    constraints_rs: appframe.DbRowSet,
+    indexes_rs: appframe.DbRowSet,
+    views_rs: appframe.DbRowSet,
+    triggers_rs: appframe.DbRowSet,
+) -> appframe.LiveSchema {
+    parse_pg_catalog(
+        "public",
+        tables_rs,
+        columns_rs,
+        constraints_rs,
+        indexes_rs,
+        views_rs,
+        triggers_rs,
+    ).to_live_schema()
+}
+
+priv const SQL_TABLES: str = "SELECT c.relname::text AS table_name
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1
+  AND c.relkind IN ('r', 'p')
+ORDER BY c.relname;"
+
+priv const SQL_COLUMNS: str = "SELECT c.relname::text AS table_name,
+       a.attname::text AS column_name,
+       format_type(a.atttypid, a.atttypmod) AS sql_type,
+       NOT a.attnotnull AS nullable,
+       a.attgenerated::text AS generated_kind,
+       pg_get_expr(ad.adbin, ad.adrelid) AS default_expr,
+       a.attidentity::text AS identity_kind
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+WHERE n.nspname = $1
+  AND c.relkind IN ('r', 'p')
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY c.relname, a.attnum;"
+
+priv const SQL_CONSTRAINTS: str = "SELECT c.relname::text AS table_name,
+       con.conname::text AS constraint_name,
+       con.contype::text AS constraint_type,
+       COALESCE(tgt.relname::text, '') AS target_table,
+       ARRAY(
+           SELECT att.attname::text
+           FROM unnest(con.conkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+           JOIN pg_attribute att
+             ON att.attrelid = con.conrelid
+            AND att.attnum = k.attnum
+           ORDER BY k.ord
+       ) AS columns,
+       ARRAY(
+           SELECT att.attname::text
+           FROM unnest(con.confkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+           JOIN pg_attribute att
+             ON att.attrelid = con.confrelid
+            AND att.attnum = k.attnum
+           ORDER BY k.ord
+       ) AS target_columns,
+       con.confdeltype::text AS on_delete,
+       con.confupdtype::text AS on_update
+FROM pg_constraint con
+JOIN pg_class c ON c.oid = con.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_class tgt ON tgt.oid = con.confrelid
+WHERE n.nspname = $1
+  AND c.relkind IN ('r', 'p')
+  AND con.contype IN ('p', 'u', 'f')
+ORDER BY c.relname, con.contype, con.conname;"
+
+priv const SQL_INDEXES: str = "SELECT tbl.relname::text AS table_name,
+       idx_cls.relname::text AS index_name,
+       idx.indisunique AS is_unique,
+       ARRAY(
+           SELECT att.attname::text
+           FROM unnest(idx.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+           JOIN pg_attribute att
+             ON att.attrelid = idx.indrelid
+            AND att.attnum = k.attnum
+           WHERE k.ord <= idx.indnkeyatts
+           ORDER BY k.ord
+       ) AS columns
+FROM pg_index idx
+JOIN pg_class tbl ON tbl.oid = idx.indrelid
+JOIN pg_namespace n ON n.oid = tbl.relnamespace
+JOIN pg_class idx_cls ON idx_cls.oid = idx.indexrelid
+LEFT JOIN pg_constraint con ON con.conindid = idx.indexrelid
+WHERE n.nspname = $1
+  AND tbl.relkind IN ('r', 'p')
+  AND NOT idx.indisprimary
+  AND con.oid IS NULL
+ORDER BY tbl.relname, idx_cls.relname;"
+
+priv const SQL_VIEWS: str = "SELECT c.relname::text AS view_name,
+       COALESCE(pg_get_viewdef(c.oid), '') AS definition
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1
+  AND c.relkind = 'v'
+ORDER BY c.relname;"
+
+priv const SQL_TRIGGERS: str = "SELECT c.relname::text AS table_name,
+       t.tgname::text AS trigger_name,
+       t.tgtype::int4 AS tgtype,
+       pg_get_triggerdef(t.oid) AS definition,
+       p.proname::text AS function_name,
+       l.lanname::text AS language,
+       p.prosrc::text AS body
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_proc p ON p.oid = t.tgfoid
+JOIN pg_language l ON l.oid = p.prolang
+WHERE n.nspname = $1
+  AND c.relkind IN ('r', 'p')
+  AND NOT t.tgisinternal
+ORDER BY c.relname, t.tgname;"
+
+priv fn run_catalog_query(
+    mut conn: pg.Conn,
+    sql: str,
+    schema_name: str,
+) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let params: Vec<pg.Param> = [pg.Param.text(schema_name)]
+    let raw = try {
+        conn.query(sql, params.view_of(), 0u64, pg.PrepareMode.Auto)?
+    } catch {
+        e => fail map_error(e),
+    }
+    decode_query_result(raw)?
+}
+
+/// Queries `pg_catalog` and returns the full `PgCatalogSnapshot` for `schema_name`.
+pub fn introspect_postgres_catalog(
+    mut conn: pg.Conn,
+    schema_name: str = "public",
+) -> PgCatalogSnapshot needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let tables_rs = run_catalog_query(mut conn, SQL_TABLES, schema_name)?
+    let columns_rs = run_catalog_query(mut conn, SQL_COLUMNS, schema_name)?
+    let constraints_rs = run_catalog_query(mut conn, SQL_CONSTRAINTS, schema_name)?
+    let indexes_rs = run_catalog_query(mut conn, SQL_INDEXES, schema_name)?
+    let views_rs = run_catalog_query(mut conn, SQL_VIEWS, schema_name)?
+    let triggers_rs = run_catalog_query(mut conn, SQL_TRIGGERS, schema_name)?
+    parse_pg_catalog(
+        schema_name,
+        tables_rs,
+        columns_rs,
+        constraints_rs,
+        indexes_rs,
+        views_rs,
+        triggers_rs,
+    )
+}
+
+/// Introspects tables, columns, constraints, non-constraint indexes, views, and triggers
+/// from a live PostgreSQL database for `schema_name`.
+pub fn introspect_postgres(
+    mut conn: pg.Conn,
+    schema_name: str = "public",
+) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    introspect_postgres_catalog(mut conn, schema_name)?.to_live_schema()
+}

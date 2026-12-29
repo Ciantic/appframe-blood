@@ -145,3 +145,77 @@ test "negative operators retain SQL precedence and parameter numbering" {
     assert sqlite.sql.contains(r#""id" NOT IN (?, ?) AND "id" NOT BETWEEN ? AND ? AND "title" IS NOT NULL"#)
     assert sqlite.params.len() == 7
 }
+
+@derive(std.Json, Table)
+@Model(table: "big_price")
+pub struct RenderBigPrice {
+    @Model(primary_key: true)
+    pub id: i64,
+    @Model(pg_type: "numeric(30,8)", sqlite_type: "text", orderable: true, query_ops: "eq, neq, gt, gte, lt, lte, between, not_between, any, not_any")
+    pub amount: Option<str> = .None,
+}
+
+test "high-precision numeric(>18) renders canonical keys on SQLite and preserves Postgres" {
+    let f = RenderBigPrice.fields()
+    let q = RenderBigPrice.query()
+        .filters([
+            f.amount__between.bind("-99999999999999999999.12345678", "99999999999999999999.12345678"),
+            f.amount__any.bind(["-0.00", "0", "+000000000000000000000001.5"]),
+        ])
+        .order_by([f.amount__order.asc()])
+    let pg = q.render(.Postgres)?
+    assert pg.sql.contains(r#""amount" BETWEEN $1 AND $2 AND "amount" = ANY($3) ORDER BY "amount" ASC NULLS LAST"#)
+    assert pg.params[0].sql_type == "numeric(30,8)"
+    let sqlite = q.render(.Sqlite)?
+    assert sqlite.sql.contains(r#"CASE WHEN "amount" IS NULL THEN NULL"#)
+    assert sqlite.sql.contains("replace(")
+    assert sqlite.sql.ends_with("ASC NULLS LAST, \"id\" ASC")
+    assert sqlite.params.len() == 5
+    for p in sqlite.params {
+        assert p.sql_type == "text"
+    }
+    let k_neg = sqlite.params[0].value.as_str() ?? ""
+    let k_pos = sqlite.params[1].value.as_str() ?? ""
+    let k_neg_zero = sqlite.params[2].value.as_str() ?? ""
+    let k_zero = sqlite.params[3].value.as_str() ?? ""
+    let k_one_half = sqlite.params[4].value.as_str() ?? ""
+    assert k_neg.starts_with("0") && k_neg.len() == 31
+    assert k_pos.starts_with("1") && k_pos.len() == 31
+    assert k_neg_zero == k_zero
+    assert k_zero == "1000000000000000000000000000000"
+    assert k_one_half == "1000000000000000000000150000000"
+    assert k_neg < k_zero && k_zero < k_one_half && k_one_half < k_pos
+
+    // Ordering of canonical keys across signs and boundaries.
+    let ordered: Vec<str> = [
+        decimal_canonical_key(.Str { value: "-100.00" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "-20.00" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "-0.01" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "-0.00" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "0.01" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "20.00" }, 22, 8, "p")?,
+        decimal_canonical_key(.Str { value: "100.00" }, 22, 8, "p")?,
+    ]
+    for i in 0u64..(ordered.len() - 1) {
+        assert ordered[i] < ordered[i + 1]
+    }
+    assert decimal_canonical_key(.Str { value: "0.00" }, 22, 8, "p")? == ordered[3]
+
+    // Scale == 0 and int_digits == 0 edge cases.
+    assert decimal_canonical_key(.Str { value: "-42" }, 30, 0, "p")? < decimal_canonical_key(.Str { value: "0" }, 30, 0, "p")?
+    assert (try decimal_canonical_key(.Str { value: "1.0" }, 30, 0, "p")).is_err()
+    assert decimal_canonical_column("\"n\"", 30, 0).contains("substr('000000000000000000000000000000'")
+    assert decimal_canonical_key(.Str { value: "0.12345678901234567890" }, 0, 20, "p")?.len() == 21
+    assert (try decimal_canonical_key(.Str { value: "1.0" }, 0, 20, "p")).is_err()
+
+    // Invalid and out-of-range decimals fail cleanly.
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some("bad"))]).render(.Sqlite)).is_err()
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some("1.2.3"))]).render(.Sqlite)).is_err()
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some(".5"))]).render(.Sqlite)).is_err()
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some("1."))]).render(.Sqlite)).is_err()
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some("1.123456789"))]).render(.Sqlite)).is_err()
+    assert (try RenderBigPrice.query().filters([f.amount.bind(.Some("10000000000000000000000"))]).render(.Sqlite)).is_err()
+    assert (try decimal_canonical_key(.Str { value: "" }, 22, 8, "p")).is_err()
+    assert (try decimal_canonical_key(.Str { value: "-" }, 22, 8, "p")).is_err()
+    assert (try decimal_canonical_key(.Str { value: "+" }, 22, 8, "p")).is_err()
+}

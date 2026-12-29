@@ -1,0 +1,336 @@
+namespace appframe.postgres
+
+priv fn param_text(p: pg.Param) -> Option<str> {
+    match p.bytes {
+        .None => .None,
+        .Some(bs) => .Some((try std.bytes.to_str(bs.view_of())).ok() ?? ""),
+    }
+}
+
+priv fn make_field(name: str, type_oid: u32) -> pg.FieldDesc {
+    pg.FieldDesc {
+        name: name.clone(),
+        table_oid: 0u32,
+        col_attr: 0i16,
+        type_oid,
+        type_size: -1i16,
+        type_mod: -1i32,
+        format: 0u16,
+    }
+}
+
+priv fn opt_bytes(s: str) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str(s))
+}
+
+@derive(Eq, Show, appframe.Table)
+@appframe.Model(table: "pg_parent")
+pub struct PgParent {
+    @appframe.Model(primary_key: true)
+    pub id: appframe.UuidV7,
+    @appframe.Model(unique: true)
+    pub code: str,
+}
+
+@derive(Eq, Show, appframe.Table)
+@appframe.Model(table: "pg_child", indexes: "label")
+pub struct PgChild {
+    @appframe.Model(primary_key: true)
+    pub id: i64,
+    @appframe.Model(fk_table: "pg_parent", fk_column: "id", fk_on_delete: .Cascade)
+    pub parent_id: appframe.UuidV7,
+    pub label: str,
+    pub note: Option<str> = .None,
+    @appframe.Model(pg_type: "bigint", sqlite_type: "integer", virtual_pg: "\"id\" * 2", virtual_sqlite: "\"id\" * 2")
+    pub doubled: i64,
+}
+
+test "encode_param handles null, scalars, bytea, jsonb, and PG arrays with escaping" {
+    let p_null = encode_param(appframe.SqlParam { sql_type: "text", value: .Null }, 0u64)?
+    assert p_null.bytes is .None
+
+    let p_bool_t = encode_param(appframe.SqlParam { sql_type: "boolean", value: .Bool { value: true } }, 1u64)?
+    assert param_text(p_bool_t) == .Some("t")
+    let p_bool_f = encode_param(appframe.SqlParam { sql_type: "bool", value: .Bool { value: false } }, 2u64)?
+    assert param_text(p_bool_f) == .Some("f")
+
+    let p_int = encode_param(appframe.SqlParam { sql_type: "bigint", value: std.json.Value.from_i64(-9000000000i64) }, 3u64)?
+    assert param_text(p_int) == .Some("-9000000000")
+
+    let p_flt = encode_param(appframe.SqlParam { sql_type: "double precision", value: std.json.Value.from_f64(3.25) }, 4u64)?
+    assert param_text(p_flt) == .Some("3.25")
+
+    let p_txt = encode_param(appframe.SqlParam { sql_type: "text", value: .Str { value: "hello" } }, 5u64)?
+    assert param_text(p_txt) == .Some("hello")
+
+    let p_uuid = encode_param(appframe.SqlParam { sql_type: "uuid", value: .Str { value: "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" } }, 6u64)?
+    assert param_text(p_uuid) == .Some("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")
+
+    let p_bytea = encode_param(appframe.SqlParam { sql_type: "bytea", value: std.json.Value.parse("[0,15,255]")? }, 7u64)?
+    assert param_text(p_bytea) == .Some("\\x000fff")
+
+    let p_bytea_b64 = encode_param(appframe.SqlParam { sql_type: "bytea", value: .Str { value: "AA//" } }, 8u64)?
+    assert param_text(p_bytea_b64) == .Some("\\x000fff")
+
+    let p_json = encode_param(appframe.SqlParam { sql_type: "jsonb", value: std.json.Value.parse(r#"{"a":1,"b":"x"}"#)? }, 9u64)?
+    assert param_text(p_json) == .Some(r#"{"a":1,"b":"x"}"#)
+
+    let text_arr = std.json.Value.parse(r#"["plain","a,b","say \"hi\"","back\\slash","NULL","",null]"#)?
+    let p_tarr = encode_param(appframe.SqlParam { sql_type: "text[]", value: text_arr }, 10u64)?
+    assert param_text(p_tarr) == .Some(r#"{plain,"a,b","say \"hi\"","back\\slash","NULL","",NULL}"#)
+
+    let int_arr = std.json.Value.parse("[1,-2,null,42]")?
+    let p_iarr = encode_param(appframe.SqlParam { sql_type: "bigint[]", value: int_arr }, 11u64)?
+    assert param_text(p_iarr) == .Some("{1,-2,NULL,42}")
+
+    let uuid_arr = std.json.Value.parse(r#"["017f22e2-79b0-7cc3-98c4-dc0c0c07398f",null]"#)?
+    let p_uarr = encode_param(appframe.SqlParam { sql_type: "uuid[]", value: uuid_arr }, 12u64)?
+    assert param_text(p_uarr) == .Some("{017f22e2-79b0-7cc3-98c4-dc0c0c07398f,NULL}")
+
+    let bool_arr = std.json.Value.parse("[true,false,null]")?
+    let p_barr = encode_param(appframe.SqlParam { sql_type: "boolean[]", value: bool_arr }, 13u64)?
+    assert param_text(p_barr) == .Some("{t,f,NULL}")
+
+    let bad = try encode_param(appframe.SqlParam { sql_type: "text[]", value: .Str { value: "not-a-list" } }, 14u64)
+    assert bad is .Err(appframe.DbError.Bind { index: 14u64, .. })
+}
+
+test "decode_pg_array_to_json decodes quoted, escaped, null, and typed arrays" {
+    let text_val = decode_pg_array_to_json(r#"{plain,"a,b","say \"hi\"","back\\slash","NULL","",NULL}"#, pg.TEXT)?
+    assert text_val.len() == 7u64
+    assert text_val.at_view(0u64) is .Some(std.json.Value.Str { value: "plain" })
+    assert text_val.at_view(1u64) is .Some(std.json.Value.Str { value: "a,b" })
+    assert text_val.at_view(2u64) is .Some(std.json.Value.Str { value: "say \"hi\"" })
+    assert text_val.at_view(3u64) is .Some(std.json.Value.Str { value: "back\\slash" })
+    assert text_val.at_view(4u64) is .Some(std.json.Value.Str { value: "NULL" })
+    assert text_val.at_view(5u64) is .Some(std.json.Value.Str { value: "" })
+    assert text_val.at_view(6u64) is .Some(std.json.Value.Null)
+
+    let int_val = decode_pg_array_to_json("{1,-2,NULL,42}", pg.INT8)?
+    assert int_val.at_view(0u64) is .Some(std.json.Value.Number { .. })
+    assert int_val.at_view(1u64) is .Some(v1) && v1.as_i64() == .Some(-2i64)
+    assert int_val.at_view(2u64) is .Some(std.json.Value.Null)
+    assert int_val.at_view(3u64) is .Some(v3) && v3.as_i64() == .Some(42i64)
+
+    let bool_val = decode_pg_array_to_json("{t,f,NULL}", pg.BOOL)?
+    assert bool_val.at_view(0u64) is .Some(std.json.Value.Bool { value: true })
+    assert bool_val.at_view(1u64) is .Some(std.json.Value.Bool { value: false })
+    assert bool_val.at_view(2u64) is .Some(std.json.Value.Null)
+
+    let json_val = decode_pg_array_to_json(r#"{"{\"k\":1}",NULL}"#, pg.JSONB)?
+    assert json_val.len() == 2u64
+    assert json_val.at_view(0u64) is .Some(std.json.Value.Object { .. })
+    assert json_val.at_view(1u64) is .Some(std.json.Value.Null)
+}
+
+test "decode_query_result maps all PostgreSQL OIDs into appframe DbRowSet" {
+    let res = pg.QueryResult {
+        fields: [
+            make_field("b", pg.BOOL),
+            make_field("i2", pg.INT2),
+            make_field("i4", pg.INT4),
+            make_field("i8", pg.INT8),
+            make_field("f4", pg.FLOAT4),
+            make_field("f8", pg.FLOAT8),
+            make_field("bin", pg.BYTEA),
+            make_field("j", pg.JSONB),
+            make_field("t", pg.TEXT),
+            make_field("u", pg.UUID),
+            make_field("num", pg.NUMERIC),
+            make_field("ts", pg.TIMESTAMPTZ),
+            make_field("tags", pg.TEXT_ARRAY),
+            make_field("nums", pg.INT8_ARRAY),
+            make_field("nil", pg.TEXT),
+        ],
+        rows: [
+            [
+                opt_bytes("t"),
+                opt_bytes("7"),
+                opt_bytes("12345"),
+                opt_bytes("9000000000"),
+                opt_bytes("1.5"),
+                opt_bytes("3.25"),
+                opt_bytes("\\x0102ff"),
+                opt_bytes(r#"{"nested":[1,2]}"#),
+                opt_bytes("hello"),
+                opt_bytes("017f22e2-79b0-7cc3-98c4-dc0c0c07398f"),
+                opt_bytes("12.50"),
+                opt_bytes("2026-01-01 00:00:00+00"),
+                opt_bytes(r#"{alpha,"b,c",NULL}"#),
+                opt_bytes("{10,20}"),
+                .None,
+            ],
+        ],
+        rows_affected: 1i64,
+        command_tag: "SELECT 1",
+    }
+    let rs = decode_query_result(res)?
+    assert rs.len() == 1u64
+    assert rs.cell(0u64, "b") is .Some(appframe.DbValue.Bool { value: true })
+    assert rs.cell(0u64, "i2") is .Some(appframe.DbValue.Int { value: 7i64 })
+    assert rs.cell(0u64, "i4") is .Some(appframe.DbValue.Int { value: 12345i64 })
+    assert rs.cell(0u64, "i8") is .Some(appframe.DbValue.Int { value: 9000000000i64 })
+    assert rs.cell(0u64, "f4") is .Some(appframe.DbValue.Float { value: f4_val }) && f4_val == 1.5
+    assert rs.cell(0u64, "f8") is .Some(appframe.DbValue.Float { value: f8_val }) && f8_val == 3.25
+    assert rs.cell(0u64, "bin") is .Some(appframe.DbValue.Blob { value: bin_val }) && bin_val == [1u8, 2u8, 255u8]
+    assert rs.cell(0u64, "j") is .Some(appframe.DbValue.Json { .. })
+    assert rs.cell(0u64, "t") is .Some(appframe.DbValue.Text { value: "hello" })
+    assert rs.cell(0u64, "u") is .Some(appframe.DbValue.Text { value: "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" })
+    assert rs.cell(0u64, "num") is .Some(appframe.DbValue.Text { value: "12.50" })
+    assert rs.cell(0u64, "ts") is .Some(appframe.DbValue.Text { value: "2026-01-01 00:00:00+00" })
+    let decoded_tags: Vec<Option<str>> = appframe.decode_array_cell<Option<str>>(rs, 0u64, "tags")?
+    assert decoded_tags == [.Some("alpha"), .Some("b,c"), .None]
+    let decoded_nums: Vec<i64> = appframe.decode_array_cell<i64>(rs, 0u64, "nums")?
+    assert decoded_nums == [10i64, 20i64]
+    assert rs.cell(0u64, "nil") is .Some(appframe.DbValue.Null)
+}
+
+test "map_error classifies PostgreSQL SQLSTATE codes and driver errors" {
+    assert map_error(pg.Error.Server(pg.ServerError { code: "23505", message: "dup" }))
+        is appframe.DbError.Constraint { kind: .Unique, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "23503", message: "fk" }))
+        is appframe.DbError.Constraint { kind: .ForeignKey, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "23502", message: "nn" }))
+        is appframe.DbError.Constraint { kind: .NotNull, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "23514", message: "chk" }))
+        is appframe.DbError.Constraint { kind: .Check, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "22P02", message: "bad uuid" }))
+        is appframe.DbError.Constraint { kind: .DataType, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "22003", message: "overflow" }))
+        is appframe.DbError.Constraint { kind: .DataType, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "P0001", message: "raised" }))
+        is appframe.DbError.Constraint { kind: .Trigger, .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "40P01", message: "deadlock" }))
+        is appframe.DbError.Transaction { .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "25P02", message: "aborted tx" }))
+        is appframe.DbError.Transaction { .. }
+    assert map_error(pg.Error.Server(pg.ServerError { code: "42601", message: "syntax error" }))
+        is appframe.DbError.Driver { .. }
+    assert map_error(pg.Error.Io("broken pipe"))
+        is appframe.DbError.Driver { message: "broken pipe" }
+    assert map_error(pg.Error.Closed)
+        is appframe.DbError.Driver { message: "connection closed" }
+}
+
+test "parse_pg_catalog and verify_schema verify tables, constraints, generated columns, indexes, views, and triggers" {
+    let tables_rs = appframe.DbRowSet.new(
+        ["table_name"],
+        [
+            [.Text { value: "pg_parent" }],
+            [.Text { value: "pg_child" }],
+        ],
+    )
+    let columns_rs = appframe.DbRowSet.new(
+        ["table_name", "column_name", "sql_type", "nullable", "generated_kind", "default_expr", "identity_kind"],
+        [
+            [.Text { value: "pg_parent" }, .Text { value: "id" }, .Text { value: "uuid" }, .Bool { value: false }, .Text { value: "" }, .Null, .Text { value: "" }],
+            [.Text { value: "pg_parent" }, .Text { value: "code" }, .Text { value: "text" }, .Bool { value: false }, .Text { value: "" }, .Text { value: "''::text" }, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "id" }, .Text { value: "bigint" }, .Bool { value: false }, .Text { value: "" }, .Null, .Text { value: "d" }],
+            [.Text { value: "pg_child" }, .Text { value: "parent_id" }, .Text { value: "uuid" }, .Bool { value: false }, .Text { value: "" }, .Null, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "label" }, .Text { value: "text" }, .Bool { value: false }, .Text { value: "" }, .Null, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "note" }, .Text { value: "text" }, .Bool { value: true }, .Text { value: "" }, .Null, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "doubled" }, .Text { value: "bigint" }, .Bool { value: false }, .Text { value: "s" }, .Text { value: "(id * 2)" }, .Text { value: "" }],
+        ],
+    )
+    let constraints_rs = appframe.DbRowSet.new(
+        ["table_name", "constraint_name", "constraint_type", "target_table", "columns", "target_columns", "on_delete", "on_update"],
+        [
+            [.Text { value: "pg_parent" }, .Text { value: "pg_parent_pkey" }, .Text { value: "p" }, .Text { value: "" }, .Json { value: std.json.Value.parse(r#"["id"]"#)? }, .Json { value: std.json.Value.parse("[]")? }, .Text { value: "" }, .Text { value: "" }],
+            [.Text { value: "pg_parent" }, .Text { value: "pg_parent_code_key" }, .Text { value: "u" }, .Text { value: "" }, .Json { value: std.json.Value.parse(r#"["code"]"#)? }, .Json { value: std.json.Value.parse("[]")? }, .Text { value: "" }, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "pg_child_pkey" }, .Text { value: "p" }, .Text { value: "" }, .Json { value: std.json.Value.parse(r#"["id"]"#)? }, .Json { value: std.json.Value.parse("[]")? }, .Text { value: "" }, .Text { value: "" }],
+            [.Text { value: "pg_child" }, .Text { value: "pg_child_parent_id_fkey" }, .Text { value: "f" }, .Text { value: "pg_parent" }, .Json { value: std.json.Value.parse(r#"["parent_id"]"#)? }, .Json { value: std.json.Value.parse(r#"["id"]"#)? }, .Text { value: "c" }, .Text { value: "a" }],
+        ],
+    )
+    let indexes_rs = appframe.DbRowSet.new(
+        ["table_name", "index_name", "is_unique", "columns"],
+        [
+            [.Text { value: "pg_child" }, .Text { value: "pg_child_label_idx" }, .Bool { value: false }, .Json { value: std.json.Value.parse(r#"["label"]"#)? }],
+        ],
+    )
+    let views_rs = appframe.DbRowSet.new(
+        ["view_name", "definition"],
+        [
+            [.Text { value: "active_children" }, .Text { value: "SELECT id FROM pg_child;" }],
+        ],
+    )
+    let triggers_rs = appframe.DbRowSet.new(
+        ["table_name", "trigger_name", "tgtype", "definition", "function_name", "language", "body"],
+        [
+            [.Text { value: "pg_child" }, .Text { value: "touch_child" }, .Int { value: 23i64 }, .Text { value: "CREATE TRIGGER touch_child ..." }, .Text { value: "touch_fn" }, .Text { value: "plpgsql" }, .Text { value: "BEGIN RETURN NEW; END;" }],
+        ],
+    )
+
+    let snap = parse_pg_catalog(
+        "public",
+        tables_rs,
+        columns_rs,
+        constraints_rs,
+        indexes_rs,
+        views_rs,
+        triggers_rs,
+    )
+    assert snap.tables.len() == 2u64
+    assert snap.tables[0].uniques.len() == 1u64
+    assert snap.tables[0].uniques[0].columns == ["code"]
+    assert snap.tables[0].columns[1].default_expr == .Some("''::text")
+    assert snap.tables[1].foreign_keys.len() == 1u64
+    assert snap.tables[1].foreign_keys[0].on_delete == appframe.OnAction.Cascade
+    assert snap.tables[1].foreign_keys[0].on_update == appframe.OnAction.NoAction
+    assert snap.tables[1].columns[0].identity_kind == "d"
+    assert snap.tables[1].columns[4].generated
+    assert snap.tables[1].columns[4].generated_expr == .Some("(id * 2)")
+    assert snap.tables[1].triggers.len() == 1u64
+    assert snap.tables[1].triggers[0].name == "touch_child"
+    assert snap.views.len() == 1u64
+    assert snap.views[0].name == "active_children"
+
+    let live = snap.to_live_schema()
+    let schema = appframe.ServiceSchema.new("pgtest")
+        .add_model(PgParent.meta())
+        .add_model(PgChild.meta())
+    let drifts = schema.verify(live, appframe.Dialect.Postgres)
+    assert drifts.is_empty()
+}
+
+test "live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let .Some(url) = std.sys.Env.var("APPFRAME_TEST_PG_URL") else {
+            return ()
+        }
+        let db = PgDb.connect_url(url)?
+        defer PgDb.close(move db)
+        let schema = appframe.ServiceSchema.new("pg_live")
+            .add_model(PgParent.meta())
+            .add_model(PgChild.meta())
+        provide { PgSession(db) } {
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"pg_child\"; DROP TABLE IF EXISTS \"pg_parent\";")?
+            appframe.DbSession.exec_script(schema.ddl(appframe.Dialect.Postgres))?
+            let id = appframe.UuidV7.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")?
+            let _ = appframe.DbSession.exec(
+                "INSERT INTO \"pg_parent\" (\"id\", \"code\") VALUES ($1, $2)",
+                [
+                    appframe.SqlParam { sql_type: "uuid", value: .Str { value: id.text() } },
+                    appframe.SqlParam { sql_type: "text", value: .Str { value: "alpha" } },
+                ],
+            )?
+            let rs = appframe.DbSession.query(
+                "SELECT \"id\", \"code\" FROM \"pg_parent\" WHERE \"id\" = ANY($1)",
+                [
+                    appframe.SqlParam { sql_type: "uuid[]", value: std.json.Value.parse("[\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\"]")? },
+                ],
+            )?
+            assert rs.len() == 1u64
+            let live = appframe.DbSession.introspect()?
+            assert schema.verify(live, appframe.Dialect.Postgres).is_empty()
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"pg_child\"; DROP TABLE IF EXISTS \"pg_parent\";")?
+        }
+    }
+}

@@ -226,6 +226,8 @@ priv fn dm_parse_relation_entry(entry: str) -> ParsedRelation fails { std.meta.R
     let lkeys: str = keys_raw[0u64..ar].trim().clone()
     let tkeys_part: str = keys_raw[ar + 2u64..keys_raw.len()].trim().clone()
     let includable: bool = true
+    let inverse_name: str = ""
+    let inverse_cardinality: str = ""
     let tkeys: str = tkeys_part.clone()
     match dm_find_byte(tkeys_part, '[') {
         .Some(lb) => {
@@ -247,12 +249,23 @@ priv fn dm_parse_relation_entry(entry: str) -> ParsedRelation fails { std.meta.R
                     if ov == "true" { includable = true }
                     else if ov == "false" { includable = false }
                     else { fail dm_refuse(rel_name, "relation `${rel_name}` option `includable` must be `true` or `false`") }
+                } else if ok == "inverse" {
+                    if ov.is_empty() {
+                        fail dm_refuse(rel_name, "relation `${rel_name}` option `inverse` must be non-empty")
+                    }
+                    inverse_name = ov
+                } else if ok == "inverse_cardinality" {
+                    let ic = dm_parse_cardinality(rel_name, ov)?
+                    inverse_cardinality = move ic.variant
                 } else {
-                    fail dm_refuse(rel_name, "relation `${rel_name}` has unknown option `${ok}`; expected `includable`")
+                    fail dm_refuse(rel_name, "relation `${rel_name}` has unknown option `${ok}`; expected `includable`, `inverse`, or `inverse_cardinality`")
                 }
             }
         },
         .None => (),
+    }
+    if !inverse_cardinality.is_empty() && inverse_name.is_empty() {
+        fail dm_refuse(rel_name, "relation `${rel_name}` option `inverse_cardinality` requires `inverse`")
     }
     if rel_name.is_empty() || target.is_empty() || lkeys.is_empty() || tkeys.is_empty() {
         fail dm_refuse("", "relation `${rel_name}` has empty name, target, or keys")
@@ -264,5 +277,7 @@ priv fn dm_parse_relation_entry(entry: str) -> ParsedRelation fails { std.meta.R
         local_keys_csv: lkeys,
         target_keys_csv: tkeys,
         includable,
+        inverse_name,
+        inverse_cardinality,
     }
 }

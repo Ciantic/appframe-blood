@@ -1,8 +1,14 @@
 namespace appframe
 
-/// The invoice models store fixed-point decimals as text. Up to 18 digits fit in
-/// SQLite's signed integer type, avoiding precision loss from a cast to REAL.
-priv fn sqlite_scale(c: ColumnMeta, dialect: Dialect) -> Option<u64> {
+/// How SQLite compares a text-backed `numeric(p, s)` column without float loss.
+/// Up to 18 digits fit in SQLite's signed 64-bit integer type; 19..=64 digits use a
+/// fixed-width sign-prefixed canonical key (9's complement for negative non-zero values).
+priv enum SqliteDecimalMode {
+    ScaledInt { scale: u64 },
+    CanonicalKey { int_digits: u64, scale: u64 },
+}
+
+priv fn sqlite_decimal_mode(c: ColumnMeta, dialect: Dialect) -> Option<SqliteDecimalMode> {
     if dialect != .Sqlite || c.sqlite_type != "text" || !c.pg_type.starts_with("numeric(") || !c.pg_type.ends_with(")") {
         return .None
     }
@@ -10,15 +16,130 @@ priv fn sqlite_scale(c: ColumnMeta, dialect: Dialect) -> Option<u64> {
     if parts.len() != 2 { return .None }
     let precision = (try std.num.parse_u64(parts[0].trim())).ok()?
     let scale = (try std.num.parse_u64(parts[1].trim())).ok()?
-    if precision > 18 || scale > precision { return .None }
-    .Some(scale)
+    if scale > precision { return .None }
+    if precision <= 18 { return .Some(.ScaledInt { scale }) }
+    if precision <= 64 { return .Some(.CanonicalKey { int_digits: precision - scale, scale }) }
+    .None
+}
+
+priv fn repeat_zero(count: u64) -> str {
+    let out = ""
+    for _ in 0u64..count { out.push("0") }
+    out
+}
+
+priv fn is_ascii_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
 }
 
 priv fn decimal_column(name: str, scale: u64) -> str {
-    let zeros = "000000000000000000"[0..scale]
+    let zeros = repeat_zero(scale)
     let dot = "instr(${name}, '.')"
     let padded = "CASE WHEN ${dot} > 0 THEN substr(${name} || '${zeros}', 1, ${dot} + ${scale}) ELSE ${name} || '${zeros}' END"
     "CAST(replace(${padded}, '.', '') AS INTEGER)"
+}
+
+priv fn canonical_mag_sql(raw: str, int_digits: u64, scale: u64) -> str {
+    let int_zeros = repeat_zero(int_digits)
+    let frac_zeros = repeat_zero(scale)
+    if scale == 0 {
+        return "substr('${int_zeros}' || ${raw}, -${int_digits})"
+    }
+    let dot = "instr(${raw}, '.')"
+    if int_digits == 0 {
+        let frac = "CASE WHEN ${dot} > 0 THEN substr(${raw}, ${dot} + 1) ELSE '' END"
+        return "substr(${frac} || '${frac_zeros}', 1, ${scale})"
+    }
+    let with_dot = "substr('${int_zeros}' || substr(${raw}, 1, ${dot} - 1), -${int_digits}) || substr(substr(${raw}, ${dot} + 1) || '${frac_zeros}', 1, ${scale})"
+    let no_dot = "substr('${int_zeros}' || ${raw}, -${int_digits}) || '${frac_zeros}'"
+    "CASE WHEN ${dot} > 0 THEN ${with_dot} ELSE ${no_dot} END"
+}
+
+priv fn complement9_sql(expr: str) -> str {
+    let out = expr.clone()
+    // Map '0'..'9' -> 'a'..'j' -> '9'..'0' so sequential replace() calls never collide.
+    for d in 0u32..10u32 {
+        let digit = ""
+        let tmp = ""
+        std.text.push_scalar(mut digit, 48u32 + d)
+        std.text.push_scalar(mut tmp, 97u32 + d)
+        out = "replace(${out}, '${digit}', '${tmp}')"
+    }
+    for d in 0u32..10u32 {
+        let tmp = ""
+        let flipped = ""
+        std.text.push_scalar(mut tmp, 97u32 + d)
+        std.text.push_scalar(mut flipped, 57u32 - d)
+        out = "replace(${out}, '${tmp}', '${flipped}')"
+    }
+    out
+}
+
+priv fn decimal_canonical_column(name: str, int_digits: u64, scale: u64) -> str {
+    let trimmed = "trim(${name})"
+    let neg_mag = "substr(${trimmed}, 2)"
+    let pos_mag = "CASE WHEN substr(${trimmed}, 1, 1) IN ('-', '+') THEN substr(${trimmed}, 2) ELSE ${trimmed} END"
+    let is_neg_nonzero = "substr(${trimmed}, 1, 1) = '-' AND replace(replace(${neg_mag}, '.', ''), '0', '') <> ''"
+    let neg_key = "'0' || ${complement9_sql(canonical_mag_sql(neg_mag, int_digits, scale))}"
+    let pos_key = "'1' || ${canonical_mag_sql(pos_mag, int_digits, scale)}"
+    "CASE WHEN ${name} IS NULL THEN NULL WHEN ${is_neg_nonzero} THEN ${neg_key} ELSE ${pos_key} END"
+}
+
+priv fn decimal_canonical_key(value: std.json.Value, int_digits: u64, scale: u64, path: str) -> str fails { QueryError } {
+    let raw = match value {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => fail query_error(path, "invalid decimal"),
+    }
+    if raw.is_empty() { fail query_error(path, "invalid decimal") }
+    let neg = raw.starts_with("-")
+    let unsigned = if neg || raw.starts_with("+") { raw[1..raw.len()].clone() } else { raw }
+    if unsigned.is_empty() { fail query_error(path, "invalid decimal") }
+    let parts = unsigned.split(".")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() {
+        fail query_error(path, "invalid decimal")
+    }
+    if parts.len() == 2 && parts[1].is_empty() {
+        fail query_error(path, "invalid decimal")
+    }
+    let int_part = parts[0].clone()
+    let frac_part = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if !is_ascii_digits(int_part) { fail query_error(path, "invalid decimal") }
+    if parts.len() == 2 && !is_ascii_digits(frac_part) { fail query_error(path, "invalid decimal") }
+    if frac_part.len() > scale { fail query_error(path, "too many fractional digits") }
+    let first_nz = 0u64
+    while first_nz < int_part.len() && int_part.byte(first_nz) == 48u8 {
+        first_nz = first_nz + 1
+    }
+    let sig_int = int_part[first_nz..int_part.len()].clone()
+    if sig_int.len() > int_digits { fail query_error(path, "decimal out of range") }
+    let mag = ""
+    for _ in sig_int.len()..int_digits { mag.push("0") }
+    mag.push(sig_int)
+    mag.push(frac_part)
+    for _ in frac_part.len()..scale { mag.push("0") }
+    let all_zero = true
+    for i in 0u64..mag.len() {
+        if mag.byte(i) != 48u8 {
+            all_zero = false
+            break
+        }
+    }
+    if !neg || all_zero {
+        return "1${mag}"
+    }
+    let key = "0"
+    for i in 0u64..mag.len() {
+        let d = mag.byte(i) - 48u8
+        let comp = 57u32 - d.to_u32()
+        std.text.push_scalar(mut key, comp)
+    }
+    key
 }
 
 priv fn decimal_units(value: std.json.Value, scale: u64, path: str) -> i64 fails { QueryError } {

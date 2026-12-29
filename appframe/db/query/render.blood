@@ -91,8 +91,11 @@ priv fn order_column(c: ColumnMeta, direction: Direction, dialect: Dialect) -> s
 
 priv fn comparison_column(c: ColumnMeta, dialect: Dialect) -> str {
     let name = ddl_quote_ident(c.name)
-    if sqlite_scale(c, dialect) is .Some(scale) { return decimal_column(name, scale) }
-    name
+    match sqlite_decimal_mode(c, dialect) {
+        .Some(.ScaledInt { scale }) => decimal_column(name, scale),
+        .Some(.CanonicalKey { int_digits, scale }) => decimal_canonical_column(name, int_digits, scale),
+        .None => name,
+    }
 }
 
 /// Render a standalone SELECT. Only explicit limits apply. Use QueryGraph.plan for includes.

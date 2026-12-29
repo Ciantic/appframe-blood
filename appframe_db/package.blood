@@ -1,0 +1,11 @@
+Package {
+    name: "appframe.db"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "appframe", source: .Path { path: "../appframe" } }
+        Dep { name: "appframe.sqlite", source: .Path { path: "../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "appframe.postgres", source: .Path { path: "../appframe_postgres" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+    ]
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Env]
+}

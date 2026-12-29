@@ -191,3 +191,153 @@ test "typed SQLite writes filters and DTO reads need no JSON implementations" {
         }
     }
 }
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "big_decimal_item")
+pub struct BigDecimalItem {
+    @appframe.Model(primary_key: true)
+    pub id: i64,
+    @appframe.Model(pg_type: "numeric(30,8)", sqlite_type: "text", orderable: true, query_ops: "eq, neq, gt, gte, lt, lte, between, any")
+    pub amount: Option<str> = .None,
+}
+
+test "SQLite executes high-precision numeric(30,8) comparisons and ordering accurately" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(BigDecimalItem.meta().ddl(.Sqlite))?
+            appframe.DbSession.exec_script("""
+                INSERT INTO "big_decimal_item" ("id", "amount") VALUES
+                    (1, '100.5'),
+                    (2, '-0.00'),
+                    (3, '99999999999999999999.12345678'),
+                    (4, '-99999999999999999999.12345678'),
+                    (5, NULL),
+                    (6, '0.00000001'),
+                    (7, '0'),
+                    (8, '-100.5'),
+                    (9, '20.5'),
+                    (10, '-0.00000001');
+            """)?
+            let f = BigDecimalItem.fields()
+
+            let asc: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .order_by([f.amount__order.asc()])
+                .fetch_all()?
+            let asc_ids: Vec<i64> = []
+            for row in asc { asc_ids.push(row.id) }
+            // -99999999999999999999.12345678, -100.5, -0.00000001, -0.00, 0, 0.00000001, 20.5, 100.5, 99999999999999999999.12345678, NULL
+            assert asc_ids == [4i64, 8i64, 10i64, 2i64, 7i64, 6i64, 9i64, 1i64, 3i64, 5i64]
+
+            let desc: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .order_by([f.amount__order.desc()])
+                .fetch_all()?
+            let desc_ids: Vec<i64> = []
+            for row in desc { desc_ids.push(row.id) }
+            // NULL first, then descending; tied (-0.00, 0) keep id ASC tiebreaker (2 before 7).
+            assert desc_ids == [5i64, 3i64, 1i64, 9i64, 6i64, 2i64, 7i64, 10i64, 8i64, 4i64]
+
+            let gt: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .filters([f.amount__gt.bind("0")])
+                .order_by([f.amount__order.asc()])
+                .fetch_all()?
+            let gt_ids: Vec<i64> = []
+            for row in gt { gt_ids.push(row.id) }
+            assert gt_ids == [6i64, 9i64, 1i64, 3i64]
+
+            let lte: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .filters([f.amount__lte.bind("-0.00000001")])
+                .order_by([f.amount__order.asc()])
+                .fetch_all()?
+            let lte_ids: Vec<i64> = []
+            for row in lte { lte_ids.push(row.id) }
+            assert lte_ids == [4i64, 8i64, 10i64]
+
+            let between: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .filters([f.amount__between.bind("-0.00000001", "0.00000001")])
+                .order_by([f.amount__order.asc()])
+                .fetch_all()?
+            let between_ids: Vec<i64> = []
+            for row in between { between_ids.push(row.id) }
+            assert between_ids == [10i64, 2i64, 7i64, 6i64]
+
+            let eq_zero: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .filters([f.amount.bind(.Some("-0.00"))])
+                .fetch_all()?
+            let eq_ids: Vec<i64> = []
+            for row in eq_zero { eq_ids.push(row.id) }
+            assert eq_ids == [2i64, 7i64]
+
+            let any_rows: Vec<BigDecimalItem> = BigDecimalItem.query()
+                .filters([f.amount__any.bind(["-99999999999999999999.12345678", "99999999999999999999.12345678", "0.00"])])
+                .order_by([f.amount__order.asc()])
+                .fetch_all()?
+            let any_ids: Vec<i64> = []
+            for row in any_rows { any_ids.push(row.id) }
+            assert any_ids == [4i64, 2i64, 7i64, 3i64]
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "ilike_item")
+pub struct IlikeItem {
+    @appframe.Model(primary_key: true)
+    pub id: i64,
+    @appframe.Model(query_ops: "eq, ilike, not_ilike")
+    pub label: str,
+}
+
+test "SQLite ilike folds ASCII case, escapes wildcards, and leaves non-ASCII verbatim" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script(IlikeItem.meta().ddl(.Sqlite))?
+            appframe.DbSession.exec_script("""
+                INSERT INTO "ilike_item" ("id", "label") VALUES
+                    (1, 'Alpha'),
+                    (2, 'beta'),
+                    (3, '100% done'),
+                    (4, '100x done'),
+                    (5, 'a_b'),
+                    (6, 'axb'),
+                    (7, 'Äiti'),
+                    (8, 'äiti'),
+                    (9, 'Café'),
+                    (10, 'CAFÉ'),
+                    (11, 'ÜBER'),
+                    (12, 'über');
+            """)?
+            let f = IlikeItem.fields()
+
+            // ASCII case-insensitive match and negation.
+            let alpha: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind("aLpHa")]).fetch_all()?
+            assert alpha.len() == 1u64 && alpha[0].id == 1i64
+
+            let not_alpha: Vec<IlikeItem> = IlikeItem.query()
+                .filters([f.label__not_ilike.bind("alpha")])
+                .fetch_all()?
+            assert not_alpha.len() == 11u64
+
+            // Backslash wildcard escaping.
+            let pct: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind(r#"100\% done"#)]).fetch_all()?
+            assert pct.len() == 1u64 && pct[0].id == 3i64
+
+            let under: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind(r#"a\_b"#)]).fetch_all()?
+            assert under.len() == 1u64 && under[0].id == 5i64
+
+            // Verify actual bsqlite Unicode behavior: LOWER()/LIKE fold ASCII only.
+            let aiti: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind("äiti")]).fetch_all()?
+            assert aiti.len() == 1u64 && aiti[0].id == 8i64
+
+            // 'C' folds to 'c', but non-ASCII 'é' vs 'É' does not fold in bsqlite.
+            let cafe: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind("café")]).fetch_all()?
+            assert cafe.len() == 1u64 && cafe[0].id == 9i64
+
+            let uber: Vec<IlikeItem> = IlikeItem.query().filters([f.label__ilike.bind("über")]).fetch_all()?
+            assert uber.len() == 1u64 && uber[0].id == 12i64
+        }
+    }
+}

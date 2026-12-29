@@ -15,6 +15,7 @@ pub enum SchemaError {
     DuplicateColumn { model: str, column: str },
     DuplicateIndex { name: str },
     DuplicateService { name: str },
+    MissingService { name: str },
     MissingDependency { service: str, dependency: str },
     CyclicDependency { service: str },
     MissingLocalColumn { model: str, column: str },
@@ -389,5 +390,144 @@ pub fn DatabaseSchema.service(d: DatabaseSchema, service_name: str) -> Option<Se
         .Some(d.schemas[i].clone())
     } else {
         .None
+    }
+}
+
+/// Result of verifying a declared schema against a live database.
+@derive(Eq, Show)
+pub struct SchemaVerification {
+    pub dialect: Dialect,
+    pub drifts: Vec<SchemaDrift>,
+}
+
+pub fn SchemaVerification.is_ok(v: SchemaVerification) -> bool {
+    v.drifts.is_empty()
+}
+
+pub fn SchemaVerification.assert_ok(v: SchemaVerification) fails { DbError } {
+    if !v.drifts.is_empty() {
+        fail DbError.Driver { message: "schema verification failed with ${v.drifts.len()} drift(s)" }
+    }
+}
+
+/// Validated database schema bound for DDL application, verification, and service scoping.
+@derive(Eq, Show)
+pub struct BoundDatabase {
+    pub schema: DatabaseSchema,
+}
+
+/// Validates `schema` (service uniqueness, dependency ordering, cross-service FKs, relations,
+/// indexes, and subquery dependencies) and wraps it in a [[BoundDatabase]].
+pub fn BoundDatabase.new(
+    move schema: DatabaseSchema,
+    external_tables: [str] = [],
+) -> BoundDatabase fails { SchemaError } {
+    let validated = DatabaseSchema.combine(move schema.schemas, external_tables)?
+    BoundDatabase { schema: validated }
+}
+
+/// Returns a [[DbFor]] handle scoped to `service_name` if it exists in `db.schema`.
+pub fn BoundDatabase.for_service(db: BoundDatabase, service_name: str) -> DbFor fails { SchemaError } {
+    let .Some(service) = db.schema.service(service_name) else {
+        fail SchemaError.MissingService { name: service_name.clone() }
+    }
+    DbFor { service }
+}
+
+/// Generates DDL for the active `DbSession` dialect and executes it via `DbSession.exec_script`.
+pub fn BoundDatabase.apply_ddl(
+    db: BoundDatabase,
+    external_tables: [str] = [],
+) needs { DbSession } fails { DbError } {
+    let dialect = DbSession.dialect()
+    let ddl = try {
+        db.schema.generate_ddl(dialect, external_tables)?
+    } catch {
+        e => fail DbError.Driver { message: "schema DDL generation failed: ${std.text.show(e)}" },
+    }
+    if !ddl.is_empty() {
+        DbSession.exec_script(ddl)?
+    }
+}
+
+/// Introspects the live database and verifies every service in `db.schema`.
+pub fn BoundDatabase.verify(db: BoundDatabase) -> SchemaVerification needs { DbSession } fails { DbError } {
+    let dialect = DbSession.dialect()
+    let live = DbSession.introspect()?
+    SchemaVerification {
+        dialect,
+        drifts: db.schema.verify(live, dialect),
+    }
+}
+
+/// Handle scoped to a single [[ServiceSchema]] for model/table guards, plan checks, and verification.
+@derive(Eq, Show)
+pub struct DbFor {
+    pub service: ServiceSchema,
+}
+
+pub fn DbFor.service_name(scope: DbFor) -> str {
+    scope.service.name.clone()
+}
+
+pub fn DbFor.has_model(scope: DbFor, model_name: str) -> bool {
+    scope.service.has_model(model_name)
+}
+
+pub fn DbFor.has_table(scope: DbFor, table_name: str) -> bool {
+    scope.service.has_table(table_name)
+}
+
+/// Fails with [[DbError.Query]] if `model_name` does not belong to this service.
+pub fn DbFor.assert_model(scope: DbFor, model_name: str) fails { DbError } {
+    if !scope.service.has_model(model_name) {
+        fail DbError.Query {
+            error: QueryError {
+                path: "service.${scope.service.name}",
+                message: "model \"${model_name}\" does not belong to service \"${scope.service.name}\"",
+            },
+        }
+    }
+}
+
+/// Fails with [[DbError.Query]] if `table_name` does not belong to this service.
+pub fn DbFor.assert_table(scope: DbFor, table_name: str) fails { DbError } {
+    if !scope.service.has_table(table_name) {
+        fail DbError.Query {
+            error: QueryError {
+                path: "service.${scope.service.name}",
+                message: "table \"${table_name}\" does not belong to service \"${scope.service.name}\"",
+            },
+        }
+    }
+}
+
+priv fn check_planned_includes(scope: DbFor, includes: [PlannedInclude]) fails { DbError } {
+    for inc in includes {
+        if !scope.service.has_model(inc.projection.model) {
+            fail DbError.Query {
+                error: QueryError {
+                    path: inc.path.clone(),
+                    message: "model \"${inc.projection.model}\" does not belong to service \"${scope.service.name}\"",
+                },
+            }
+        }
+        check_planned_includes(scope, inc.includes.view_of())?
+    }
+}
+
+/// Verifies that `plan`'s root model and every recursively included target model belong to `scope.service`.
+pub fn DbFor.check_plan(scope: DbFor, plan: QueryPlan) fails { DbError } {
+    scope.assert_model(plan.projection.model)?
+    check_planned_includes(scope, plan.includes.view_of())?
+}
+
+/// Introspects the live database and verifies only `scope.service`.
+pub fn DbFor.verify(scope: DbFor) -> SchemaVerification needs { DbSession } fails { DbError } {
+    let dialect = DbSession.dialect()
+    let live = DbSession.introspect()?
+    SchemaVerification {
+        dialect,
+        drifts: scope.service.verify(live, dialect),
     }
 }

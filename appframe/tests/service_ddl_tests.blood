@@ -250,3 +250,73 @@ test "verify_schema reports clean matches and all drift variants" {
     assert drifts[5] is SchemaDrift.MissingIndex { name: "item_parent_id_idx", .. }
     assert drifts[6] is SchemaDrift.MissingView { view: "item_view" }
 }
+
+test "BoundDatabase and DbFor enforce service scoping on models, tables, and query plans" {
+    let cat_schema = ServiceSchema.new("catalog").add_model(TestCategory.meta())
+    let ord_schema = ServiceSchema.new("orders")
+        .add_dependency("catalog")
+        .add_model(TestOrder.meta())
+    let combined = DatabaseSchema.combine([ord_schema, cat_schema], ["tenant"])?
+    let bound = BoundDatabase.new(combined, ["tenant"])?
+
+    // Unknown service fails with SchemaError.MissingService
+    let miss_caught: bool = false
+    try {
+        let _ = bound.for_service("billing")?
+    } catch {
+        SchemaError.MissingService { name } => {
+            assert name == "billing"
+            miss_caught = true
+        },
+        _ => assert false,
+    }
+    assert miss_caught
+
+    let orders = bound.for_service("orders")?
+    assert orders.service_name() == "orders"
+    assert orders.has_model("TestOrder")
+    assert !orders.has_model("TestCategory")
+    assert orders.has_table("test_order")
+    assert !orders.has_table("test_category")
+
+    orders.assert_model("TestOrder")?
+    orders.assert_table("test_order")?
+
+    let bad_model = try orders.assert_model("TestCategory")
+    assert bad_model is .Err(DbError.Query { .. })
+    let bad_table = try orders.assert_table("test_category")
+    assert bad_table is .Err(DbError.Query { .. })
+
+    let g = QueryGraph.new().add<TestOrder.Column>().add<TestCategory.Column>()
+    let in_service_plan = g.plan(TestOrder.query().select([.Id]), Dialect.Sqlite)?
+    orders.check_plan(in_service_plan)?
+
+    let edge = g.relation<TestOrder.Column, TestCategory.Column>(TestOrder.relations().category)?
+    let cross_q = TestOrder.query()
+        .select([.Id])
+        .include(edge, TestCategory.query().select([.Name]))?
+    let cross_plan = g.plan(cross_q, Dialect.Sqlite)?
+    let cross_res = try orders.check_plan(cross_plan)
+    assert cross_res is .Err(DbError.Query { .. })
+
+    let cat_scope = bound.for_service("catalog")?
+    let wrong_root = try cat_scope.check_plan(in_service_plan)
+    assert wrong_root is .Err(DbError.Query { .. })
+}
+
+test "BoundDatabase.new rejects invalid combined schemas" {
+    let dup1 = ServiceSchema.new("s").add_model(make_simple_table("M1", "m1"))
+    let dup2 = ServiceSchema.new("s").add_model(make_simple_table("M2", "m2"))
+    let raw = DatabaseSchema { schemas: [dup1, dup2], models: [], subquery_deps: [] }
+    let caught: bool = false
+    try {
+        let _ = BoundDatabase.new(raw)?
+    } catch {
+        SchemaError.DuplicateService { name } => {
+            assert name == "s"
+            caught = true
+        },
+        _ => assert false,
+    }
+    assert caught
+}

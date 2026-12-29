@@ -1,0 +1,407 @@
+/// PostgreSQL parameter encoding, result decoding, and error mapping for `appframe`.
+namespace appframe.postgres
+
+priv const OID_JSON_ARRAY: u32 = 199u32
+priv const OID_BPCHAR_ARRAY: u32 = 1014u32
+priv const OID_OID_ARRAY: u32 = 1028u32
+priv const OID_TIMESTAMP_ARRAY: u32 = 1115u32
+priv const OID_DATE_ARRAY: u32 = 1182u32
+priv const OID_TIME_ARRAY: u32 = 1183u32
+priv const OID_TIMESTAMPTZ_ARRAY: u32 = 1185u32
+priv const OID_NUMERIC_ARRAY: u32 = 1231u32
+
+priv fn pg_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            let dec = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, dec.c)
+            i = i + dec.len
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bind_err(index: u64, sql_type: str, message: str) -> appframe.DbError {
+    appframe.DbError.Bind { index, sql_type: sql_type.clone(), message: message.clone() }
+}
+
+priv fn decode_err(column: str, message: str) -> appframe.DbError {
+    appframe.DbError.Decode { column: column.clone(), message: message.clone() }
+}
+
+priv fn pg_error_message(err: pg.Error) -> str {
+    match err {
+        pg.Error.Config(m) => m.clone(),
+        pg.Error.Io(m) => m.clone(),
+        pg.Error.Protocol(m) => m.clone(),
+        pg.Error.Auth(m) => m.clone(),
+        pg.Error.Tls(m) => m.clone(),
+        pg.Error.Codec(m) => m.clone(),
+        pg.Error.Unsupported(m) => m.clone(),
+        pg.Error.Closed => "connection closed",
+        pg.Error.Server(srv) => {
+            if !srv.message.is_empty() {
+                if !srv.detail.is_empty() {
+                    "${srv.message}: ${srv.detail}"
+                } else {
+                    srv.message.clone()
+                }
+            } else {
+                std.text.show<pg.ServerError>(srv)
+            }
+        },
+    }
+}
+
+/// Maps a `pg.Error` to an `appframe.DbError`, preserving SQLSTATE constraint and transaction classes.
+pub fn map_error(err: pg.Error) -> appframe.DbError {
+    match err {
+        pg.Error.Server(srv) => {
+            let message = pg_error_message(err)
+            if srv.is_unique() {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.Unique, message }
+            } else if srv.is_foreign_key() {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.ForeignKey, message }
+            } else if srv.is_not_null() {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.NotNull, message }
+            } else if srv.is_check() {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.Check, message }
+            } else if srv.code == "22P02" || srv.code.starts_with("22") {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.DataType, message }
+            } else if srv.code == "P0001" {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.Trigger, message }
+            } else if srv.code.starts_with("23") {
+                appframe.DbError.Constraint { kind: appframe.ConstraintKind.Other, message }
+            } else if srv.code.starts_with("25") || srv.is_deadlock() || srv.is_serialization_failure() {
+                appframe.DbError.Transaction { message }
+            } else {
+                appframe.DbError.Driver { message }
+            }
+        },
+        _ => appframe.DbError.Driver { message: pg_error_message(err) },
+    }
+}
+
+priv fn decode_bytea_param_value(
+    value: std.json.Value,
+    index: u64,
+    sql_type: str,
+) -> Vec<u8> fails { appframe.DbError } {
+    match value {
+        std.json.Value.List { .. } => {
+            let bytes: Vec<u8> = []
+            let bi: u64 = 0u64
+            let n = value.len()
+            while bi < n {
+                let .Some(item) = value.at_view(bi) else { break }
+                let .Some(v) = item.as_i64() else {
+                    fail bind_err(index, sql_type, "bytea array element must be an integer 0..255")
+                }
+                if v < 0i64 || v > 255i64 {
+                    fail bind_err(index, sql_type, "bytea byte ${v} out of range 0..255")
+                }
+                bytes.push(v.to_u8())
+                bi = bi + 1u64
+            }
+            bytes
+        },
+        std.json.Value.Str { value: text } => {
+            if text.starts_with("\\x") {
+                try { pg.decode_bytea_hex(text)? } catch {
+                    e => fail bind_err(index, sql_type, pg_error_message(e)),
+                }
+            } else {
+                let normalized = text.replace("+", "-").replace("/", "_")
+                let alphabet: std.enc.Base64 = if normalized.ends_with("=") { .Url } else { .UrlNoPad }
+                try {
+                    std.enc.base64_decode_vec(normalized, alphabet)?
+                } catch {
+                    std.Malformed { .. } => fail bind_err(index, sql_type, "invalid Base64 bytea parameter"),
+                }
+            }
+        },
+        _ => fail bind_err(index, sql_type, "expected byte array or Base64 string for bytea"),
+    }
+}
+
+priv fn encode_scalar_text(
+    value: std.json.Value,
+    ty: str,
+    index: u64,
+    sql_type: str,
+) -> str fails { appframe.DbError } {
+    if ty == "bytea" || ty == "blob" {
+        let bytes = decode_bytea_param_value(value, index, sql_type)?
+        pg.encode_bytea_hex(bytes.view_of())
+    } else if ty == "boolean" || ty == "bool" {
+        match value {
+            std.json.Value.Bool { value: b } => pg.encode_bool(b),
+            std.json.Value.Number { .. } => {
+                let .Some(n) = value.as_i64() else {
+                    fail bind_err(index, sql_type, "boolean integer must be 0 or 1")
+                }
+                if n != 0i64 && n != 1i64 {
+                    fail bind_err(index, sql_type, "boolean integer must be 0 or 1")
+                }
+                pg.encode_bool(n == 1i64)
+            },
+            std.json.Value.Str { value: s } => {
+                let ls = pg_ascii_lower(s.trim())
+                if ls == "true" || ls == "t" || ls == "1" {
+                    "t"
+                } else if ls == "false" || ls == "f" || ls == "0" {
+                    "f"
+                } else {
+                    fail bind_err(index, sql_type, "expected boolean")
+                }
+            },
+            _ => fail bind_err(index, sql_type, "expected boolean"),
+        }
+    } else if ty == "integer" || ty == "int" || ty == "bigint" || ty == "smallint"
+        || ty == "int2" || ty == "int4" || ty == "int8"
+    {
+        match value {
+            std.json.Value.Number { .. } => {
+                let .Some(n) = value.as_i64() else {
+                    fail bind_err(index, sql_type, "expected exact 64-bit integer")
+                }
+                std.text.show<i64>(n)
+            },
+            std.json.Value.Bool { value: b } => if b { "1" } else { "0" },
+            _ => fail bind_err(index, sql_type, "expected integer"),
+        }
+    } else if ty == "real" || ty == "double precision" || ty == "float" || ty == "float4" || ty == "float8" {
+        match value {
+            std.json.Value.Number { value: num } => {
+                let .Some(_) = value.as_f64() else {
+                    fail bind_err(index, sql_type, "expected finite floating-point number")
+                }
+                num.text.clone()
+            },
+            _ => fail bind_err(index, sql_type, "expected number"),
+        }
+    } else if ty == "json" || ty == "jsonb" {
+        value.encode()
+    } else {
+        match value {
+            std.json.Value.Str { value: s } => s.clone(),
+            std.json.Value.Bool { value: b } => pg.encode_bool(b),
+            std.json.Value.Number { value: num } => num.text.clone(),
+            std.json.Value.List { .. } | std.json.Value.Object { .. } => value.encode(),
+            std.json.Value.Null => "",
+        }
+    }
+}
+
+/// Encodes one `appframe.SqlParam` into a PostgreSQL `pg.Param`.
+/// Array SQL types ending in `[]` are formatted as PostgreSQL `{...}` array literals
+/// with proper quoting, escaping, and `NULL` elements for compatibility with `ANY($n)`.
+pub fn encode_param(p: appframe.SqlParam, index: u64) -> pg.Param fails { appframe.DbError } {
+    if p.value.is_null() {
+        return pg.Param.null()
+    }
+    let ty = pg_ascii_lower(p.sql_type.trim())
+    if ty.ends_with("[]") {
+        let elem_ty = ty[0u64..(ty.len - 2u64)].trim()
+        match p.value {
+            std.json.Value.List { .. } => {
+                let elems: Vec<Option<str>> = []
+                let i: u64 = 0u64
+                let n = p.value.len()
+                while i < n {
+                    let .Some(item) = p.value.at_view(i) else { break }
+                    if item.is_null() {
+                        elems.push(.None)
+                    } else {
+                        elems.push(.Some(encode_scalar_text(item, elem_ty, index, p.sql_type)?))
+                    }
+                    i = i + 1u64
+                }
+                pg.Param.text(pg.encode_text_array(elems.view_of()))
+            },
+            _ => fail bind_err(index, p.sql_type, "expected JSON array for PostgreSQL array parameter"),
+        }
+    } else {
+        pg.Param.text(encode_scalar_text(p.value, ty, index, p.sql_type)?)
+    }
+}
+
+/// Encodes a slice of `appframe.SqlParam`s into positional `pg.Param`s.
+pub fn encode_params(params: [appframe.SqlParam]) -> Vec<pg.Param> fails { appframe.DbError } {
+    let out: Vec<pg.Param> = []
+    let i: u64 = 0u64
+    while i < params.len() {
+        out.push(encode_param(params[i], i)?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn array_elem_oid(type_oid: u32) -> Option<u32> {
+    if type_oid == pg.BOOL_ARRAY { .Some(pg.BOOL) }
+    else if type_oid == pg.INT2_ARRAY { .Some(pg.INT2) }
+    else if type_oid == pg.INT4_ARRAY { .Some(pg.INT4) }
+    else if type_oid == pg.INT8_ARRAY { .Some(pg.INT8) }
+    else if type_oid == pg.FLOAT4_ARRAY { .Some(pg.FLOAT4) }
+    else if type_oid == pg.FLOAT8_ARRAY { .Some(pg.FLOAT8) }
+    else if type_oid == pg.BYTEA_ARRAY { .Some(pg.BYTEA) }
+    else if type_oid == pg.JSONB_ARRAY { .Some(pg.JSONB) }
+    else if type_oid == OID_JSON_ARRAY { .Some(pg.JSON) }
+    else if type_oid == pg.TEXT_ARRAY
+        || type_oid == pg.VARCHAR_ARRAY
+        || type_oid == pg.UUID_ARRAY
+        || type_oid == OID_BPCHAR_ARRAY
+        || type_oid == OID_OID_ARRAY
+        || type_oid == OID_NUMERIC_ARRAY
+        || type_oid == OID_DATE_ARRAY
+        || type_oid == OID_TIME_ARRAY
+        || type_oid == OID_TIMESTAMP_ARRAY
+        || type_oid == OID_TIMESTAMPTZ_ARRAY
+    {
+        .Some(pg.TEXT)
+    } else {
+        .None
+    }
+}
+
+priv fn decode_array_elem_json(
+    raw_elem: str,
+    elem_oid: u32,
+    column: str,
+) -> std.json.Value fails { appframe.DbError } {
+    if elem_oid == pg.BOOL {
+        let b = try { pg.decode_bool(raw_elem)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        std.json.Value.Bool { value: b }
+    } else if elem_oid == pg.INT2 || elem_oid == pg.INT4 || elem_oid == pg.INT8 || elem_oid == pg.OID {
+        let n = try { pg.decode_i64(raw_elem)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        std.json.Value.from_i64(n)
+    } else if elem_oid == pg.FLOAT4 || elem_oid == pg.FLOAT8 {
+        let f = try { pg.decode_f64(raw_elem)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        std.json.Value.from_f64(f)
+    } else if elem_oid == pg.JSON || elem_oid == pg.JSONB {
+        try { std.json.Value.parse(raw_elem)? } catch {
+            e => fail decode_err(column, "invalid JSON array element: ${e.expected}"),
+        }
+    } else if elem_oid == pg.BYTEA {
+        let bytes = try { pg.decode_bytea_text(raw_elem)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        let byte_items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(bytes.len())
+        for b in bytes {
+            byte_items.push(std.json.Value.from_u64(b.to_u64()))
+        }
+        std.json.Value.List { items: move byte_items.items }
+    } else {
+        std.json.Value.Str { value: raw_elem.clone() }
+    }
+}
+
+/// Decodes a 1-D PostgreSQL array text literal (`{a,b,"c,d",NULL}`) into a `std.json.Value.List`,
+/// converting each non-null element according to `elem_oid`.
+pub fn decode_pg_array_to_json(raw: str, elem_oid: u32) -> std.json.Value fails { appframe.DbError } {
+    let parts = try { pg.decode_text_array(raw)? } catch {
+        e => fail decode_err("", pg_error_message(e)),
+    }
+    let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(parts.len())
+    for part in parts {
+        match part {
+            .None => items.push(std.json.Value.Null),
+            .Some(s) => items.push(decode_array_elem_json(s, elem_oid, "")?),
+        }
+    }
+    std.json.Value.List { items: move items.items }
+}
+
+priv fn decode_cell(
+    column: str,
+    type_oid: u32,
+    raw: [u8],
+) -> appframe.DbValue fails { appframe.DbError } {
+    let text = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail decode_err(column, "invalid UTF-8 in column"),
+    }
+    if type_oid == pg.BOOL {
+        let b = try { pg.decode_bool(text)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        appframe.DbValue.Bool { value: b }
+    } else if type_oid == pg.INT2 || type_oid == pg.INT4 || type_oid == pg.INT8 {
+        let n = try { pg.decode_i64(text)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        appframe.DbValue.Int { value: n }
+    } else if type_oid == pg.FLOAT4 || type_oid == pg.FLOAT8 {
+        let f = try { pg.decode_f64(text)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        appframe.DbValue.Float { value: f }
+    } else if type_oid == pg.BYTEA {
+        let bytes = try { pg.decode_bytea_text(text)? } catch {
+            e => fail decode_err(column, pg_error_message(e)),
+        }
+        appframe.DbValue.Blob { value: bytes }
+    } else if type_oid == pg.JSON || type_oid == pg.JSONB {
+        let parsed = try { std.json.Value.parse(text)? } catch {
+            e => fail decode_err(column, "invalid JSON value: ${e.expected}"),
+        }
+        appframe.DbValue.Json { value: parsed }
+    } else if array_elem_oid(type_oid) is .Some(elem_oid) {
+        let val = try { decode_pg_array_to_json(text, elem_oid)? } catch {
+            appframe.DbError.Decode { message, .. } => fail decode_err(column, message),
+            other => fail other,
+        }
+        appframe.DbValue.Json { value: val }
+    } else {
+        appframe.DbValue.Text { value: text }
+    }
+}
+
+/// Decodes an owned `pg.QueryResult` into a dialect-neutral `appframe.DbRowSet`.
+pub fn decode_query_result(res: pg.QueryResult) -> appframe.DbRowSet fails { appframe.DbError } {
+    let columns: Vec<str> = []
+    let oids: Vec<u32> = []
+    for f in res.fields {
+        columns.push(f.name.clone())
+        oids.push(f.type_oid)
+    }
+    let col_count = columns.len()
+    let rows: Vec<Vec<appframe.DbValue>> = []
+    let r: u64 = 0u64
+    while r < res.rows.len() {
+        let src_row = res.rows[r]
+        let out_row: Vec<appframe.DbValue> = []
+        let c: u64 = 0u64
+        while c < col_count {
+            let val: appframe.DbValue = if c >= src_row.len() {
+                appframe.DbValue.Null
+            } else {
+                match src_row[c] {
+                    .None => appframe.DbValue.Null,
+                    .Some(bytes) => decode_cell(columns[c], oids[c], bytes.view_of())?,
+                }
+            }
+            out_row.push(move val)
+            c = c + 1u64
+        }
+        rows.push(move out_row)
+        r = r + 1u64
+    }
+    appframe.DbRowSet.new(move columns, move rows)
+}

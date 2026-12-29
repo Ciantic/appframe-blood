@@ -361,6 +361,8 @@ pub struct SpecItem {
     pub project_id: i64,
     @Model(pg_type: "text[]", sqlite_type: "text", query_ops: "contains, overlaps")
     pub tags: Vec<str>,
+    @Model(pg_type: "numeric(12,2)", sqlite_type: "text", query_ops: "eq, gte, lte")
+    pub amount: str,
 }
 
 @derive(Eq, Show, std.Json, Table)
@@ -553,6 +555,12 @@ test "QueryGraph.route_spec walks reachable includable models and handles cycles
     assert tags_field.scalar_schema == SchemaExpr.array(.String)
     assert tags_field.elem_schema == .Some(.String)
     assert tags_field.allowed_ops == [.Contains, .Overlaps]
+    // Verify numeric/decimal field maps to decimal string regex (preserving fixed precision).
+    let amount_field = spec.entities[3].fields[3]
+    assert amount_field.name == "amount"
+    assert amount_field.value_type == "decimal"
+    assert amount_field.scalar_schema == SchemaExpr.regex(.String, "^-?[0-9]+(\\.[0-9]+)?$", "")
+    assert amount_field.elem_schema.is_none()
 
     // Unregistered root model fails.
     assert (try graph.route_spec("DoesNotExist")) is .Err(_)

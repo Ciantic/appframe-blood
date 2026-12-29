@@ -103,3 +103,91 @@ pub fn QueryGraph.relation<C: Queryable, D: Queryable>(
     if meta.target != Queryable.model_name<D>() { fail query_error(name, "wrong target model") }
     Relation<C, D> { meta }
 }
+
+priv fn validate_and_insert_inverse(
+    mut graph: QueryGraph,
+    source_model: str,
+    relation_name: str,
+    inverse_name: str,
+    cardinality: Cardinality,
+    includable: bool,
+    path: str,
+) fails { QueryError } {
+    if inverse_name.is_empty() {
+        fail query_error(path, "inverse relation name must not be empty")
+    }
+    let src_idx = source_index(graph, source_model, path)?
+    let src_meta: ModelMeta = graph.sources[src_idx].meta.clone()
+
+    let found_edge: Option<RelationMeta> = .None
+    for r in src_meta.relations {
+        if r.name == relation_name {
+            found_edge = .Some(r.clone())
+            break
+        }
+    }
+    let .Some(edge) = found_edge else {
+        fail query_error(path, "unknown relation ${relation_name} on model ${source_model}")
+    }
+
+    let tgt_idx = source_index(graph, edge.target, path)?
+    if edge.local_keys.is_empty() || edge.local_keys.len() != edge.target_keys.len() {
+        fail query_error(path, "invalid relation keys for ${source_model}.${relation_name}")
+    }
+    for i in 0u64..edge.local_keys.len() {
+        if !model_has_column(src_meta, edge.local_keys[i]) {
+            fail query_error(path, "unknown local relation key ${edge.local_keys[i]} on ${source_model}")
+        }
+        if !model_has_column(graph.sources[tgt_idx].meta, edge.target_keys[i]) {
+            fail query_error(path, "unknown target relation key ${edge.target_keys[i]} on ${edge.target}")
+        }
+    }
+
+    for existing in graph.sources[tgt_idx].meta.relations {
+        if existing.name == inverse_name {
+            fail query_error(path, "duplicate relation ${inverse_name} on model ${edge.target}")
+        }
+    }
+
+    let inv = RelationMeta.inverse(edge, source_model, inverse_name, cardinality, includable)
+    graph.sources[tgt_idx].meta.relations.push(move inv)
+}
+
+/// Derives an inverse relation from `source_model.relation_name` and attaches it to the target model.
+/// Validates that both endpoints exist in `graph`, join keys are non-empty, equal-length, and present
+/// on their respective models, and that `inverse_name` is non-empty and unique on the target model.
+pub fn QueryGraph.add_inverse(
+    move graph: QueryGraph,
+    source_model: str,
+    relation_name: str,
+    inverse_name: str,
+    cardinality: Cardinality,
+    includable: bool = true,
+) -> QueryGraph fails { QueryError } {
+    let path = "${source_model}.${relation_name}.inverse(${inverse_name})"
+    validate_and_insert_inverse(mut graph, source_model, relation_name, inverse_name, cardinality, includable, path)?
+    graph
+}
+
+/// Materializes every relation in `graph` that declares an inverse via `[inverse = <name>]`
+/// (with optional `inverse_cardinality = One|OptionalOne|Many`; defaults to `Many` for
+/// `One`/`OptionalOne` and `OptionalOne` for `Many`).
+/// Inherits `includable` from the forward relation and validates both endpoints.
+/// Call once after registering all participating models; calling again fails with a duplicate
+/// relation error if a declared inverse is already materialized.
+pub fn QueryGraph.derive_inverses(move graph: QueryGraph) -> QueryGraph fails { QueryError } {
+    let pending: Vec<(str, str, str, Cardinality, bool)> = []
+    for src in graph.sources {
+        let model_name = src.meta.model_name.clone()
+        for edge in src.meta.relations {
+            if edge.inverse_name.is_empty() { continue }
+            let inv_card = edge.inverse_cardinality ?? edge.cardinality.default_inverse()
+            pending.push((model_name.clone(), edge.name.clone(), edge.inverse_name.clone(), inv_card, edge.includable))
+        }
+    }
+    for (source_model, relation_name, inverse_name, inv_card, includable) in pending {
+        let path = "${source_model}.${relation_name}.inverse(${inverse_name})"
+        validate_and_insert_inverse(mut graph, source_model, relation_name, inverse_name, inv_card, includable, path)?
+    }
+    graph
+}

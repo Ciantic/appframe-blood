@@ -1,0 +1,169 @@
+namespace appframe.db
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "any_note")
+pub struct AnyNote {
+    @appframe.Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+    @appframe.Model(query_ops: "eq")
+    pub title: str,
+}
+
+@derive(Eq, Show, std.Json, appframe.Table)
+@appframe.Model(table: "any_tag")
+pub struct AnyTag {
+    @appframe.Model(primary_key: true)
+    pub id: i64,
+    @appframe.Model(fk_table: "any_note", fk_column: "id", fk_on_delete: .Cascade)
+    pub note_id: i64,
+    pub label: str,
+}
+
+test "AnyDb connects sqlite::memory:, applies DDL, verifies, scopes, and runs CRUD via AnySession" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let db = AnyDb.connect("sqlite::memory:")?
+        defer AnyDb.close(move db)
+        assert db.dialect() == appframe.Dialect.Sqlite
+
+        let shared = db.share()
+        defer AnyDb.close(move shared)
+        assert shared.dialect() == appframe.Dialect.Sqlite
+
+        let notes_svc = appframe.ServiceSchema.new("notes").add_model(AnyNote.meta())
+        let tags_svc = appframe.ServiceSchema.new("tags")
+            .add_dependency("notes")
+            .add_model(AnyTag.meta())
+        let combined = appframe.DatabaseSchema.combine([tags_svc, notes_svc])?
+        let bound = appframe.BoundDatabase.new(combined)?
+        let notes_scope = bound.for_service("notes")?
+
+        let graph = appframe.QueryGraph.new().add<AnyNote.Column>().add<AnyTag.Column>()
+        let ok_plan = graph.plan(AnyNote.query(), appframe.Dialect.Sqlite)?
+        notes_scope.check_plan(ok_plan)?
+        let bad_plan = graph.plan(AnyTag.query(), appframe.Dialect.Sqlite)?
+        assert (try notes_scope.check_plan(bad_plan)) is .Err(appframe.DbError.Query { .. })
+
+        provide { AnySession(db) } {
+            assert appframe.DbSession.dialect() == appframe.Dialect.Sqlite
+            bound.apply_ddl()?
+
+            let full_ver = bound.verify()?
+            assert full_ver.dialect == appframe.Dialect.Sqlite
+            assert full_ver.is_ok()
+            full_ver.assert_ok()?
+
+            let svc_ver = notes_scope.verify()?
+            assert svc_ver.is_ok()
+
+            // Insert, query, patch, delete inside AnySession (including transaction/savepoint).
+            appframe.with_transaction(true) {
+                let inserted = AnyNote.insert([
+                    AnyNote.Insert { id: 1i64, title: "first" },
+                ]).execute_full()?
+                assert inserted.len() == 1u64
+                assert inserted[0].title == "first"
+
+                let inner: Result<(), appframe.DbError> = try appframe.with_transaction(false) {
+                    let _ = AnyNote.insert([
+                        AnyNote.Insert { id: 2i64, title: "rolled_back" },
+                    ]).execute_full()?
+                    fail appframe.DbError.Driver { message: "abort savepoint" }
+                }
+                assert inner.is_err()
+            }?
+
+            let rows: Vec<AnyNote> = AnyNote.query().fetch_all()?
+            assert rows.len() == 1u64
+            assert rows[0].title == "first"
+
+            let patched = AnyNote.patch([
+                AnyNote.Patch { id: 1i64, title: .Set { value: "updated" } },
+            ]).execute_full()?
+            assert patched.len() == 1u64
+            assert patched[0].title == "updated"
+
+            let after_patch: Vec<AnyNote> = AnyNote.query().fetch_all()?
+            assert after_patch.len() == 1u64
+            assert after_patch[0].title == "updated"
+
+            let deleted = AnyNote.delete([AnyNote.Delete { id: 1i64 }]).execute_full()?
+            assert deleted.len() == 1u64
+            let remaining: Vec<AnyNote> = AnyNote.query().fetch_all()?
+            assert remaining.is_empty()
+        }
+    }
+}
+
+priv fn assert_connect_driver_err(
+    url: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match try AnyDb.connect(url) {
+        .Ok(db) => {
+            AnyDb.close(move db)
+            assert false
+        },
+        .Err(appframe.DbError.Driver { .. }) => (),
+        .Err(_) => assert false,
+    }
+}
+
+test "AnyDb.connect rejects unsupported URL schemes with DbError.Driver" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        assert_connect_driver_err("mysql://localhost/db")
+        assert_connect_driver_err("sqlite://")
+        assert_connect_driver_err("sqlite:")
+    }
+}
+
+test "AnyDb live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let .Some(url) = std.sys.Env.var("APPFRAME_TEST_PG_URL") else {
+            return ()
+        }
+        let db = AnyDb.connect(url)?
+        defer AnyDb.close(move db)
+        assert db.dialect() == appframe.Dialect.Postgres
+
+        let notes_svc = appframe.ServiceSchema.new("notes_pg").add_model(AnyNote.meta())
+        let tags_svc = appframe.ServiceSchema.new("tags_pg")
+            .add_dependency("notes_pg")
+            .add_model(AnyTag.meta())
+        let combined = appframe.DatabaseSchema.combine([tags_svc, notes_svc])?
+        let bound = appframe.BoundDatabase.new(combined)?
+
+        provide { AnySession(db) } {
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"any_tag\"; DROP TABLE IF EXISTS \"any_note\";")?
+            bound.apply_ddl()?
+            assert (bound.verify()?).is_ok()
+            let _ = AnyNote.insert([AnyNote.Insert { id: 1i64, title: "pg" }]).execute_full()?
+            let rows: Vec<AnyNote> = AnyNote.query().fetch_all()?
+            assert rows.len() == 1u64 && rows[0].title == "pg"
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"any_tag\"; DROP TABLE IF EXISTS \"any_note\";")?
+        }
+    }
+}

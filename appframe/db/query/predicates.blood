@@ -76,9 +76,16 @@ priv fn render_leaf(
 priv fn bind_scalar(
     mut w: SqlWriter, col: ColumnMeta, value: std.json.Value, path: str,
 ) -> str fails { QueryError } {
-    if sqlite_scale(col, w.dialect) is .Some(scale) {
-        let n = decimal_units(value, scale, path)?
-        return bind_param(mut w, "integer", std.json.Value.from_i64(n))
+    match sqlite_decimal_mode(col, w.dialect) {
+        .Some(.ScaledInt { scale }) => {
+            let n = decimal_units(value, scale, path)?
+            return bind_param(mut w, "integer", std.json.Value.from_i64(n))
+        },
+        .Some(.CanonicalKey { int_digits, scale }) => {
+            let key = decimal_canonical_key(value, int_digits, scale, path)?
+            return bind_param(mut w, "text", std.json.Value.Str { value: move key })
+        },
+        .None => {},
     }
     if w.dialect == .Sqlite && col.pg_type.ends_with("[]") {
         return bind_param(mut w, "text", std.json.Value.Str(value.encode()))
@@ -163,6 +170,12 @@ priv fn glob_pattern(text: str, like: bool) -> str {
     out
 }
 
+/// Cross-backend `ilike` / `not_ilike` contract:
+/// - PostgreSQL uses native `ILIKE`, which performs locale/Unicode-aware case folding.
+/// - SQLite emits `LOWER(col) [NOT] LIKE LOWER(?) ESCAPE '\'`. Standard SQLite and `bsqlite`
+///   fold only ASCII letters (`A`–`Z` / `a`–`z`) in `LOWER()` and `LIKE`; non-ASCII UTF-8
+///   codepoints are compared verbatim unless the SQLite engine enables Unicode case folding
+///   (for example via an ICU extension).
 priv fn text_predicate(mut w: SqlWriter, name: str, op: str, text: str) -> str {
     let neg = if op.starts_with("not_") { " NOT" } else { "" }
     if op.ends_with("ilike") {

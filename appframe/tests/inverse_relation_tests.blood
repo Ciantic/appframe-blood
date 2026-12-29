@@ -1,0 +1,495 @@
+namespace appframe
+
+// ── Models for single-key, composite-key, declarative, and self-referential inverses ─────────
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "inv_category")
+pub struct InvCategory {
+    @Model(primary_key: true, orderable: true, query_ops: "eq, any")
+    pub id: i64,
+    @Model(tenant: true, query_ops: "eq")
+    pub tenant_id: i64,
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_order",
+    relations: "category: InvCategory | OptionalOne | tenant_id, category_id -> tenant_id, id [inverse = orders]; hidden_cat: InvCategory | OptionalOne | tenant_id, category_id -> tenant_id, id [includable = false, inverse = hidden_orders]",
+)
+pub struct InvOrder {
+    @Model(primary_key: true, orderable: true, query_ops: "eq, any")
+    pub id: i64,
+    @Model(tenant: true, query_ops: "eq")
+    pub tenant_id: i64,
+    pub category_id: Option<i64> = .None,
+    @Model(orderable: true, query_ops: "eq, gte")
+    pub total: i64,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_profile",
+    relations: "account: InvAccount | One | account_id -> id [inverse = profile, inverse_cardinality = OptionalOne]",
+)
+pub struct InvProfile {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub account_id: i64,
+    pub bio: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_account",
+    relations: "tags: InvTag | Many | id -> account_id [inverse = account]",
+)
+pub struct InvAccount {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub email: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "inv_tag")
+pub struct InvTag {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub account_id: i64,
+    pub label: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_node",
+    relations: "parent: InvNode | OptionalOne | parent_id -> id [inverse = children]",
+)
+pub struct InvNode {
+    @Model(primary_key: true, orderable: true)
+    pub id: i64,
+    pub parent_id: Option<i64> = .None,
+    pub title: str,
+}
+
+// Explicit collision model: InvDupTarget already defines `items`.
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_dup_target",
+    relations: "items: InvDupSource | Many | id -> target_id",
+)
+pub struct InvDupTarget {
+    @Model(primary_key: true)
+    pub id: i64,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "inv_dup_source",
+    relations: "target: InvDupTarget | One | target_id -> id [inverse = items]",
+)
+pub struct InvDupSource {
+    @Model(primary_key: true)
+    pub id: i64,
+    pub target_id: i64,
+}
+
+// Custom Queryable models to test invalid edge metadata (missing keys, mismatched lengths).
+priv enum BadSrcCol { Id }
+
+impl Queryable for BadSrcCol {
+    fn query_meta() -> ModelMeta {
+        ModelMeta {
+            model_name: "BadSrc",
+            kind: .Table { name: "bad_src" },
+            columns: [ColumnMeta { name: "id", pg_type: "bigint", sqlite_type: "integer", primary_key: true }],
+            relations: [
+                RelationMeta {
+                    name: "missing_local",
+                    target: "BadTgt",
+                    cardinality: .One,
+                    local_keys: ["nope_local"],
+                    target_keys: ["id"],
+                },
+                RelationMeta {
+                    name: "missing_target",
+                    target: "BadTgt",
+                    cardinality: .One,
+                    local_keys: ["id"],
+                    target_keys: ["nope_target"],
+                },
+                RelationMeta {
+                    name: "mismatch_len",
+                    target: "BadTgt",
+                    cardinality: .One,
+                    local_keys: ["id"],
+                    target_keys: ["id", "id"],
+                },
+                RelationMeta {
+                    name: "empty_keys",
+                    target: "BadTgt",
+                    cardinality: .One,
+                    local_keys: [],
+                    target_keys: [],
+                },
+            ],
+        }
+    }
+    fn model_name() -> str { "BadSrc" }
+    fn column_name(_c: BadSrcCol) -> str { "id" }
+    fn accepts(_column: str, _value: std.json.Value, _element: bool) -> bool { false }
+    fn decode_projected_json(_rs: DbRowSet, _row: u64, _projection: QueryProjection) -> std.json.Value fails { DbError } {
+        std.json.Value.Null
+    }
+}
+
+priv enum BadTgtCol { Id }
+
+impl Queryable for BadTgtCol {
+    fn query_meta() -> ModelMeta {
+        ModelMeta {
+            model_name: "BadTgt",
+            kind: .Table { name: "bad_tgt" },
+            columns: [ColumnMeta { name: "id", pg_type: "bigint", sqlite_type: "integer", primary_key: true }],
+        }
+    }
+    fn model_name() -> str { "BadTgt" }
+    fn column_name(_c: BadTgtCol) -> str { "id" }
+    fn accepts(_column: str, _value: std.json.Value, _element: bool) -> bool { false }
+    fn decode_projected_json(_rs: DbRowSet, _row: u64, _projection: QueryProjection) -> std.json.Value fails { DbError } {
+        std.json.Value.Null
+    }
+}
+
+// ── DTOs targeting derived inverse relations ────────────────────────────────────────────────
+
+@derive(Dto)
+@Dto(model: "InvOrder")
+priv struct InvOrderSummaryDto {
+    pub id: i64,
+    pub total: i64,
+}
+
+@derive(Dto)
+@Dto(model: "InvCategory")
+priv struct InvCategoryWithOrdersDto {
+    pub name: str,
+    @Dto(relation: true)
+    pub orders: Vec<InvOrderSummaryDto>,
+}
+
+// ── Minimal fake session / authorizer for end-to-end tests ──────────────────────────────────
+
+priv layer InvTenantAuthorizer(tenant_id: i64, denied: str): QueryAuthorizer {
+    fn scope() -> QueryScope { .Tenant { id: std.json.Value.from_i64(tenant_id) } }
+    fn allows(scope: QueryScope, permission: str) -> bool {
+        scope == .Tenant { id: std.json.Value.from_i64(tenant_id) } && permission != denied
+    }
+}
+
+priv struct InvDbState {
+    priv dialect: Dialect,
+    priv responses: Vec<DbRowSet>,
+    priv queries: Vec<str> = [],
+    priv idx: u64 = 0u64,
+}
+
+priv linear struct InvDb {
+    priv state: std.sync.Shared<std.sync.Mutex<InvDbState>>,
+}
+
+priv layer InvFakeSession(db: InvDb): DbSession {
+    fn dialect() -> Dialect {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.dialect }
+    }
+    fn query(sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s =>
+            s.queries.push(sql.clone())
+            if s.idx >= s.responses.len() {
+                fail DbError.Driver { message: "unexpected query" }
+            }
+            let out = s.responses[s.idx].clone()
+            s.idx = s.idx + 1u64
+            out
+        }
+    }
+    fn exec(_sql: str, _params: [SqlParam]) -> i64 fails { DbError } { 0i64 }
+    fn returning(_sql: str, _params: [SqlParam]) -> DbRowSet fails { DbError } { DbRowSet.new([], []) }
+    fn exec_script(_sql: str) -> () fails { DbError } { () }
+    fn in_transaction() -> bool { false }
+    fn begin(_immediate: bool) -> () fails { DbError } { () }
+    fn commit() -> () fails { DbError } { () }
+    fn rollback() -> () fails { DbError } { () }
+    fn savepoint(_name: str) -> () fails { DbError } { () }
+    fn release_savepoint(_name: str) -> () fails { DbError } { () }
+    fn rollback_to_savepoint(_name: str) -> () fails { DbError } { () }
+    fn introspect() -> LiveSchema fails { DbError } { LiveSchema {} }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+test "RelationMeta.inverse swaps keys, points back, and clears inverse metadata" {
+    assert Cardinality.One.default_inverse() == .Many
+    assert Cardinality.OptionalOne.default_inverse() == .Many
+    assert Cardinality.Many.default_inverse() == .OptionalOne
+
+    let single = RelationMeta {
+        name: "account",
+        target: "InvAccount",
+        cardinality: .One,
+        local_keys: ["account_id"],
+        target_keys: ["id"],
+        includable: true,
+        inverse_name: "profile",
+        inverse_cardinality: .Some(.OptionalOne),
+    }
+    let inv_single = single.inverse("InvProfile", "profile", .OptionalOne)
+    assert inv_single.name == "profile"
+    assert inv_single.target == "InvProfile"
+    assert inv_single.cardinality == .OptionalOne
+    assert inv_single.local_keys == ["id"]
+    assert inv_single.target_keys == ["account_id"]
+    assert inv_single.includable
+    assert inv_single.inverse_name == ""
+    assert inv_single.inverse_cardinality.is_none()
+
+    let comp = RelationMeta {
+        name: "category",
+        target: "InvCategory",
+        cardinality: .OptionalOne,
+        local_keys: ["tenant_id", "category_id"],
+        target_keys: ["tenant_id", "id"],
+        includable: true,
+        inverse_name: "orders",
+    }
+    let inv_comp = comp.inverse("InvOrder", "orders", .Many, false)
+    assert inv_comp.local_keys == ["tenant_id", "id"]
+    assert inv_comp.target_keys == ["tenant_id", "category_id"]
+    assert inv_comp.target == "InvOrder"
+    assert inv_comp.cardinality == .Many
+    assert !inv_comp.includable
+}
+
+test "declarative [inverse = ...] metadata and QueryGraph.derive_inverses()" {
+    let order_meta = InvOrder.meta()
+    assert order_meta.relations[0].inverse_name == "orders"
+    assert order_meta.relations[0].inverse_cardinality.is_none()
+    assert order_meta.relations[1].inverse_name == "hidden_orders"
+    assert !order_meta.relations[1].includable
+
+    let profile_meta = InvProfile.meta()
+    assert profile_meta.relations[0].inverse_name == "profile"
+    assert profile_meta.relations[0].inverse_cardinality == .Some(.OptionalOne)
+
+    let graph = QueryGraph.new()
+        .add<InvCategory.Column>()
+        .add<InvOrder.Column>()
+        .add<InvProfile.Column>()
+        .add<InvAccount.Column>()
+        .add<InvTag.Column>()
+        .add<InvNode.Column>()
+        .derive_inverses()?
+
+    // OptionalOne -> Many (composite key)
+    let orders_edge = graph.relation<InvCategory.Column, InvOrder.Column>(relation_key<InvCategory.Column>("orders"))?
+    assert orders_edge.meta.local_keys == ["tenant_id", "id"]
+    assert orders_edge.meta.target_keys == ["tenant_id", "category_id"]
+    assert orders_edge.meta.cardinality == .Many
+
+    // Hidden forward edge inherits includable = false
+    assert (try graph.relation<InvCategory.Column, InvOrder.Column>(relation_key<InvCategory.Column>("hidden_orders"))).is_err()
+
+    // Explicit inverse_cardinality = OptionalOne on One relation
+    let profile_edge = graph.relation<InvAccount.Column, InvProfile.Column>(relation_key<InvAccount.Column>("profile"))?
+    assert profile_edge.meta.cardinality == .OptionalOne
+    assert profile_edge.meta.local_keys == ["id"]
+    assert profile_edge.meta.target_keys == ["account_id"]
+
+    // Many -> OptionalOne default
+    let tag_account = graph.relation<InvTag.Column, InvAccount.Column>(relation_key<InvTag.Column>("account"))?
+    assert tag_account.meta.cardinality == .OptionalOne
+    assert tag_account.meta.local_keys == ["account_id"]
+    assert tag_account.meta.target_keys == ["id"]
+
+    // Self-referential inverse
+    let children_edge = graph.relation<InvNode.Column, InvNode.Column>(relation_key<InvNode.Column>("children"))?
+    assert children_edge.meta.cardinality == .Many
+    assert children_edge.meta.local_keys == ["id"]
+    assert children_edge.meta.target_keys == ["parent_id"]
+
+    // Calling derive_inverses() a second time fails with duplicate relation
+    assert (try graph.derive_inverses()).is_err()
+}
+
+test "imperative QueryGraph.add_inverse() plans SQL for Many, One, OptionalOne and composite keys" {
+    let graph = QueryGraph.new()
+        .add<InvCategory.Column>()
+        .add<InvOrder.Column>()
+        .add<InvAccount.Column>()
+        .add<InvProfile.Column>()
+        .add_inverse("InvOrder", "category", "orders", .Many)?
+        .add_inverse("InvProfile", "account", "primary_profile", .One)?
+        .add_inverse("InvOrder", "hidden_cat", "private_orders", .Many, false)?
+
+    // Hidden inverse explicitly created with includable: false is not navigable
+    assert (try graph.parse<InvCategory.Column>(r#"{"include":{"private_orders":{}}}"#)).is_err()
+
+    // Plan composite-key Many inverse on Postgres and SQLite
+    let cat_q = graph.parse<InvCategory.Column>(r#"{"select":["name"],"include":{"orders":{"select":["total"],"order_by":["total desc"]}}}"#)?
+    let pg = graph.plan(cat_q, .Postgres)?
+    assert pg.includes.len() == 1u64
+    assert pg.includes[0].relation.local_keys == ["tenant_id", "id"]
+    assert pg.includes[0].relation.target_keys == ["tenant_id", "category_id"]
+    assert pg.projection.hidden == ["tenant_id", "id"]
+    assert pg.includes[0].projection.hidden == ["tenant_id", "category_id"]
+    assert pg.includes[0].sql.contains(r#"("tenant_id", "category_id") IN (SELECT * FROM unnest($1::bigint[], $2::bigint[]))"#)
+    assert pg.includes[0].sql.contains(r#"ORDER BY "total" DESC"#)
+
+    let sq = graph.plan(cat_q, .Sqlite)?
+    assert sq.includes[0].sql.contains(r#"("tenant_id", "category_id") IN (VALUES (?, ?))"#)
+
+    // Plan One inverse
+    let acc_q = graph.parse<InvAccount.Column>(r#"{"select":["email"],"include":{"primary_profile":{"select":["bio"]}}}"#)?
+    let acc_pg = graph.plan(acc_q, .Postgres)?
+    assert acc_pg.includes[0].sql == r#"SELECT "bio", "account_id" FROM "inv_profile" WHERE "account_id" = ANY($1)"#
+    assert acc_pg.projection.hidden == ["id"]
+
+    // Plan nested round-trip include: Category -> orders -> category
+    let rt_q = graph.parse<InvCategory.Column>(r#"{"select":["name"],"include":{"orders":{"select":["id"],"include":{"category":{"select":["name"]}}}}}"#)?
+    let rt_plan = graph.plan(rt_q, .Postgres)?
+    assert rt_plan.includes.len() == 1u64
+    assert rt_plan.includes[0].includes.len() == 1u64
+    assert rt_plan.includes[0].includes[0].relation.name == "category"
+    assert rt_plan.includes[0].includes[0].sql.contains(r#"("tenant_id", "id") IN (SELECT * FROM unnest($1::bigint[], $2::bigint[]))"#)
+}
+
+test "derived inverse respects tenant authorization and permission checks" {
+    let graph = QueryGraph.new()
+        .add<InvCategory.Column>()
+        .add<InvOrder.Column>()
+        .derive_inverses()?
+
+    let q = graph.parse<InvCategory.Column>(r#"{"select":["name"],"include":{"orders":{"select":["total"]}}}"#)?
+
+    // Allowed tenant scope injects tenant_id predicate on BOTH root and derived inverse include
+    let db = InvDb {
+        state: std.sync.Shared.new_mutex(InvDbState {
+            dialect: .Postgres,
+            responses: [
+                DbRowSet.new(["name", "tenant_id", "id"], [[.Text { value: "Books" }, .Int { value: 42 }, .Int { value: 1 }]]),
+                DbRowSet.new(["total", "tenant_id", "category_id"], [[.Int { value: 99 }, .Int { value: 42 }, .Int { value: 1 }]]),
+            ],
+        }),
+    }
+    defer {
+        let InvDb { state } = move db
+        std.sync.Shared.release_mutex(move state)
+    }
+    let rows = provide { InvTenantAuthorizer(42i64, ""), InvFakeSession(db) } {
+        let plan = graph.authorize(q, .Postgres)?
+        plan.execute()?
+    }
+    assert rows.len() == 1u64
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.queries.len() == 2u64
+        assert s.queries[0].contains(r#"WHERE "tenant_id" = $1"#)
+        assert s.queries[1].contains(r#"AND "tenant_id" = $3"#)
+    }
+
+    // Missing permission on inverse target (`inv_order:read`) is rejected
+    let denied = provide { InvTenantAuthorizer(42i64, "inv_order:read") } {
+        try {
+            let _ = graph.authorize(q, .Postgres)?
+            false
+        } catch {
+            AuthorizationError.Forbidden { permission } => permission == "inv_order:read",
+            _ => false,
+        }
+    }
+    assert denied
+}
+
+test "QueryGraph.route_spec exposes derived inverse relations and handles cycles" {
+    let graph = QueryGraph.new()
+        .add<InvCategory.Column>()
+        .add<InvOrder.Column>()
+        .derive_inverses()?
+
+    let spec = graph.route_spec("InvCategory")?
+    assert spec.root_entity == "InvCategory"
+    assert spec.entities.len() == 2u64
+    assert spec.entities[0].entity_name == "InvCategory"
+    assert spec.entities[0].relations == [QueryRelationSpec { name: "orders", target_entity: "InvOrder", cardinality: .Many }]
+    assert spec.entities[1].entity_name == "InvOrder"
+    assert spec.entities[1].relations == [QueryRelationSpec { name: "category", target_entity: "InvCategory", cardinality: .OptionalOne }]
+}
+
+test "QueryGraph.project and execute_into work with derived inverse DTOs" {
+    let graph = QueryGraph.new()
+        .add<InvCategory.Column>()
+        .add<InvOrder.Column>()
+        .derive_inverses()?
+
+    let q = graph.project<InvCategory.Column, InvCategoryWithOrdersDto>(InvCategory.query())?
+    let plan = graph.plan(q, .Sqlite)?
+    assert plan.projection.columns == ["name"]
+    assert plan.projection.hidden == ["tenant_id", "id"]
+    assert plan.includes[0].relation.name == "orders"
+    assert plan.includes[0].projection.columns == ["id", "total"]
+    assert plan.includes[0].projection.hidden == ["tenant_id", "category_id"]
+
+    let db = InvDb {
+        state: std.sync.Shared.new_mutex(InvDbState {
+            dialect: .Sqlite,
+            responses: [
+                DbRowSet.new(["name", "tenant_id", "id"], [[.Text { value: "Books" }, .Int { value: 7 }, .Int { value: 10 }]]),
+                DbRowSet.new(["id", "total", "tenant_id", "category_id"], [
+                    [.Int { value: 101 }, .Int { value: 25 }, .Int { value: 7 }, .Int { value: 10 }],
+                    [.Int { value: 102 }, .Int { value: 40 }, .Int { value: 7 }, .Int { value: 10 }],
+                ]),
+            ],
+        }),
+    }
+    defer {
+        let InvDb { state } = move db
+        std.sync.Shared.release_mutex(move state)
+    }
+
+    let cats = provide { InvFakeSession(db) } { plan.execute_into<InvCategoryWithOrdersDto>()? }
+    assert cats.len() == 1u64
+    assert cats[0].name == "Books"
+    assert cats[0].orders.len() == 2u64
+    assert cats[0].orders[0].id == 101i64
+    assert cats[0].orders[0].total == 25i64
+    assert cats[0].orders[1].id == 102i64
+    assert cats[0].orders[1].total == 40i64
+}
+
+test "inverse derivation validates endpoints, keys, and duplicate names" {
+    // Empty inverse name
+    assert (try QueryGraph.new().add<InvOrder.Column>().add<InvCategory.Column>().add_inverse("InvOrder", "category", "", .Many)).is_err()
+
+    // Unknown source model
+    assert (try QueryGraph.new().add<InvCategory.Column>().add_inverse("NoSuchModel", "category", "orders", .Many)).is_err()
+
+    // Unknown relation name on source model
+    assert (try QueryGraph.new().add<InvOrder.Column>().add<InvCategory.Column>().add_inverse("InvOrder", "missing_rel", "orders", .Many)).is_err()
+
+    // Unregistered target model
+    assert (try QueryGraph.new().add<InvOrder.Column>().add_inverse("InvOrder", "category", "orders", .Many)).is_err()
+    assert (try QueryGraph.new().add<InvOrder.Column>().derive_inverses()).is_err()
+
+    // Missing join key columns, key length mismatch, empty keys
+    assert (try QueryGraph.new().add<BadSrcCol>().add<BadTgtCol>().add_inverse("BadSrc", "missing_local", "inv", .Many)).is_err()
+    assert (try QueryGraph.new().add<BadSrcCol>().add<BadTgtCol>().add_inverse("BadSrc", "missing_target", "inv", .Many)).is_err()
+    assert (try QueryGraph.new().add<BadSrcCol>().add<BadTgtCol>().add_inverse("BadSrc", "mismatch_len", "inv", .Many)).is_err()
+    assert (try QueryGraph.new().add<BadSrcCol>().add<BadTgtCol>().add_inverse("BadSrc", "empty_keys", "inv", .Many)).is_err()
+
+    // Duplicate inverse name conflict (imperative)
+    assert (try QueryGraph.new().add<InvDupSource.Column>().add<InvDupTarget.Column>().add_inverse("InvDupSource", "target", "items", .Many)).is_err()
+
+    // Duplicate inverse name conflict (declarative)
+    assert (try QueryGraph.new().add<InvDupSource.Column>().add<InvDupTarget.Column>().derive_inverses()).is_err()
+
+    // Duplicate inverse name conflict on same target from two add_inverse calls
+    assert (try QueryGraph.new().add<InvOrder.Column>().add<InvCategory.Column>().add_inverse("InvOrder", "category", "orders", .Many)?.add_inverse("InvOrder", "category", "orders", .Many)).is_err()
+}

@@ -102,6 +102,8 @@ pub fn make_relation(
     local_keys_csv: str,
     target_keys_csv: str,
     includable: bool,
+    inverse_name: str = "",
+    inverse_cardinality: Option<Cardinality> = .None,
 ) -> RelationMeta {
     RelationMeta {
         name: name.clone(),
@@ -110,6 +112,8 @@ pub fn make_relation(
         local_keys: split_csv(local_keys_csv),
         target_keys: split_csv(target_keys_csv),
         includable,
+        inverse_name: inverse_name.clone(),
+        inverse_cardinality,
     }
 }
 

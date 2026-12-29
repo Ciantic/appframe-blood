@@ -16,6 +16,8 @@ priv struct ParsedRelation {
     priv local_keys_csv: str,
     priv target_keys_csv: str,
     priv includable: bool,
+    priv inverse_name: str,
+    priv inverse_cardinality: str,
 }
 
 priv struct ParsedFk {

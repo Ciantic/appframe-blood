@@ -42,7 +42,7 @@ priv fn column_schema_info(pg_type: str, sqlite_type: str) -> (str, SchemaExpr, 
             if other.starts_with("varchar") || other.starts_with("char") || other.starts_with("character varying") {
                 ("string", .String, .None)
             } else if other.starts_with("numeric") || other.starts_with("decimal") {
-                ("number", .Number, .None)
+                ("decimal", SchemaExpr.regex(.String, "^-?[0-9]+(\\.[0-9]+)?$", ""), .None)
             } else {
                 (other.clone(), .Unknown, .None)
             }
