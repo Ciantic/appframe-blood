@@ -75,13 +75,13 @@ Eliminate handwritten CRUD boilerplate in services and examples.
 
 ---
 
-## Phase 5: TypeScript & Zod SDK Generation (`appframe/sdk/`)
+## Phase 5: TypeScript & Zod SDK Generation (`appframe/sdk/`) *(Done)*
 
-Generate end-to-end typed client SDKs from `api.Router` and `schema` descriptors.
+Generate end-to-end typed client SDKs from `ApiRouter` and `schema` descriptors (`caps: []`, zero `db/` coupling).
 
-- [ ] `ApiSpec`, `RouteSpec`, `StreamRouteSpec` extracted from `api.Router`
-- [ ] Query route schema & projection type generation from `QueryRouteSpec`
-- [ ] TypeScript + Zod v4 emitters (`emit_ts`, `write_ts`) and generated client tests
+- [x] `ApiSpec`, `RouteSpec`, `StreamRouteSpec`, and `ApiSpecError` extracted from `ApiRouter` (`appframe/sdk/spec.blood`)
+- [x] Query route schema & projection type generation from `QueryRouteSpec` (`appframe/sdk/query.blood`)
+- [x] TypeScript + Zod v4 emitters (`appframe/sdk/zod.blood`, `appframe/sdk/ts.blood`: `emit_ts`, `emit_ts_from_router`, `write_ts`) and unit/`MemFs` tests (`appframe/tests/sdk_tests.blood`)
 
 ---
 

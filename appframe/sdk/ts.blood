@@ -1,0 +1,928 @@
+namespace appframe
+
+/// Configuration options for emitting TypeScript SDK modules (`types.ts`, `schemas.ts`, `operations.ts`, `index.ts`).
+@derive(Eq, Show)
+pub struct TsOptions {
+    pub zod: EmitOptions = EmitOptions {},
+    pub sdk_import: str = "../operations.ts",
+    pub types_import: str = "./types.ts",
+    pub schemas_import: str = "./schemas.ts",
+    pub exclude_operation_ids: Vec<str> = ["batch"],
+}
+
+impl std.Default for TsOptions {
+    fn r#default() -> TsOptions { TsOptions {} }
+}
+
+/// Generated TypeScript SDK file contents for an `ApiRouter` or `ApiSpec`.
+@derive(Eq, Show)
+pub struct TsFiles {
+    pub types_ts: str,
+    pub schemas_ts: str,
+    pub operations_ts: str,
+    pub index_ts: str,
+}
+
+/// Emitted operation descriptor block along with its required imports.
+@derive(Eq, Show)
+pub struct RouteEmit {
+    pub uses_zod: bool,
+    pub sdk_value_imports: Vec<str>,
+    pub sdk_type_imports: Vec<str>,
+    pub schema_imports: Vec<str>,
+    pub type_imports: Vec<str>,
+    pub code: str,
+}
+
+priv struct ResolvedSchemaRef {
+    schema_ref: str,
+    ts_type: str,
+    local_decl: Option<str>,
+}
+
+priv fn sdk_push_unique(mut acc: Vec<str>, item: str) {
+    if !acc.contains(item) {
+        acc.push(item.clone())
+    }
+}
+
+priv fn sdk_extend_unique(mut acc: Vec<str>, items: Vec<str>) {
+    for item in items {
+        sdk_push_unique(mut acc, item)
+    }
+}
+
+priv fn sdk_format_jsdoc(desc: str) -> str {
+    let escaped = desc.replace("*/", "*\\/")
+    let lines = escaped.split("\n")
+    if lines.len() == 1u64 {
+        "/** ${lines[0]} */"
+    } else {
+        let body: Vec<str> = []
+        for l in lines {
+            if l.is_empty() {
+                body.push(" *")
+            } else {
+                body.push(" * ${l}")
+            }
+        }
+        "/**\n${std.text.join(body, "\n")}\n */"
+    }
+}
+
+priv fn sdk_meta_jsdoc(heading_text: str, meta: RouteMeta) -> str {
+    let lines: Vec<str> = [" * `${heading_text.replace("*/", "*\\/")}`"]
+    let access: Vec<str> = []
+    if meta.require_auth {
+        access.push("Requires authentication (`401` when unauthenticated).")
+    }
+    if !meta.permissions.is_empty() {
+        let items: Vec<str> = []
+        for p in meta.permissions {
+            items.push("`${p.replace("*/", "*\\/")}`")
+        }
+        access.push("Global permissions: ${std.text.join(items, ", ")}.")
+    }
+    if !meta.scoped_permissions.is_empty() {
+        let items: Vec<str> = []
+        for p in meta.scoped_permissions {
+            items.push("`${p.replace("*/", "*\\/")}`")
+        }
+        access.push("Scoped permissions: ${std.text.join(items, ", ")} (held globally or for every target scope).")
+    }
+    if !access.is_empty() {
+        lines.push(" *")
+        for a in access {
+            lines.push(" * ${a}")
+        }
+    }
+    "/**\n${std.text.join(lines, "\n")}\n */"
+}
+
+priv fn sdk_permission_descriptor_fields(meta: RouteMeta) -> Vec<str> {
+    let fields: Vec<str> = []
+    if meta.require_auth {
+        fields.push("requireAuth: true,")
+    }
+    if !meta.permissions.is_empty() {
+        let items: Vec<str> = []
+        for p in meta.permissions {
+            items.push(sdk_json_str(p))
+        }
+        fields.push("permissions: [${std.text.join(items, ", ")}],")
+    }
+    if !meta.scoped_permissions.is_empty() {
+        let items: Vec<str> = []
+        for p in meta.scoped_permissions {
+            items.push(sdk_json_str(p))
+        }
+        fields.push("scopedPermissions: [${std.text.join(items, ", ")}],")
+    }
+    fields
+}
+
+priv fn registry_has_brand(reg: SchemaRegistry) -> bool {
+    for d in reg.defs {
+        if d.definition.uses_brand() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uses_codec_in_registry_aux(
+    reg: SchemaRegistry,
+    target: TimestampTarget,
+    mut visited: Vec<str>,
+    expr: SchemaExpr,
+) -> bool {
+    match expr {
+        .BigIntString { .. } => true,
+        .IsoDatetime { offset: true } => target != .IsoString,
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Brand { inner, .. }
+        | .Named { definition: inner, .. } => uses_codec_in_registry_aux(reg, target, mut visited, inner.view()),
+        .RecursiveRef { name } => {
+            if visited.contains(name) {
+                false
+            } else if reg.find(name) is .Some(defn) {
+                visited.push(name.clone())
+                uses_codec_in_registry_aux(reg, target, mut visited, defn.definition)
+            } else {
+                false
+            }
+        },
+        .Record { key, value } => {
+            uses_codec_in_registry_aux(reg, target, mut visited, key.view())
+                || uses_codec_in_registry_aux(reg, target, mut visited, value.view())
+        },
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items {
+                if uses_codec_in_registry_aux(reg, target, mut visited, el) {
+                    return true
+                }
+            }
+            false
+        },
+        .Object { fields, catchall } => {
+            for f in fields {
+                if uses_codec_in_registry_aux(reg, target, mut visited, f.schema) {
+                    return true
+                }
+            }
+            if catchall is .Some(ca) {
+                return uses_codec_in_registry_aux(reg, target, mut visited, ca.view())
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn render_ts_type_aux(target: TimestampTarget, indent: u64, expr: SchemaExpr) -> str {
+    match expr {
+        .String
+        | .Email
+        | .Uuid
+        | .UuidV7
+        | .IsoDate
+        | .IsoTime => "string",
+        .IsoDatetime { offset: true } => match target {
+            .Date => "globalThis.Date",
+            .TemporalInstant => "Temporal.Instant",
+            .IsoString => "string",
+        },
+        .IsoDatetime { offset: false } => "string",
+        .Number | .Int => "number",
+        .BigIntString { .. } => "bigint",
+        .Boolean => "boolean",
+        .Null => "null",
+        .Unknown => "unknown",
+        .Literal { value } => sdk_json_str(value),
+        .Enum { values } => {
+            let items: Vec<str> = []
+            for v in values {
+                items.push(sdk_json_str(v))
+            }
+            std.text.join(items, " | ")
+        },
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. } => render_ts_type_aux(target, indent, inner.view()),
+        .Brand { inner, name } => {
+            let s = render_ts_type_aux(target, indent, inner.view())
+            if s.contains("|") {
+                "(${s}) & $$brand<${sdk_json_str(name)}>"
+            } else {
+                "${s} & $$brand<${sdk_json_str(name)}>"
+            }
+        },
+        .Nullable { inner } => "${render_ts_type_aux(target, indent, inner.view())} | null",
+        .Optional { inner } => "${render_ts_type_aux(target, indent, inner.view())} | undefined",
+        .ExactOptional { inner } => render_ts_type_aux(target, indent, inner.view()),
+        .Array { inner } => {
+            let s = render_ts_type_aux(target, indent, inner.view())
+            if s.contains("|") || s.contains("&") || s.contains(" ") {
+                "(${s})[]"
+            } else {
+                "${s}[]"
+            }
+        },
+        .Record { key, value } => {
+            "Record<${render_ts_type_aux(target, indent, key.view())}, ${render_ts_type_aux(target, indent, value.view())}>"
+        },
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for el in items {
+                parts.push(render_ts_type_aux(target, indent, el))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, catchall } => {
+            let child_indent = indent + 1u64
+            let prefix = sdk_indent(child_indent)
+            let lines: Vec<str> = []
+            for f in fields {
+                match f.schema {
+                    .ExactOptional { inner } => {
+                        lines.push("${prefix}${sdk_format_key(f.name)}?: ${render_ts_type_aux(target, child_indent, inner.view())};")
+                    },
+                    .Optional { inner } => {
+                        lines.push("${prefix}${sdk_format_key(f.name)}?: ${render_ts_type_aux(target, child_indent, inner.view())} | undefined;")
+                    },
+                    other => {
+                        let opt_mark = if f.optional { "?" } else { "" }
+                        lines.push("${prefix}${sdk_format_key(f.name)}${opt_mark}: ${render_ts_type_aux(target, child_indent, other)};")
+                    },
+                }
+            }
+            if catchall is .Some(ca) {
+                lines.push("${prefix}[key: string]: ${render_ts_type_aux(target, child_indent, ca.view())};")
+            }
+            if lines.is_empty() {
+                "{}"
+            } else {
+                "{\n${std.text.join(lines, "\n")}\n${sdk_indent(indent)}}"
+            }
+        },
+        .Union { members } | .DiscriminatedUnion { members, .. } => {
+            let parts: Vec<str> = []
+            for el in members {
+                parts.push(render_ts_type_aux(target, indent, el))
+            }
+            std.text.join(parts, " | ")
+        },
+        .Named { name, .. } | .RecursiveRef { name } => name.clone(),
+    }
+}
+
+/// Renders a `SchemaExpr` as a TypeScript type expression.
+pub fn render_ts_type(expr: SchemaExpr, target: TimestampTarget = .Date) -> str {
+    render_ts_type_aux(target, 0u64, expr)
+}
+
+priv fn render_ts_wire_type_aux(
+    reg: SchemaRegistry,
+    target: TimestampTarget,
+    indent: u64,
+    expr: SchemaExpr,
+) -> str {
+    match expr {
+        .String
+        | .Email
+        | .Uuid
+        | .UuidV7
+        | .IsoDate
+        | .IsoTime
+        | .IsoDatetime { .. }
+        | .BigIntString { .. } => "string",
+        .Number | .Int => "number",
+        .Boolean => "boolean",
+        .Null => "null",
+        .Unknown => "unknown",
+        .Literal { value } => sdk_json_str(value),
+        .Enum { values } => {
+            let items: Vec<str> = []
+            for v in values {
+                items.push(sdk_json_str(v))
+            }
+            std.text.join(items, " | ")
+        },
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Brand { inner, .. } => render_ts_wire_type_aux(reg, target, indent, inner.view()),
+        .Nullable { inner } => "${render_ts_wire_type_aux(reg, target, indent, inner.view())} | null",
+        .Optional { inner } => "${render_ts_wire_type_aux(reg, target, indent, inner.view())} | undefined",
+        .ExactOptional { inner } => render_ts_wire_type_aux(reg, target, indent, inner.view()),
+        .Array { inner } => {
+            let s = render_ts_wire_type_aux(reg, target, indent, inner.view())
+            if s.contains("|") || s.contains("&") || s.contains(" ") {
+                "(${s})[]"
+            } else {
+                "${s}[]"
+            }
+        },
+        .Record { key, value } => {
+            "Record<${render_ts_wire_type_aux(reg, target, indent, key.view())}, ${render_ts_wire_type_aux(reg, target, indent, value.view())}>"
+        },
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for el in items {
+                parts.push(render_ts_wire_type_aux(reg, target, indent, el))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, catchall } => {
+            let child_indent = indent + 1u64
+            let prefix = sdk_indent(child_indent)
+            let lines: Vec<str> = []
+            for f in fields {
+                match f.schema {
+                    .ExactOptional { inner } => {
+                        lines.push("${prefix}${sdk_format_key(f.name)}?: ${render_ts_wire_type_aux(reg, target, child_indent, inner.view())};")
+                    },
+                    .Optional { inner } => {
+                        lines.push("${prefix}${sdk_format_key(f.name)}?: ${render_ts_wire_type_aux(reg, target, child_indent, inner.view())} | undefined;")
+                    },
+                    other => {
+                        let opt_mark = if f.optional { "?" } else { "" }
+                        lines.push("${prefix}${sdk_format_key(f.name)}${opt_mark}: ${render_ts_wire_type_aux(reg, target, child_indent, other)};")
+                    },
+                }
+            }
+            if catchall is .Some(ca) {
+                lines.push("${prefix}[key: string]: ${render_ts_wire_type_aux(reg, target, child_indent, ca.view())};")
+            }
+            if lines.is_empty() {
+                "{}"
+            } else {
+                "{\n${std.text.join(lines, "\n")}\n${sdk_indent(indent)}}"
+            }
+        },
+        .Union { members } | .DiscriminatedUnion { members, .. } => {
+            let parts: Vec<str> = []
+            for el in members {
+                parts.push(render_ts_wire_type_aux(reg, target, indent, el))
+            }
+            std.text.join(parts, " | ")
+        },
+        .Named { name, .. } | .RecursiveRef { name } => {
+            if reg.find(name) is .Some(defn) {
+                let visited: Vec<str> = [name.clone()]
+                if uses_codec_in_registry_aux(reg, target, mut visited, defn.definition) {
+                    "${name}Wire"
+                } else {
+                    name.clone()
+                }
+            } else {
+                name.clone()
+            }
+        },
+    }
+}
+
+priv fn emit_type_def(
+    opts: EmitOptions,
+    reg: SchemaRegistry,
+    has_codec: bool,
+    d: NamedSchemaDef,
+) -> str {
+    let lines: Vec<str> = []
+    if opts.emit_js_doc {
+        if d.description is .Some(desc) {
+            lines.push(sdk_format_jsdoc(desc))
+        }
+    }
+    let ts_type = render_ts_type_aux(opts.timestamp_target, 0u64, d.definition)
+    lines.push("export type ${d.name} = ${ts_type};")
+    if opts.emit_wire_types && has_codec {
+        let wire_type = render_ts_wire_type_aux(reg, opts.timestamp_target, 0u64, d.definition)
+        lines.push("export type ${d.name}Wire = ${wire_type};")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Emits `types.ts` containing named schema types (including branded & wire types) and query projection types.
+pub fn emit_ts_types_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    let preamble: Vec<str> = []
+    if opts.zod.header is .Some(h) {
+        preamble.push(h.clone())
+    }
+    if registry_has_brand(spec.registry) {
+        preamble.push("import type { $$brand } from ${sdk_json_str(opts.zod.zod_import)};")
+    }
+
+    let (sdk_type_imports, query_blocks) = emit_query_types_for_spec(spec, opts.zod.timestamp_target)
+    if !sdk_type_imports.is_empty() {
+        sdk_type_imports.sort()
+        let spec_lines: Vec<str> = []
+        for s in sdk_type_imports {
+            spec_lines.push("  ${s},")
+        }
+        preamble.push(
+            "import type {\n${std.text.join(spec_lines, "\n")}\n} from ${sdk_json_str(opts.sdk_import)};",
+        )
+    }
+
+    let body: Vec<str> = []
+    for d in spec.registry.defs {
+        let visited: Vec<str> = [d.name.clone()]
+        let has_codec = uses_codec_in_registry_aux(spec.registry, opts.zod.timestamp_target, mut visited, d.definition)
+        body.push(emit_type_def(opts.zod, spec.registry, has_codec, d))
+    }
+    for qb in move query_blocks {
+        body.push(qb)
+    }
+
+    if body.is_empty() {
+        if preamble.is_empty() {
+            return "export {};\n"
+        }
+        return "${std.text.join(preamble, "\n")}\n"
+    }
+    if preamble.is_empty() {
+        "${std.text.join(body, "\n\n")}\n"
+    } else {
+        "${std.text.join(preamble, "\n")}\n\n${std.text.join(body, "\n\n")}\n"
+    }
+}
+
+/// Emits `schemas.ts` containing Zod v4 schemas for all named registry definitions and query field/include schemas.
+pub fn emit_ts_schemas_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    let (sdk_value_imports, sdk_type_imports, query_type_imports, query_blocks) =
+        emit_query_schemas_for_spec(spec, opts.zod.timestamp_target)
+
+    let preamble: Vec<str> = []
+    if opts.zod.header is .Some(h) {
+        preamble.push(h.clone())
+    }
+
+    if spec.registry.is_empty() && query_blocks.is_empty() {
+        if preamble.is_empty() {
+            return "export {};\n"
+        }
+        return "${std.text.join(preamble, "\n")}\nexport {};\n"
+    }
+
+    preamble.push("import { z } from ${sdk_json_str(opts.zod.zod_import)};")
+
+    let sdk_specifiers: Vec<str> = []
+    sdk_value_imports.sort()
+    sdk_type_imports.sort()
+    for v in sdk_value_imports {
+        sdk_push_unique(mut sdk_specifiers, v)
+    }
+    for t in sdk_type_imports {
+        sdk_push_unique(mut sdk_specifiers, "type ${t}")
+    }
+    if !sdk_specifiers.is_empty() {
+        let lines: Vec<str> = []
+        for s in sdk_specifiers {
+            lines.push("  ${s},")
+        }
+        preamble.push(
+            "import {\n${std.text.join(lines, "\n")}\n} from ${sdk_json_str(opts.sdk_import)};",
+        )
+    }
+
+    let type_imports: Vec<str> = []
+    let lazy_flags: Vec<bool> = []
+    for d in spec.registry.defs {
+        let is_rec = d.definition.contains_direct_recursive_ref()
+        lazy_flags.push(is_rec)
+        if is_rec {
+            sdk_push_unique(mut type_imports, d.name.clone())
+        }
+    }
+    sdk_extend_unique(mut type_imports, query_type_imports)
+    type_imports.sort()
+    if !type_imports.is_empty() {
+        let lines: Vec<str> = []
+        for t in type_imports {
+            lines.push("  ${t},")
+        }
+        preamble.push(
+            "import type {\n${std.text.join(lines, "\n")}\n} from ${sdk_json_str(opts.types_import)};",
+        )
+    }
+
+    let blocks: Vec<str> = []
+    let i: u64 = 0u64
+    while i < spec.registry.defs.len() {
+        let d = spec.registry.defs[i]
+        let use_lazy = lazy_flags[i]
+        blocks.push(render_zod_def(d, opts.zod.timestamp_target, use_lazy))
+        i = i + 1u64
+    }
+    for qb in move query_blocks {
+        blocks.push(qb)
+    }
+
+    "${std.text.join(preamble, "\n")}\n\n${std.text.join(blocks, "\n\n")}\n"
+}
+
+priv fn resolve_schema_ref(
+    target: TimestampTarget,
+    local_name: str,
+    expr: SchemaExpr,
+) -> ResolvedSchemaRef {
+    match expr {
+        .Named { name, .. } => ResolvedSchemaRef {
+            schema_ref: "${name}Schema",
+            ts_type: name.clone(),
+            local_decl: .None,
+        },
+        other => ResolvedSchemaRef {
+            schema_ref: local_name.clone(),
+            ts_type: render_ts_type(other, target),
+            local_decl: .Some("const ${local_name} = ${render_zod_ref(other, target)};"),
+        },
+    }
+}
+
+priv fn collect_meta_schema_imports(meta: RouteMeta) -> Vec<str> {
+    let imports: Vec<str> = []
+    let exprs: Vec<SchemaExpr> = []
+    if meta.query_schema is .Some(q) { exprs.push(q.clone()) }
+    if meta.body_schema is .Some(b) { exprs.push(b.clone()) }
+    if meta.output_schema is .Some(o) { exprs.push(o.clone()) }
+    if meta.stream is .Some(s) {
+        exprs.push(s.event_schema.clone())
+        if s.client_message_schema is .Some(c) {
+            exprs.push(c.clone())
+        }
+    }
+    for e in meta.errors {
+        exprs.push(e.schema.clone())
+    }
+    for expr in exprs {
+        for name in expr.collect_direct_refs() {
+            sdk_push_unique(mut imports, "${name}Schema")
+        }
+    }
+    imports
+}
+
+priv fn collect_meta_type_imports(meta: RouteMeta) -> Vec<str> {
+    let refs: Vec<str> = []
+    let exprs: Vec<SchemaExpr> = []
+    if meta.query_schema is .Some(q) { exprs.push(q.clone()) }
+    if meta.body_schema is .Some(b) { exprs.push(b.clone()) }
+    if meta.output_schema is .Some(o) { exprs.push(o.clone()) }
+    if meta.stream is .Some(s) {
+        exprs.push(s.event_schema.clone())
+        if s.client_message_schema is .Some(c) {
+            exprs.push(c.clone())
+        }
+    }
+    for e in meta.errors {
+        exprs.push(e.schema.clone())
+    }
+    for expr in exprs {
+        sdk_extend_unique(mut refs, expr.collect_direct_refs())
+    }
+    refs
+}
+
+priv fn meta_uses_zod(meta: RouteMeta, has_output: bool) -> bool {
+    if meta.query_schema is .Some(q) {
+        if zod_ref_uses_zod(q) { return true }
+    }
+    if meta.body_schema is .Some(b) {
+        if zod_ref_uses_zod(b) { return true }
+    }
+    if has_output {
+        match meta.output_schema {
+            .Some(o) => if zod_ref_uses_zod(o) { return true },
+            .None => return true,
+        }
+    }
+    if meta.stream is .Some(s) {
+        if zod_ref_uses_zod(s.event_schema) { return true }
+        if s.client_message_schema is .Some(c) {
+            if zod_ref_uses_zod(c) { return true }
+        }
+    }
+    for e in meta.errors {
+        if zod_ref_uses_zod(e.schema) { return true }
+    }
+    false
+}
+
+priv fn emit_default_operation_op(
+    op_id: str,
+    r: RouteSpec,
+    target: TimestampTarget,
+) -> RouteEmit {
+    let local_decls: Vec<str> = []
+    let query_ref: Option<ResolvedSchemaRef> = match r.metadata.query_schema {
+        .Some(q) => {
+            let res = resolve_schema_ref(target, "${op_id}QuerySchema", q)
+            if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+            .Some(res)
+        },
+        .None => .None,
+    }
+    let body_ref: Option<ResolvedSchemaRef> = match r.metadata.body_schema {
+        .Some(b) => {
+            let res = resolve_schema_ref(target, "${op_id}BodySchema", b)
+            if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+            .Some(res)
+        },
+        .None => .None,
+    }
+    let out_ref: Option<ResolvedSchemaRef> = match r.metadata.output_schema {
+        .Some(o) => {
+            let res = resolve_schema_ref(target, "${op_id}ResponseSchema", o)
+            if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+            .Some(res)
+        },
+        .None => .None,
+    }
+
+    let err_schema_refs: Vec<str> = []
+    let err_types: Vec<str> = []
+    let i: u64 = 0u64
+    while i < r.metadata.errors.len() {
+        let err = r.metadata.errors[i]
+        let res = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+        err_schema_refs.push(res.schema_ref)
+        err_types.push(res.ts_type)
+        i = i + 1u64
+    }
+
+    let batchable_str = if r.metadata.batchable { "true" } else { "false" }
+    let transactional_str = if r.metadata.transactional { "true" } else { "false" }
+    let ws_rpc_str = if r.ws_rpc { "true" } else { "false" }
+
+    let res_schema = match out_ref {
+        .Some(o) => o.schema_ref.clone(),
+        .None => "z.unknown()",
+    }
+    let err_schemas = std.text.join(err_schema_refs, ", ")
+
+    let body_lines: Vec<str> = [
+        "  operationId: ${sdk_json_str(op_id)},",
+        "  method: ${sdk_json_str(r.method)},",
+        "  path: ${sdk_json_str(r.path)},",
+        "  wsRpc: ${ws_rpc_str},",
+        "  batchable: ${batchable_str},",
+        "  transactional: ${transactional_str},",
+    ]
+    for line in sdk_permission_descriptor_fields(r.metadata) {
+        body_lines.push("  ${line}")
+    }
+    if query_ref is .Some(q) {
+        body_lines.push("  query: ${q.schema_ref},")
+    }
+    if body_ref is .Some(b) {
+        body_lines.push("  body: ${b.schema_ref},")
+    }
+    body_lines.push("  response: ${res_schema},")
+    body_lines.push("  errors: [${err_schemas}],")
+
+    let decl = "export const ${op_id} = defineOperation({\n${std.text.join(body_lines, "\n")}\n});"
+    let code = if local_decls.is_empty() {
+        decl
+    } else {
+        "${std.text.join(local_decls, "\n")}\n${decl}"
+    }
+
+    RouteEmit {
+        uses_zod: meta_uses_zod(r.metadata, true),
+        sdk_value_imports: ["defineOperation"],
+        sdk_type_imports: [],
+        schema_imports: collect_meta_schema_imports(r.metadata),
+        type_imports: collect_meta_type_imports(r.metadata),
+        code,
+    }
+}
+
+priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) -> RouteEmit {
+    let op_id = s.operation_id
+    let local_decls: Vec<str> = []
+
+    let event_ref = resolve_schema_ref(target, "${op_id}EventSchema", s.stream.event_schema)
+    if event_ref.local_decl is .Some(d) { local_decls.push(d.clone()) }
+
+    let client_msg_ref: Option<ResolvedSchemaRef> = match s.stream.client_message_schema {
+        .Some(c) => {
+            let res = resolve_schema_ref(target, "${op_id}ClientMessageSchema", c)
+            if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+            .Some(res)
+        },
+        .None => .None,
+    }
+
+    let err_schema_refs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.metadata.errors.len() {
+        let err = s.metadata.errors[i]
+        let res = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
+        err_schema_refs.push(res.schema_ref)
+        i = i + 1u64
+    }
+
+    let kind_str = match s.stream.kind {
+        .ServerPush => "server_push",
+        .Bidirectional => "bidirectional",
+    }
+
+    let body_lines: Vec<str> = [
+        "  operationId: ${sdk_json_str(op_id)},",
+        "  path: ${sdk_json_str(s.path)},",
+        "  kind: ${sdk_json_str(kind_str)},",
+    ]
+    for line in sdk_permission_descriptor_fields(s.metadata) {
+        body_lines.push("  ${line}")
+    }
+    body_lines.push("  event: ${event_ref.schema_ref},")
+    if client_msg_ref is .Some(c) {
+        body_lines.push("  clientMessage: ${c.schema_ref},")
+    }
+    if !err_schema_refs.is_empty() {
+        body_lines.push("  errors: [${std.text.join(err_schema_refs, ", ")}],")
+    }
+
+    let decl = "export const ${op_id} = defineStreamOperation({\n${std.text.join(body_lines, "\n")}\n});"
+    let code = if local_decls.is_empty() {
+        decl
+    } else {
+        "${std.text.join(local_decls, "\n")}\n${decl}"
+    }
+
+    RouteEmit {
+        uses_zod: meta_uses_zod(s.metadata, false),
+        sdk_value_imports: ["defineStreamOperation"],
+        sdk_type_imports: [],
+        schema_imports: collect_meta_schema_imports(s.metadata),
+        type_imports: collect_meta_type_imports(s.metadata),
+        code,
+    }
+}
+
+/// Emits `operations.ts` containing query, HTTP, and stream operation descriptors.
+pub fn emit_ts_operations_module(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> str {
+    let emitted: Vec<RouteEmit> = []
+    for r in spec.routes {
+        if r.metadata.operation_id is .Some(op_id) {
+            if opts.exclude_operation_ids.contains(op_id) {
+                continue
+            }
+            let emit = match r.metadata.query_route {
+                .Some(qr) => emit_query_route_op(op_id, r, qr, opts.zod.timestamp_target),
+                .None => emit_default_operation_op(op_id, r, opts.zod.timestamp_target),
+            }
+            let code = if opts.zod.emit_js_doc {
+                let doc = sdk_meta_jsdoc("${r.method} ${r.path}", r.metadata)
+                "${doc}\n${emit.code}"
+            } else {
+                emit.code
+            }
+            emitted.push(RouteEmit {
+                uses_zod: emit.uses_zod,
+                sdk_value_imports: emit.sdk_value_imports,
+                sdk_type_imports: emit.sdk_type_imports,
+                schema_imports: emit.schema_imports,
+                type_imports: emit.type_imports,
+                code,
+            })
+        }
+    }
+    for s in spec.streams {
+        if opts.exclude_operation_ids.contains(s.operation_id) {
+            continue
+        }
+        let emit = emit_stream_operation_op(s, opts.zod.timestamp_target)
+        let code = if opts.zod.emit_js_doc {
+            let doc = sdk_meta_jsdoc("WS ${s.operation_id}", s.metadata)
+            "${doc}\n${emit.code}"
+        } else {
+            emit.code
+        }
+        emitted.push(RouteEmit {
+            uses_zod: emit.uses_zod,
+            sdk_value_imports: emit.sdk_value_imports,
+            sdk_type_imports: emit.sdk_type_imports,
+            schema_imports: emit.schema_imports,
+            type_imports: emit.type_imports,
+            code,
+        })
+    }
+
+    let preamble: Vec<str> = []
+    if opts.zod.header is .Some(h) {
+        preamble.push(h.clone())
+    }
+    if emitted.is_empty() {
+        preamble.push("export {};")
+        return "${std.text.join(preamble, "\n")}\n"
+    }
+
+    let any_uses_zod = false
+    let sdk_value_imports: Vec<str> = []
+    let sdk_type_imports: Vec<str> = []
+    let schema_imports: Vec<str> = []
+    let type_imports: Vec<str> = []
+    let fns: Vec<str> = []
+
+    for e in emitted {
+        if e.uses_zod { any_uses_zod = true }
+        sdk_extend_unique(mut sdk_value_imports, e.sdk_value_imports)
+        sdk_extend_unique(mut sdk_type_imports, e.sdk_type_imports)
+        sdk_extend_unique(mut schema_imports, e.schema_imports)
+        sdk_extend_unique(mut type_imports, e.type_imports)
+        fns.push(e.code.clone())
+    }
+
+    if any_uses_zod {
+        preamble.push("import { z } from ${sdk_json_str(opts.zod.zod_import)};")
+    }
+
+    sdk_value_imports.sort()
+    sdk_type_imports.sort()
+    let sdk_lines: Vec<str> = []
+    for v in sdk_value_imports {
+        sdk_lines.push("  ${v},")
+    }
+    for t in sdk_type_imports {
+        sdk_lines.push("  type ${t},")
+    }
+    if !sdk_lines.is_empty() {
+        preamble.push(
+            "import {\n${std.text.join(sdk_lines, "\n")}\n} from ${sdk_json_str(opts.sdk_import)};",
+        )
+    }
+
+    schema_imports.sort()
+    if !schema_imports.is_empty() {
+        let lines: Vec<str> = []
+        for s in schema_imports {
+            lines.push("  ${s},")
+        }
+        preamble.push(
+            "import {\n${std.text.join(lines, "\n")}\n} from ${sdk_json_str(opts.schemas_import)};",
+        )
+    }
+
+    type_imports.sort()
+    if !type_imports.is_empty() {
+        let lines: Vec<str> = []
+        for t in type_imports {
+            lines.push("  ${t},")
+        }
+        preamble.push(
+            "import type {\n${std.text.join(lines, "\n")}\n} from ${sdk_json_str(opts.types_import)};",
+        )
+    }
+
+    "${std.text.join(preamble, "\n")}\n\n${std.text.join(fns, "\n\n")}\n"
+}
+
+/// Emits `index.ts` re-exporting types, schemas, and operations.
+pub fn emit_ts_index_module(opts: TsOptions = TsOptions {}) -> str {
+    let lines: Vec<str> = []
+    if opts.zod.header is .Some(h) {
+        lines.push(h.clone())
+    }
+    lines.push("export * from ${sdk_json_str(opts.types_import)};")
+    lines.push("export * from ${sdk_json_str(opts.schemas_import)};")
+    lines.push("export * from \"./operations.ts\";")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Emits all four TypeScript SDK modules from an `ApiSpec`.
+pub fn emit_ts(spec: ApiSpec, opts: TsOptions = TsOptions {}) -> TsFiles {
+    TsFiles {
+        types_ts: emit_ts_types_module(spec, opts),
+        schemas_ts: emit_ts_schemas_module(spec, opts),
+        operations_ts: emit_ts_operations_module(spec, opts),
+        index_ts: emit_ts_index_module(opts),
+    }
+}
+
+/// Extracts an `ApiSpec` from `router` and emits all four TypeScript SDK modules.
+pub fn emit_ts_from_router(router: ApiRouter, opts: TsOptions = TsOptions {}) -> TsFiles fails { ApiSpecError } {
+    let spec = ApiSpec.from_router(router)?
+    emit_ts(spec, opts)
+}
+
+/// Creates `dir` and writes `types.ts`, `schemas.ts`, `operations.ts`, and `index.ts`.
+pub fn write_ts(files: TsFiles, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "types.ts"), files.types_ts)?
+    std.sys.write_text(std.path.join(dir, "schemas.ts"), files.schemas_ts)?
+    std.sys.write_text(std.path.join(dir, "operations.ts"), files.operations_ts)?
+    std.sys.write_text(std.path.join(dir, "index.ts"), files.index_ts)?
+}

@@ -1,0 +1,694 @@
+namespace appframe
+
+// ── ApiSpec tests ────────────────────────────────────────────────────────────────────────────
+
+test "ApiSpec.from_router extracts HTTP routes, stream routes, and registers all schemas" {
+    let user_schema = SchemaExpr.named(
+        "SdkUser",
+        SchemaExpr.obj([
+            SchemaField.new("id", .UuidV7, false),
+            SchemaField.new("email", .Email, false),
+        ], .None),
+        .Some("A user record"),
+    )
+    let filter_schema = SchemaExpr.named(
+        "SdkFilter",
+        SchemaExpr.obj([SchemaField.new("active", .Boolean, false)], .None),
+        .None,
+    )
+    let create_body = SchemaExpr.named(
+        "SdkCreateUser",
+        SchemaExpr.obj([SchemaField.new("email", .Email, false)], .None),
+        .None,
+    )
+    let event_schema = SchemaExpr.named(
+        "SdkEvent",
+        SchemaExpr.obj([SchemaField.new("kind", .String, false)], .None),
+        .None,
+    )
+    let client_msg_schema = SchemaExpr.named(
+        "SdkClientMsg",
+        SchemaExpr.obj([SchemaField.new("ping", .Boolean, false)], .None),
+        .None,
+    )
+    let err_schema = SchemaExpr.named(
+        "SdkErr",
+        SchemaExpr.obj([SchemaField.new("code", .String, false)], .None),
+        .None,
+    )
+    let extra_schema = SchemaExpr.named("SdkExtra", .Int, .None)
+    let scalar_tag_schema = SchemaExpr.named("SdkTag", .String, .None)
+    let elem_tag_schema = SchemaExpr.named("SdkTagElem", .Uuid, .None)
+
+    let http_meta = RouteMeta {
+        operation_id: .Some("list_users"),
+        query_schema: .Some(filter_schema),
+        body_schema: .Some(create_body),
+        output_schema: .Some(user_schema),
+        extra_schemas: [extra_schema],
+        errors: [
+            ErrorSpec {
+                schema: err_schema,
+                variants: [
+                    ErrorVariant { code: "not_found", status: 404u16 },
+                    ErrorVariant { code: "conflict", status: 409u16 },
+                ],
+            },
+        ],
+        query_route: .Some(QueryRouteSpec {
+            root_entity: "User",
+            entities: [
+                QueryEntitySpec {
+                    entity_name: "User",
+                    table: "users",
+                    fields: [
+                        QueryFieldSpec {
+                            name: "tags",
+                            value_type: "string[]",
+                            nullable: false,
+                            orderable: false,
+                            allowed_ops: [.Contains],
+                            scalar_schema: scalar_tag_schema,
+                            elem_schema: .Some(elem_tag_schema),
+                        },
+                    ],
+                    relations: [],
+                },
+            ],
+        }),
+    }
+
+    let stream_meta = RouteMeta {
+        operation_id: .Some("user_events"),
+        stream: .Some(StreamSpec {
+            kind: .Bidirectional,
+            event_schema,
+            client_message_schema: .Some(client_msg_schema),
+        }),
+    }
+
+    let router = ApiRouter.new()
+        .add_http(1u32, .Post, "/users", move http_meta)?
+        .add_stream(2u32, "/events", move stream_meta)?
+        // Stream route without StreamSpec or operation_id is skipped from spec.streams.
+        .add_stream(3u32, "/raw-stream", RouteMeta.default())?
+
+    let spec = ApiSpec.from_router(router)?
+    assert spec.routes.len() == 1u64
+    assert spec.routes[0].method == "POST"
+    assert spec.routes[0].path == "/users"
+    assert spec.routes[0].ws_rpc
+    assert spec.streams.len() == 1u64
+    assert spec.streams[0].operation_id == "user_events"
+    assert spec.streams[0].path == "/events"
+    assert spec.streams[0].stream.kind == .Bidirectional
+
+    assert spec.registry.find("SdkExtra") is .Some(_)
+    assert spec.registry.find("SdkFilter") is .Some(_)
+    assert spec.registry.find("SdkCreateUser") is .Some(_)
+    assert spec.registry.find("SdkUser") is .Some(_)
+    assert spec.registry.find("SdkErr") is .Some(_)
+    assert spec.registry.find("SdkTag") is .Some(_)
+    assert spec.registry.find("SdkTagElem") is .Some(_)
+    assert spec.registry.find("SdkEvent") is .Some(_)
+    assert spec.registry.find("SdkClientMsg") is .Some(_)
+    assert spec.registry.len() == 9u64
+}
+
+test "ApiSpec rejects duplicate operation_id, duplicate error code, schema conflict, and unresolved ref" {
+    // Duplicate operation_id across HTTP routes
+    let spec1 = ApiSpec.empty()
+    ApiSpec.add_route_spec(mut spec1, RouteSpec {
+        method: "GET",
+        path: "/a",
+        ws_rpc: true,
+        metadata: RouteMeta.default().with_operation_id("op_dup"),
+    })?
+    assert (try ApiSpec.add_route_spec(mut spec1, RouteSpec {
+        method: "POST",
+        path: "/b",
+        ws_rpc: true,
+        metadata: RouteMeta.default().with_operation_id("op_dup"),
+    })) is .Err(.DuplicateOperationId {
+        operation_id: "op_dup",
+        first_method: "GET",
+        first_path: "/a",
+        second_method: "POST",
+        second_path: "/b",
+    })
+
+    // Duplicate operation_id across HTTP route and stream route
+    assert (try ApiSpec.add_stream_spec(mut spec1, StreamRouteSpec {
+        operation_id: "op_dup",
+        path: "/ws",
+        stream: StreamSpec { kind: .ServerPush, event_schema: .String },
+        metadata: RouteMeta.default().with_operation_id("op_dup"),
+    })) is .Err(.DuplicateOperationId {
+        operation_id: "op_dup",
+        first_method: "GET",
+        first_path: "/a",
+        second_method: "WS",
+        second_path: "/ws",
+    })
+
+    // Duplicate error code within a single route via from_router
+    let dup_err_router = ApiRouter.new().add_http(
+        1u32,
+        .Get,
+        "/bad",
+        RouteMeta {
+            errors: [
+                ErrorSpec {
+                    schema: .String,
+                    variants: [
+                        ErrorVariant { code: "E_DUP", status: 400u16 },
+                        ErrorVariant { code: "E_DUP", status: 422u16 },
+                    ],
+                },
+            ],
+        },
+    )?
+    assert (try ApiSpec.from_router(dup_err_router)) is .Err(.DuplicateErrorCode {
+        code: "E_DUP",
+        method: "GET",
+        path: "/bad",
+    })
+
+    // Schema conflict via from_router
+    let conflict_router = ApiRouter.new()
+        .add_http(1u32, .Get, "/one", RouteMeta { output_schema: .Some(SchemaExpr.named("Clash", .String, .None)) })?
+        .add_http(2u32, .Get, "/two", RouteMeta { output_schema: .Some(SchemaExpr.named("Clash", .Int, .None)) })?
+    assert (try ApiSpec.from_router(conflict_router)) is .Err(.SchemaConflict {
+        error: .NameConflict { name: "Clash", .. },
+    })
+
+    // Unresolved RecursiveRef caught by validate_refs in from_router
+    let unresolved_router = ApiRouter.new().add_http(
+        1u32,
+        .Get,
+        "/tree",
+        RouteMeta { output_schema: .Some(SchemaExpr.named("BadNode", SchemaExpr.recursive_ref("Ghost"), .None)) },
+    )?
+    assert (try ApiSpec.from_router(unresolved_router)) is .Err(.SchemaConflict {
+        error: .UnresolvedRef { name: "Ghost", referenced_by: "BadNode" },
+    })
+}
+
+test "ApiSpec.merge combines routes, streams, and registries" {
+    let a = ApiSpec.empty()
+    ApiSpec.add_route_spec(mut a, RouteSpec {
+        method: "GET",
+        path: "/a",
+        ws_rpc: true,
+        metadata: RouteMeta {
+            operation_id: .Some("get_a"),
+            output_schema: .Some(SchemaExpr.named("ModelA", .String, .None)),
+        },
+    })?
+
+    let b = ApiSpec.empty()
+    ApiSpec.add_stream_spec(mut b, StreamRouteSpec {
+        operation_id: "stream_b",
+        path: "/b",
+        stream: StreamSpec { kind: .ServerPush, event_schema: SchemaExpr.named("EventB", .Int, .None) },
+        metadata: RouteMeta.default().with_operation_id("stream_b"),
+    })?
+
+    ApiSpec.merge(mut a, move b)?
+    assert a.routes.len() == 1u64
+    assert a.streams.len() == 1u64
+    assert a.registry.names() == ["ModelA", "EventB"]
+}
+
+// ── zod.blood tests ──────────────────────────────────────────────────────────────────────────
+
+test "zod helpers: sdk_json_str, sdk_is_js_ident, sdk_format_key, sdk_indent" {
+    assert sdk_json_str("hello \"world\"\n") == "\"hello \\\"world\\\"\\n\""
+    assert sdk_is_js_ident("foo")
+    assert sdk_is_js_ident("_bar$1")
+    assert !sdk_is_js_ident("")
+    assert !sdk_is_js_ident("1abc")
+    assert !sdk_is_js_ident("kebab-key")
+    assert sdk_format_key("user_id") == "user_id"
+    assert sdk_format_key("x-api-key") == "\"x-api-key\""
+    assert sdk_indent(0u64) == ""
+    assert sdk_indent(2u64) == "    "
+}
+
+test "render_zod_expr covers primitives, formats, codecs, and TimestampTarget" {
+    let opts = EmitOptions {}
+    assert opts.zod_import == "zod"
+    assert opts.header == .Some("// Generated by AppFrame. Do not edit.")
+    assert opts.emit_js_doc
+    assert !opts.emit_wire_types
+    assert opts.timestamp_target == .Date
+
+    assert render_zod_expr(.String) == "z.string()"
+    assert render_zod_expr(.Email) == "z.email()"
+    assert render_zod_expr(.Uuid) == "z.uuid()"
+    assert render_zod_expr(.UuidV7) == "z.uuidv7()"
+    assert render_zod_expr(.IsoDate) == "z.iso.date()"
+    assert render_zod_expr(.IsoTime) == "z.iso.time()"
+    assert render_zod_expr(.Number) == "z.number()"
+    assert render_zod_expr(.Int) == "z.number().int()"
+    assert render_zod_expr(.Boolean) == "z.boolean()"
+    assert render_zod_expr(.Null) == "z.null()"
+    assert render_zod_expr(.Unknown) == "z.unknown()"
+
+    assert render_zod_expr(.IsoDatetime { offset: false }, .Date) == "z.iso.datetime()"
+    assert render_zod_expr(.IsoDatetime { offset: true }, .IsoString) == "z.iso.datetime({ offset: true })"
+    assert render_zod_expr(.IsoDatetime { offset: true }, .Date) == "z.codec(z.iso.datetime({ offset: true }), z.date(), { decode: (s) => new Date(s), encode: (d) => d.toISOString() })"
+    assert render_zod_expr(.IsoDatetime { offset: true }, .TemporalInstant) == "z.codec(z.iso.datetime({ offset: true }), z.instanceof(Temporal.Instant), { decode: (s) => Temporal.Instant.from(s), encode: (t) => t.toString() })"
+
+    assert render_zod_expr(.BigIntString { min: .Some(0), max: .Some(100) }) == "z.codec(z.string().regex(new RegExp(\"^[0-9]+$\")), z.bigint().min(0n).max(100n), { decode: (v) => BigInt(v), encode: (v) => v.toString() })"
+    assert render_zod_expr(.BigIntString { min: .Some(-5), max: .None }) == "z.codec(z.string().regex(new RegExp(\"^-?[0-9]+$\")), z.bigint().min(-5n), { decode: (v) => BigInt(v), encode: (v) => v.toString() })"
+    assert render_zod_expr(.BigIntString { min: .None, max: .None }) == "z.codec(z.string().regex(new RegExp(\"^-?[0-9]+$\")), z.bigint(), { decode: (v) => BigInt(v), encode: (v) => v.toString() })"
+
+    assert zod_uses_codec(.BigIntString { min: .None, max: .None }, .IsoString)
+    assert zod_uses_codec(.IsoDatetime { offset: true }, .Date)
+    assert !zod_uses_codec(.IsoDatetime { offset: true }, .IsoString)
+    assert !zod_uses_codec(.String, .Date)
+}
+
+test "render_zod_expr covers literals, enums, modifiers, containers, unions, objects, and brands" {
+    assert render_zod_expr(.Literal { value: "ok" }) == "z.literal(\"ok\")"
+    assert render_zod_expr(.Enum { values: ["a", "b\"c"] }) == "z.enum([\"a\", \"b\\\"c\"])"
+    assert render_zod_expr(SchemaExpr.regex(.String, "^[a-z]+$", "")) == "z.string().regex(new RegExp(\"^[a-z]+$\"))"
+    assert render_zod_expr(SchemaExpr.regex(.String, "^abc$", "i")) == "z.string().regex(new RegExp(\"^abc$\", \"i\"))"
+    assert render_zod_expr(SchemaExpr.max(SchemaExpr.min(.Int, 1), 10)) == "z.number().int().min(1).max(10)"
+    assert render_zod_expr(SchemaExpr.nullable(.String)) == "z.string().nullable()"
+    assert render_zod_expr(SchemaExpr.optional(.String)) == "z.string().optional()"
+    assert render_zod_expr(SchemaExpr.exact_optional(.String)) == "z.exactOptional(z.string())"
+    assert render_zod_expr(SchemaExpr.array(.Int)) == "z.array(z.number().int())"
+    assert render_zod_expr(.Record { key: Box.new(.String), value: Box.new(.Boolean) }) == "z.record(z.string(), z.boolean())"
+    assert render_zod_expr(.Tuple { items: [.String, .Int] }) == "z.tuple([z.string(), z.number().int()])"
+    assert render_zod_expr(.Union { members: [.String, .Null] }) == "z.union([z.string(), z.null()])"
+    assert render_zod_expr(.DiscriminatedUnion {
+        discriminator: "kind",
+        members: [
+            SchemaExpr.obj([SchemaField.new("kind", .Literal { value: "a" }, false)], .None),
+            SchemaExpr.obj([SchemaField.new("kind", .Literal { value: "b" }, false)], .None),
+        ],
+    }) == "z.discriminatedUnion(\"kind\", [z.object({\n  kind: z.literal(\"a\"),\n}), z.object({\n  kind: z.literal(\"b\"),\n})])"
+
+    assert render_zod_expr(.Brand { inner: Box.new(.Uuid), name: "UserId" }) == "z.uuid().brand<\"UserId\">()"
+    assert render_zod_expr(SchemaExpr.obj([], .None)) == "z.object({})"
+    assert render_zod_expr(SchemaExpr.obj(
+        [
+            SchemaField.new("id", .Uuid, false),
+            SchemaField.new("x-tag", .String, true),
+        ],
+        .Some(.Unknown),
+    )) == "z.object({\n  id: z.uuid(),\n  \"x-tag\": z.exactOptional(z.string()),\n}).catchall(z.unknown())"
+}
+
+test "render_zod_expr vs render_zod_ref vs render_zod_def with Named and RecursiveRef" {
+    let addr = SchemaExpr.named("Address", SchemaExpr.obj([SchemaField.new("city", .String, false)], .None), .None)
+    let user = SchemaExpr.named("User", SchemaExpr.obj([SchemaField.new("addr", addr.clone(), false)], .None), .None)
+
+    // Inline rendering expands Named schemas.
+    assert render_zod_expr(user) == "z.object({\n  addr: z.object({\n    city: z.string(),\n  }),\n})"
+    // Reference rendering emits <Name>Schema and z.lazy(() => <Name>Schema).
+    assert render_zod_ref(addr) == "AddressSchema"
+    assert render_zod_ref(SchemaExpr.recursive_ref("Node")) == "z.lazy(() => NodeSchema)"
+    assert !zod_ref_uses_zod(addr)
+    assert zod_ref_uses_zod(.String)
+
+    // Non-recursive top-level definition.
+    let user_def = NamedSchemaDef {
+        name: "User",
+        definition: SchemaExpr.obj([SchemaField.new("addr", addr, false)], .None),
+        description: .None,
+    }
+    assert render_zod_def(user_def, .Date, false) == "export const UserSchema = z.object({\n  addr: AddressSchema,\n});"
+
+    // Non-lazy recursive object uses getter syntax.
+    let node_def = NamedSchemaDef {
+        name: "Node",
+        definition: SchemaExpr.obj(
+            [SchemaField.new("next", SchemaExpr.nullable(SchemaExpr.recursive_ref("Node")), false)],
+            .None,
+        ),
+        description: .None,
+    }
+    assert render_zod_def(node_def, .Date, false) == "export const NodeSchema = z.object({\n  get next() { return NodeSchema.nullable(); },\n});"
+
+    // Lazy recursive definition emits explicit z.ZodType<Name> annotation and z.lazy(...).
+    assert render_zod_def(node_def, .Date, true) == "export const NodeSchema: z.ZodType<Node> = z.object({\n  next: z.lazy(() => NodeSchema).nullable(),\n});"
+}
+
+// ── ts.blood & query.blood tests ─────────────────────────────────────────────────────────────
+
+test "render_ts_type covers all SchemaExpr variants and TimestampTargets" {
+    assert render_ts_type(.String) == "string"
+    assert render_ts_type(.Email) == "string"
+    assert render_ts_type(.Uuid) == "string"
+    assert render_ts_type(.UuidV7) == "string"
+    assert render_ts_type(.IsoDate) == "string"
+    assert render_ts_type(.IsoTime) == "string"
+    assert render_ts_type(.Number) == "number"
+    assert render_ts_type(.Int) == "number"
+    assert render_ts_type(.BigIntString { min: .Some(0), max: .Some(10) }) == "bigint"
+    assert render_ts_type(.Boolean) == "boolean"
+    assert render_ts_type(.Null) == "null"
+    assert render_ts_type(.Unknown) == "unknown"
+
+    assert render_ts_type(.IsoDatetime { offset: false }, .Date) == "string"
+    assert render_ts_type(.IsoDatetime { offset: true }, .Date) == "globalThis.Date"
+    assert render_ts_type(.IsoDatetime { offset: true }, .TemporalInstant) == "Temporal.Instant"
+    assert render_ts_type(.IsoDatetime { offset: true }, .IsoString) == "string"
+
+    assert render_ts_type(.Literal { value: "active" }) == "\"active\""
+    assert render_ts_type(.Enum { values: ["a", "b\"c"] }) == "\"a\" | \"b\\\"c\""
+    assert render_ts_type(SchemaExpr.regex(.String, "^[a-z]+$$", "")) == "string"
+    assert render_ts_type(SchemaExpr.max(SchemaExpr.min(.Int, 1), 100)) == "number"
+    assert render_ts_type(SchemaExpr.nullable(.String)) == "string | null"
+    assert render_ts_type(SchemaExpr.optional(.Int)) == "number | undefined"
+    assert render_ts_type(SchemaExpr.exact_optional(.Boolean)) == "boolean"
+    assert render_ts_type(SchemaExpr.array(.String)) == "string[]"
+    assert render_ts_type(SchemaExpr.array(SchemaExpr.nullable(.String))) == "(string | null)[]"
+    assert render_ts_type(.Record { key: Box.new(.String), value: Box.new(.Int) }) == "Record<string, number>"
+    assert render_ts_type(.Tuple { items: [.String, .Int] }) == "[string, number]"
+    assert render_ts_type(.Union { members: [.String, .Null] }) == "string | null"
+    assert render_ts_type(.DiscriminatedUnion {
+        discriminator: "kind",
+        members: [
+            SchemaExpr.obj([SchemaField.new("kind", .Literal { value: "x" }, false)], .None),
+            SchemaExpr.obj([SchemaField.new("kind", .Literal { value: "y" }, false)], .None),
+        ],
+    }) == "{\n  kind: \"x\";\n} | {\n  kind: \"y\";\n}"
+
+    assert render_ts_type(.Brand { inner: Box.new(.Uuid), name: "OrderId" }) == "string & $$brand<\"OrderId\">"
+    assert render_ts_type(.Brand { inner: Box.new(.Union { members: [.String, .Int] }), name: "Key" }) == "(string | number) & $$brand<\"Key\">"
+    assert render_ts_type(SchemaExpr.named("User", .String, .None)) == "User"
+    assert render_ts_type(SchemaExpr.recursive_ref("Node")) == "Node"
+
+    assert render_ts_type(SchemaExpr.obj([], .None)) == "{}"
+    assert render_ts_type(SchemaExpr.obj(
+        [
+            SchemaField.new("id", .Uuid, false),
+            SchemaField.new("note", SchemaExpr.exact_optional(.String), false),
+            SchemaField.new("label", SchemaExpr.optional(.String), false),
+            SchemaField.new("x-flag", .Boolean, true),
+        ],
+        .Some(.Unknown),
+    )) == "{\n  id: string;\n  note?: string;\n  label?: string | undefined;\n  \"x-flag\"?: boolean;\n  [key: string]: unknown;\n}"
+}
+
+test "query_field_projection_schema wraps nullable fields only" {
+    let f_req = QueryFieldSpec {
+        name: "id",
+        value_type: "uuid",
+        nullable: false,
+        orderable: true,
+        allowed_ops: [.Eq],
+        scalar_schema: .UuidV7,
+    }
+    let f_opt = QueryFieldSpec {
+        name: "bio",
+        value_type: "string",
+        nullable: true,
+        orderable: false,
+        allowed_ops: [.Eq, .IsNull],
+        scalar_schema: .String,
+    }
+    assert query_field_projection_schema(f_req) == .UuidV7
+    assert query_field_projection_schema(f_opt) == SchemaExpr.nullable(.String)
+}
+
+test "emit_ts_from_router generates full types, schemas, operations, and index modules" {
+    let order_id_schema = SchemaExpr.brand_primitive("OrderId", .UuidV7)
+    let create_order_schema = SchemaExpr.named(
+        "CreateOrder",
+        SchemaExpr.obj([
+            SchemaField.new("title", .String, false),
+            SchemaField.new("created_at", .IsoDatetime { offset: true }, false),
+        ], .None),
+        .Some("Payload for creating an order"),
+    )
+    let order_filter_schema = SchemaExpr.named(
+        "OrderSearchQuery",
+        SchemaExpr.obj([SchemaField.new("q", SchemaExpr.exact_optional(.String), true)], .None),
+        .None,
+    )
+    let api_err_schema = SchemaExpr.named(
+        "OrderError",
+        SchemaExpr.obj([SchemaField.new("code", .String, false)], .None),
+        .None,
+    )
+    let server_event_schema = SchemaExpr.named(
+        "OrderEvent",
+        SchemaExpr.obj([SchemaField.new("id", order_id_schema.clone(), false)], .None),
+        .None,
+    )
+    let chat_event_schema = SchemaExpr.named(
+        "ChatEvent",
+        SchemaExpr.obj([SchemaField.new("text", .String, false)], .None),
+        .None,
+    )
+    let chat_client_schema = SchemaExpr.named(
+        "ChatCommand",
+        SchemaExpr.obj([SchemaField.new("send", .String, false)], .None),
+        .None,
+    )
+
+    let order_entity = QueryEntitySpec {
+        entity_name: "Order",
+        table: "orders",
+        fields: [
+            QueryFieldSpec {
+                name: "id",
+                value_type: "uuid",
+                nullable: false,
+                orderable: true,
+                allowed_ops: [.Eq, .Any],
+                scalar_schema: order_id_schema.clone(),
+            },
+            QueryFieldSpec {
+                name: "note",
+                value_type: "string",
+                nullable: true,
+                orderable: false,
+                allowed_ops: [.Eq, .Neq, .ILike, .IsNull, .IsNotNull],
+                scalar_schema: .String,
+            },
+            QueryFieldSpec {
+                name: "tags",
+                value_type: "string[]",
+                nullable: false,
+                orderable: false,
+                allowed_ops: [.Contains, .Overlaps],
+                scalar_schema: SchemaExpr.array(.String),
+                elem_schema: .Some(.String),
+            },
+            QueryFieldSpec {
+                name: "total",
+                value_type: "int",
+                nullable: false,
+                orderable: true,
+                allowed_ops: [.Eq, .Gt, .Between],
+                scalar_schema: .Int,
+            },
+        ],
+        relations: [
+            QueryRelationSpec {
+                name: "items",
+                target_entity: "Item",
+                cardinality: .Many,
+            },
+            QueryRelationSpec {
+                name: "primary_item",
+                target_entity: "Item",
+                cardinality: .OptionalOne,
+            },
+        ],
+    }
+
+    let item_entity = QueryEntitySpec {
+        entity_name: "Item",
+        table: "items",
+        fields: [
+            QueryFieldSpec {
+                name: "sku",
+                value_type: "string",
+                nullable: false,
+                orderable: false,
+                allowed_ops: [.Eq],
+                scalar_schema: .String,
+            },
+        ],
+        relations: [],
+    }
+
+    let query_meta = RouteMeta {
+        operation_id: .Some("queryOrders"),
+        require_auth: true,
+        permissions: ["orders:read"],
+        query_route: .Some(QueryRouteSpec {
+            root_entity: "Order",
+            entities: [order_entity, item_entity],
+        }),
+        errors: [
+            ErrorSpec {
+                schema: api_err_schema.clone(),
+                variants: [ErrorVariant { code: "forbidden", status: 403u16 }],
+            },
+        ],
+    }
+
+    let create_meta = RouteMeta {
+        operation_id: .Some("createOrder"),
+        ws_rpc: false,
+        require_auth: true,
+        permissions: ["orders:write"],
+        scoped_permissions: ["org:admin"],
+        query_schema: .Some(order_filter_schema),
+        body_schema: .Some(create_order_schema),
+        output_schema: .Some(order_id_schema),
+        errors: [
+            ErrorSpec {
+                schema: api_err_schema,
+                variants: [ErrorVariant { code: "invalid", status: 422u16 }],
+            },
+        ],
+    }
+
+    let batch_meta = RouteMeta {
+        operation_id: .Some("batch"),
+        output_schema: .Some(.Unknown),
+    }
+
+    let push_meta = RouteMeta {
+        operation_id: .Some("watchOrders"),
+        require_auth: true,
+        permissions: ["orders:read"],
+        stream: .Some(StreamSpec {
+            kind: .ServerPush,
+            event_schema: server_event_schema,
+        }),
+    }
+
+    let bidi_meta = RouteMeta {
+        operation_id: .Some("orderChat"),
+        stream: .Some(StreamSpec {
+            kind: .Bidirectional,
+            event_schema: chat_event_schema,
+            client_message_schema: .Some(chat_client_schema),
+        }),
+    }
+
+    let router = ApiRouter.new()
+        .add_http(1u32, .Post, "/orders/query", move query_meta)?
+        .add_http(2u32, .Post, "/orders", move create_meta)?
+        .add_http(3u32, .Post, "/batch", move batch_meta)?
+        .add_stream(4u32, "/orders/watch", move push_meta)?
+        .add_stream(5u32, "/orders/chat", move bidi_meta)?
+
+    let opts = TsOptions {
+        zod: EmitOptions { emit_wire_types: true },
+    }
+    let files = emit_ts_from_router(router, opts)?
+
+    // types.ts: brand import, JSDoc, wire type, query & projection types
+    assert files.types_ts.contains("import type { $$brand } from \"zod\";")
+    assert files.types_ts.contains("SelectedFields")
+    assert files.types_ts.contains("/** Payload for creating an order */")
+    assert files.types_ts.contains("export type OrderId = string & $$brand<\"OrderId\">;")
+    assert files.types_ts.contains("export type CreateOrderWire = {")
+    assert files.types_ts.contains("created_at: string;")
+    assert files.types_ts.contains("export type OrderField = \"id\" | \"note\" | \"tags\" | \"total\";")
+    assert files.types_ts.contains("export type OrderOrderBy = \"id\" | \"id asc\" | \"id desc\" | \"total\" | \"total asc\" | \"total desc\";")
+    assert files.types_ts.contains("export type ItemOrderBy = never;")
+    assert files.types_ts.contains("export type OrderFilter = {")
+    assert files.types_ts.contains("note?: string | null;")
+    assert files.types_ts.contains("note__neq?: string | null;")
+    assert files.types_ts.contains("note__is_null?: boolean;")
+    assert files.types_ts.contains("tags__contains?: string;")
+    assert files.types_ts.contains("tags__overlaps?: string[];")
+    assert files.types_ts.contains("id__any?: OrderId[];")
+    assert files.types_ts.contains("total__between?: [number, number];")
+    assert files.types_ts.contains("$$and?: OrderFilter[];")
+    assert files.types_ts.contains("$$or?: OrderFilter[];")
+    assert files.types_ts.contains("export type OrderInclude = {")
+    assert files.types_ts.contains("items?: ItemQuery | null;")
+    assert files.types_ts.contains("primary_item?: ItemReferenceInclude | null;")
+    assert files.types_ts.contains("export type OrderReferenceInclude = {")
+    assert files.types_ts.contains("export type OrderQuery = {")
+    assert files.types_ts.contains("export type OrderFields = {")
+    assert files.types_ts.contains("export type OrderIncluded<")
+    assert files.types_ts.contains("export type OrderSelected<")
+    assert files.types_ts.contains("export type OrderProjection = {")
+    assert files.types_ts.contains("items?: ItemProjection[];")
+    assert files.types_ts.contains("primary_item?: ItemProjection | null;")
+    assert files.types_ts.contains("export type ItemFields = {")
+    assert files.types_ts.contains("export type ItemSelected<")
+    assert files.types_ts.contains("export type ItemProjection = {")
+    assert !files.types_ts.contains("export type ItemInclude =")
+
+    // schemas.ts: Zod v4 schemas + FieldSchemas + IncludeSchemas
+    assert files.schemas_ts.contains("import { z } from \"zod\";")
+    assert files.schemas_ts.contains("buildProjectionSchema")
+    assert files.schemas_ts.contains("type FieldSchemas")
+    assert files.schemas_ts.contains("OrderFields")
+    assert files.schemas_ts.contains("ItemFields")
+    assert files.schemas_ts.contains("export const OrderIdSchema = z.uuidv7().brand<\"OrderId\">();")
+    assert files.schemas_ts.contains("export const CreateOrderSchema = z.object({")
+    assert files.schemas_ts.contains("export const OrderFieldSchemas = {")
+    assert files.schemas_ts.contains("} as const satisfies FieldSchemas<OrderFields>;")
+    assert files.schemas_ts.contains("export const OrderIncludeSchemas = {")
+    assert files.schemas_ts.contains("items: (subQuery: ItemQuery) => z.array(buildProjectionSchema<ItemProjection>(ItemFieldSchemas, subQuery)),")
+    assert files.schemas_ts.contains("primary_item: (subQuery: ItemReferenceInclude) => buildProjectionSchema<ItemProjection>(ItemFieldSchemas, subQuery).nullable(),")
+    assert files.schemas_ts.contains("export const ItemFieldSchemas = {")
+    assert !files.schemas_ts.contains("export const ItemIncludeSchemas =")
+
+    // operations.ts: query op, standard HTTP op, server_push & bidirectional stream ops, batch excluded
+    assert files.operations_ts.contains("defineQueryOperation")
+    assert files.operations_ts.contains("defineOperation")
+    assert files.operations_ts.contains("defineStreamOperation")
+    assert !files.operations_ts.contains("export const batch =")
+    assert files.operations_ts.contains("export const queryOrders = defineQueryOperation<OrderQuery, OrderSelected, OrderError>({")
+    assert files.operations_ts.contains("fieldSchemas: OrderFieldSchemas,")
+    assert files.operations_ts.contains("includeSchemas: OrderIncludeSchemas,")
+    assert files.operations_ts.contains("export const createOrder = defineOperation({")
+    assert files.operations_ts.contains("wsRpc: false,")
+    assert files.operations_ts.contains("requireAuth: true,")
+    assert files.operations_ts.contains("permissions: [\"orders:write\"],")
+    assert files.operations_ts.contains("scopedPermissions: [\"org:admin\"],")
+    assert files.operations_ts.contains("query: OrderSearchQuerySchema,")
+    assert files.operations_ts.contains("body: CreateOrderSchema,")
+    assert files.operations_ts.contains("response: OrderIdSchema,")
+    assert files.operations_ts.contains("errors: [OrderErrorSchema],")
+    assert files.operations_ts.contains("export const watchOrders = defineStreamOperation({")
+    assert files.operations_ts.contains("kind: \"server_push\",")
+    assert files.operations_ts.contains("event: OrderEventSchema,")
+    assert files.operations_ts.contains("export const orderChat = defineStreamOperation({")
+    assert files.operations_ts.contains("kind: \"bidirectional\",")
+    assert files.operations_ts.contains("event: ChatEventSchema,")
+    assert files.operations_ts.contains("clientMessage: ChatCommandSchema,")
+
+    // index.ts
+    assert files.index_ts.contains("export * from \"./types.ts\";")
+    assert files.index_ts.contains("export * from \"./schemas.ts\";")
+    assert files.index_ts.contains("export * from \"./operations.ts\";")
+}
+
+test "write_ts writes all four SDK modules using MemFs" {
+    let router = ApiRouter.new().add_http(
+        1u32,
+        .Get,
+        "/health",
+        RouteMeta {
+            operation_id: .Some("healthCheck"),
+            output_schema: .Some(SchemaExpr.named("Health", SchemaExpr.obj([SchemaField.new("ok", .Boolean, false)], .None), .None)),
+        },
+    )?
+    let files = emit_ts_from_router(router)?
+
+    provide { std.sys.MemFs } {
+        write_ts(files, "/sdk/gen")?
+        assert std.sys.Fs.read_text("/sdk/gen/types.ts")? == files.types_ts
+        assert std.sys.Fs.read_text("/sdk/gen/schemas.ts")? == files.schemas_ts
+        assert std.sys.Fs.read_text("/sdk/gen/operations.ts")? == files.operations_ts
+        assert std.sys.Fs.read_text("/sdk/gen/index.ts")? == files.index_ts
+    }
+}

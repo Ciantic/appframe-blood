@@ -1,0 +1,244 @@
+namespace appframe
+
+/// Errors raised when extracting an `ApiSpec` from routes and routers.
+@derive(Eq, Show)
+pub enum ApiSpecError {
+    SchemaConflict { error: SchemaRegistryError },
+    DuplicateOperationId {
+        operation_id: str,
+        first_method: str,
+        first_path: str,
+        second_method: str,
+        second_path: str,
+    },
+    DuplicateErrorCode {
+        code: str,
+        method: str,
+        path: str,
+    },
+}
+
+/// State-erased snapshot of a single HTTP route (method, path, and metadata).
+@derive(Eq, Show)
+pub struct RouteSpec {
+    pub method: str,
+    pub path: str,
+    pub ws_rpc: bool,
+    pub metadata: RouteMeta,
+}
+
+/// State-erased snapshot of a pure WebSocket/stream route.
+@derive(Eq, Show)
+pub struct StreamRouteSpec {
+    pub operation_id: str,
+    pub path: str,
+    pub stream: StreamSpec,
+    pub metadata: RouteMeta,
+}
+
+/// State-erased API specification holding deduplicated named schemas and per-route specs.
+@derive(Eq, Show)
+pub struct ApiSpec {
+    pub registry: SchemaRegistry,
+    pub routes: Vec<RouteSpec>,
+    pub streams: Vec<StreamRouteSpec>,
+}
+
+impl std.Default for ApiSpec {
+    fn r#default() -> ApiSpec { ApiSpec.empty() }
+}
+
+pub fn ApiSpec.empty() -> ApiSpec {
+    ApiSpec {
+        registry: SchemaRegistry.empty(),
+        routes: [],
+        streams: [],
+    }
+}
+
+priv fn register_schema_into_spec(mut reg: SchemaRegistry, expr: SchemaExpr) fails { ApiSpecError } {
+    try {
+        SchemaRegistry.register(mut reg, expr)?
+    } catch {
+        err => fail ApiSpecError.SchemaConflict { error: err },
+    }
+}
+
+priv fn register_route_meta_schemas(mut reg: SchemaRegistry, meta: RouteMeta) fails { ApiSpecError } {
+    for extra in meta.extra_schemas {
+        register_schema_into_spec(mut reg, extra)?
+    }
+    if meta.query_schema is .Some(q) {
+        register_schema_into_spec(mut reg, q)?
+    }
+    if meta.body_schema is .Some(b) {
+        register_schema_into_spec(mut reg, b)?
+    }
+    if meta.output_schema is .Some(o) {
+        register_schema_into_spec(mut reg, o)?
+    }
+    if meta.stream is .Some(stream) {
+        register_schema_into_spec(mut reg, stream.event_schema)?
+        if stream.client_message_schema is .Some(client_msg) {
+            register_schema_into_spec(mut reg, client_msg)?
+        }
+    }
+    for err in meta.errors {
+        register_schema_into_spec(mut reg, err.schema)?
+    }
+    if meta.query_route is .Some(qr) {
+        for entity in qr.entities {
+            for field in entity.fields {
+                register_schema_into_spec(mut reg, field.scalar_schema)?
+                if field.elem_schema is .Some(es) {
+                    register_schema_into_spec(mut reg, es)?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_duplicate_error_codes(meta: RouteMeta, method: str, path: str) fails { ApiSpecError } {
+    let seen: Vec<str> = []
+    for err_spec in meta.errors {
+        for v in err_spec.variants {
+            if seen.contains(v.code) {
+                fail ApiSpecError.DuplicateErrorCode {
+                    code: v.code.clone(),
+                    method: method.clone(),
+                    path: path.clone(),
+                }
+            }
+            seen.push(v.code.clone())
+        }
+    }
+}
+
+priv fn check_duplicate_op_id(
+    spec: ApiSpec,
+    op_id: str,
+    second_method: str,
+    second_path: str,
+) fails { ApiSpecError } {
+    for r in spec.routes {
+        if r.metadata.operation_id is .Some(existing_op) {
+            if existing_op == op_id {
+                fail ApiSpecError.DuplicateOperationId {
+                    operation_id: op_id.clone(),
+                    first_method: r.method.clone(),
+                    first_path: r.path.clone(),
+                    second_method: second_method.clone(),
+                    second_path: second_path.clone(),
+                }
+            }
+        }
+    }
+    for s in spec.streams {
+        if s.operation_id == op_id {
+            fail ApiSpecError.DuplicateOperationId {
+                operation_id: op_id.clone(),
+                first_method: "WS",
+                first_path: s.path.clone(),
+                second_method: second_method.clone(),
+                second_path: second_path.clone(),
+            }
+        }
+    }
+}
+
+/// Adds a single `RouteSpec`, checking for duplicate `operation_id`s, error codes, and schema conflicts.
+pub fn ApiSpec.add_route_spec(mut spec: ApiSpec, move route: RouteSpec) fails { ApiSpecError } {
+    if route.metadata.operation_id is .Some(op_id) {
+        check_duplicate_op_id(spec, op_id, route.method, route.path)?
+    }
+    check_duplicate_error_codes(route.metadata, route.method, route.path)?
+    register_route_meta_schemas(mut spec.registry, route.metadata)?
+    spec.routes.push(route)
+}
+
+/// Adds a single `StreamRouteSpec`, checking for duplicate `operation_id`s, error codes, and schema conflicts.
+pub fn ApiSpec.add_stream_spec(mut spec: ApiSpec, move stream_route: StreamRouteSpec) fails { ApiSpecError } {
+    check_duplicate_op_id(spec, stream_route.operation_id, "WS", stream_route.path)?
+    check_duplicate_error_codes(stream_route.metadata, "WS", stream_route.path)?
+    register_route_meta_schemas(mut spec.registry, stream_route.metadata)?
+    register_schema_into_spec(mut spec.registry, stream_route.stream.event_schema)?
+    if stream_route.stream.client_message_schema is .Some(client_msg) {
+        register_schema_into_spec(mut spec.registry, client_msg)?
+    }
+    spec.streams.push(stream_route)
+}
+
+/// Extracts all HTTP and stream routes from `router` into `spec`.
+pub fn ApiSpec.add_router(mut spec: ApiSpec, router: ApiRouter) fails { ApiSpecError } {
+    for entry in router.routes {
+        match entry.kind {
+            .Http { method } => {
+                ApiSpec.add_route_spec(
+                    mut spec,
+                    RouteSpec {
+                        method: method.as_str(),
+                        path: entry.path.clone(),
+                        ws_rpc: entry.meta.ws_rpc,
+                        metadata: entry.meta.clone(),
+                    },
+                )?
+            },
+            .Stream => {
+                if entry.meta.operation_id is .Some(op_id) {
+                    if entry.meta.stream is .Some(stream) {
+                        ApiSpec.add_stream_spec(
+                            mut spec,
+                            StreamRouteSpec {
+                                operation_id: op_id.clone(),
+                                path: entry.path.clone(),
+                                stream: stream.clone(),
+                                metadata: entry.meta.clone(),
+                            },
+                        )?
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Validates that every `RecursiveRef` in `spec.registry` resolves to a registered schema.
+pub fn ApiSpec.validate_refs(spec: ApiSpec) fails { ApiSpecError } {
+    try {
+        spec.registry.validate_refs()?
+    } catch {
+        err => fail ApiSpecError.SchemaConflict { error: err },
+    }
+}
+
+/// Builds an `ApiSpec` from an `ApiRouter` and validates all recursive schema references.
+pub fn ApiSpec.from_router(router: ApiRouter) -> ApiSpec fails { ApiSpecError } {
+    let spec = ApiSpec.empty()
+    ApiSpec.add_router(mut spec, router)?
+    spec.validate_refs()?
+    spec
+}
+
+/// Registers a single `Schema` type directly into `spec.registry`.
+pub fn ApiSpec.register_type<T: Schema>(mut spec: ApiSpec) fails { ApiSpecError } {
+    try {
+        SchemaRegistry.register_type<T>(mut spec.registry)?
+    } catch {
+        err => fail ApiSpecError.SchemaConflict { error: err },
+    }
+}
+
+/// Merges `other` into `spec`, checking route/stream operation IDs, error codes, and schema conflicts.
+pub fn ApiSpec.merge(mut spec: ApiSpec, move other: ApiSpec) fails { ApiSpecError } {
+    for route in move other.routes {
+        ApiSpec.add_route_spec(mut spec, route)?
+    }
+    for stream in move other.streams {
+        ApiSpec.add_stream_spec(mut spec, stream)?
+    }
+    try {
+        SchemaRegistry.merge(mut spec.registry, move other.registry)?
+    } catch {
+        err => fail ApiSpecError.SchemaConflict { error: err },
+    }
+}

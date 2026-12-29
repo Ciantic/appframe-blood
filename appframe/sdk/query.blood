@@ -1,0 +1,443 @@
+namespace appframe
+
+/// Returns the projection schema for a query field, wrapping in `Nullable` when `f.nullable` is true.
+pub fn query_field_projection_schema(f: QueryFieldSpec) -> SchemaExpr {
+    if f.nullable {
+        SchemaExpr.nullable(f.scalar_schema.clone())
+    } else {
+        f.scalar_schema.clone()
+    }
+}
+
+/// Collects deduplicated `QueryEntitySpec` entries across all routes in `spec`, preserving first-seen order.
+priv fn collect_all_query_entities(spec: ApiSpec) -> Vec<QueryEntitySpec> {
+    let entities: Vec<QueryEntitySpec> = []
+    for r in spec.routes {
+        if r.metadata.query_route is .Some(qr) {
+            for e in qr.entities {
+                let exists = false
+                for existing in entities {
+                    if existing.entity_name == e.entity_name {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    entities.push(e.clone())
+                }
+            }
+        }
+    }
+    entities
+}
+
+priv fn find_query_entity(entities: [QueryEntitySpec], name: str) -> Option<view QueryEntitySpec> from { entities } {
+    for e in entities {
+        if e.entity_name == name {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn find_entity_in_query_route(qr: QueryRouteSpec, name: str) -> Option<view QueryEntitySpec> from { qr } {
+    for e in qr.entities {
+        if e.entity_name == name {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ts_array_type(inner: str) -> str {
+    if inner.contains("|") || inner.contains("&") || inner.contains(" ") {
+        "(${inner})[]"
+    } else {
+        "${inner}[]"
+    }
+}
+
+priv fn emit_query_filter_type(e: str, entity: QueryEntitySpec, target: TimestampTarget) -> str {
+    let lines: Vec<str> = []
+    for f in entity.fields {
+        let has_eq = f.allowed_ops.contains(.Eq)
+        let has_is_null = f.allowed_ops.contains(.IsNull)
+        let scalar_ts = render_ts_type(f.scalar_schema, target)
+        let elem_ts = match f.elem_schema {
+            .Some(es) => render_ts_type(es, target),
+            .None => scalar_ts.clone(),
+        }
+        let k = sdk_format_key(f.name)
+        if has_eq && (f.nullable || has_is_null) {
+            lines.push("  ${k}?: ${scalar_ts} | null;")
+        } else if has_eq {
+            lines.push("  ${k}?: ${scalar_ts};")
+        } else if has_is_null {
+            lines.push("  ${k}?: null;")
+        }
+        for op in f.allowed_ops {
+            let op_key = sdk_format_key("${f.name}__${op.as_str()}")
+            match op {
+                .Eq => {},
+                .Neq => {
+                    if f.nullable {
+                        lines.push("  ${op_key}?: ${scalar_ts} | null;")
+                    } else {
+                        lines.push("  ${op_key}?: ${scalar_ts};")
+                    }
+                },
+                .IsNull | .IsNotNull => {
+                    lines.push("  ${op_key}?: boolean;")
+                },
+                .Any | .NotAny => {
+                    lines.push("  ${op_key}?: ${ts_array_type(scalar_ts)};")
+                },
+                .Between | .NotBetween => {
+                    lines.push("  ${op_key}?: [${scalar_ts}, ${scalar_ts}];")
+                },
+                .Contains | .NotContains => {
+                    lines.push("  ${op_key}?: ${elem_ts};")
+                },
+                .Overlaps | .NotOverlaps | .ContainsAll | .NotContainsAll => {
+                    lines.push("  ${op_key}?: ${ts_array_type(elem_ts)};")
+                },
+                _ => {
+                    lines.push("  ${op_key}?: ${scalar_ts};")
+                },
+            }
+        }
+    }
+    lines.push("  $$and?: ${e}Filter[];")
+    lines.push("  $$or?: ${e}Filter[];")
+    "export type ${e}Filter = {\n${std.text.join(lines, "\n")}\n};"
+}
+
+priv fn emit_query_entity_types(target: TimestampTarget, entity: QueryEntitySpec) -> str {
+    let e = entity.entity_name
+    let has_relations = !entity.relations.is_empty()
+    let blocks: Vec<str> = []
+
+    // {Entity}Field
+    if entity.fields.is_empty() {
+        blocks.push("export type ${e}Field = never;")
+    } else {
+        let field_lits: Vec<str> = []
+        for f in entity.fields {
+            field_lits.push(sdk_json_str(f.name))
+        }
+        blocks.push("export type ${e}Field = ${std.text.join(field_lits, " | ")};")
+    }
+
+    // {Entity}OrderBy
+    let order_lits: Vec<str> = []
+    for f in entity.fields {
+        if f.orderable {
+            order_lits.push(sdk_json_str(f.name))
+            order_lits.push(sdk_json_str("${f.name} asc"))
+            order_lits.push(sdk_json_str("${f.name} desc"))
+        }
+    }
+    if order_lits.is_empty() {
+        blocks.push("export type ${e}OrderBy = never;")
+    } else {
+        blocks.push("export type ${e}OrderBy = ${std.text.join(order_lits, " | ")};")
+    }
+
+    // {Entity}Filter
+    blocks.push(emit_query_filter_type(e, entity, target))
+
+    // {Entity}Include, {Entity}ReferenceInclude, {Entity}Query
+    if has_relations {
+        let inc_lines: Vec<str> = []
+        for r in entity.relations {
+            let tgt = r.target_entity
+            let child_query_ty = match r.cardinality {
+                .One | .OptionalOne => "${tgt}ReferenceInclude",
+                .Many => "${tgt}Query",
+            }
+            inc_lines.push("  ${sdk_format_key(r.name)}?: ${child_query_ty} | null;")
+        }
+        blocks.push("export type ${e}Include = {\n${std.text.join(inc_lines, "\n")}\n};")
+        blocks.push(
+            "export type ${e}ReferenceInclude = {\n  readonly select?: readonly ${e}Field[] | null;\n  readonly include?: ${e}Include | null;\n};",
+        )
+        blocks.push(
+            "export type ${e}Query = {\n  readonly select?: readonly ${e}Field[] | null;\n  readonly include?: ${e}Include | null;\n  readonly filters?: ${e}Filter | null;\n  readonly order_by?: readonly ${e}OrderBy[] | null;\n  readonly limit?: number | null;\n  readonly offset?: number | null;\n};",
+        )
+    } else {
+        blocks.push(
+            "export type ${e}Query = {\n  readonly select?: readonly ${e}Field[] | null;\n  readonly filters?: ${e}Filter | null;\n  readonly order_by?: readonly ${e}OrderBy[] | null;\n  readonly limit?: number | null;\n  readonly offset?: number | null;\n};",
+        )
+    }
+
+    // {Entity}Fields
+    let field_type_lines: Vec<str> = []
+    for f in entity.fields {
+        let field_expr = query_field_projection_schema(f)
+        let type_str = render_ts_type(field_expr, target)
+        field_type_lines.push("  ${sdk_format_key(f.name)}: ${type_str};")
+    }
+    if field_type_lines.is_empty() {
+        blocks.push("export type ${e}Fields = {};")
+    } else {
+        blocks.push("export type ${e}Fields = {\n${std.text.join(field_type_lines, "\n")}\n};")
+    }
+
+    // {Entity}Included & {Entity}Selected
+    if has_relations {
+        let inc_terms: Vec<str> = []
+        for r in entity.relations {
+            let tgt = r.target_entity
+            let child_query_ty = match r.cardinality {
+                .One | .OptionalOne => "${tgt}ReferenceInclude",
+                .Many => "${tgt}Query",
+            }
+            let sel_c = match r.cardinality {
+                .One => "${tgt}Selected<C>",
+                .OptionalOne => "${tgt}Selected<C> | null",
+                .Many => "${tgt}Selected<C>[]",
+            }
+            let sel_nn = match r.cardinality {
+                .One => "${tgt}Selected<NonNullable<C>>",
+                .OptionalOne => "${tgt}Selected<NonNullable<C>> | null",
+                .Many => "${tgt}Selected<NonNullable<C>>[]",
+            }
+            let k = sdk_format_key(r.name)
+            inc_terms.push(
+                "(TInclude extends { readonly ${k}: infer C extends ${child_query_ty} } ? { ${k}: ${sel_c} } : TInclude extends { readonly ${k}?: infer C extends ${child_query_ty} | null | undefined } ? ${child_query_ty} extends NonNullable<C> ? { ${k}?: ${sel_nn} } : unknown : unknown)",
+            )
+        }
+        blocks.push(
+            "export type ${e}Included<TInclude extends ${e}Include | null | undefined> = ${std.text.join(inc_terms, " & ")};",
+        )
+        blocks.push(
+            "export type ${e}Selected<\n  TQuery extends {\n    readonly select?: readonly ${e}Field[] | null | undefined;\n    readonly include?: ${e}Include | null | undefined;\n  } | undefined = undefined,\n> =\n  SelectedFields<\n    ${e}Fields,\n    TQuery extends { readonly select: infer S extends readonly ${e}Field[] | null | undefined }\n      ? S\n      : TQuery extends { readonly select?: infer S extends readonly ${e}Field[] | null | undefined }\n        ? (S extends readonly (infer K)[] ? (${e}Field extends K ? S : undefined) : undefined)\n        : undefined\n  > & (TQuery extends { readonly include: infer I extends ${e}Include }\n    ? ${e}Included<I>\n    : TQuery extends { readonly include?: infer I extends ${e}Include | null | undefined }\n      ? (${e}Include extends NonNullable<I> ? ${e}Included<NonNullable<I>> : unknown)\n      : unknown);",
+        )
+    } else {
+        blocks.push(
+            "export type ${e}Selected<\n  TQuery extends {\n    readonly select?: readonly ${e}Field[] | null | undefined;\n  } | undefined = undefined,\n> =\n  SelectedFields<\n    ${e}Fields,\n    TQuery extends { readonly select: infer S extends readonly ${e}Field[] | null | undefined }\n      ? S\n      : TQuery extends { readonly select?: infer S extends readonly ${e}Field[] | null | undefined }\n        ? (S extends readonly (infer K)[] ? (${e}Field extends K ? S : undefined) : undefined)\n        : undefined\n  >;",
+        )
+    }
+
+    // {Entity}Projection
+    let proj_lines: Vec<str> = []
+    for f in entity.fields {
+        let field_expr = query_field_projection_schema(f)
+        let type_str = render_ts_type(field_expr, target)
+        proj_lines.push("  ${sdk_format_key(f.name)}?: ${type_str};")
+    }
+    for r in entity.relations {
+        let tgt = r.target_entity
+        let rel_ty = match r.cardinality {
+            .One => "${tgt}Projection",
+            .OptionalOne => "${tgt}Projection | null",
+            .Many => "${tgt}Projection[]",
+        }
+        proj_lines.push("  ${sdk_format_key(r.name)}?: ${rel_ty};")
+    }
+    if proj_lines.is_empty() {
+        blocks.push("export type ${e}Projection = {};")
+    } else {
+        blocks.push("export type ${e}Projection = {\n${std.text.join(proj_lines, "\n")}\n};")
+    }
+
+    std.text.join(blocks, "\n\n")
+}
+
+/// Emits TypeScript query and projection type blocks for all deduplicated `QueryEntitySpec`s in `spec`.
+///
+/// Returns `(sdk_type_imports, type_blocks)`.
+pub fn emit_query_types_for_spec(
+    spec: ApiSpec,
+    target: TimestampTarget = .Date,
+) -> (Vec<str>, Vec<str>) {
+    let entities = collect_all_query_entities(spec)
+    if entities.is_empty() {
+        return ([], [])
+    }
+    let blocks: Vec<str> = []
+    for e in entities {
+        blocks.push(emit_query_entity_types(target, e))
+    }
+    (["SelectedFields"], blocks)
+}
+
+priv fn emit_query_entity_schemas(
+    target: TimestampTarget,
+    all_entities: [QueryEntitySpec],
+    entity: QueryEntitySpec,
+) -> (Vec<str>, str) {
+    let e = entity.entity_name
+    let has_relations = !entity.relations.is_empty()
+    let blocks: Vec<str> = []
+    let extra_types: Vec<str> = ["${e}Fields"]
+
+    let field_schema_lines: Vec<str> = []
+    for f in entity.fields {
+        let field_expr = query_field_projection_schema(f)
+        let schema_str = render_zod_ref(field_expr, target)
+        field_schema_lines.push("  ${sdk_format_key(f.name)}: ${schema_str},")
+    }
+    if field_schema_lines.is_empty() {
+        blocks.push("export const ${e}FieldSchemas = {} as const satisfies FieldSchemas<${e}Fields>;")
+    } else {
+        blocks.push(
+            "export const ${e}FieldSchemas = {\n${std.text.join(field_schema_lines, "\n")}\n} as const satisfies FieldSchemas<${e}Fields>;",
+        )
+    }
+
+    if has_relations {
+        let inc_schema_lines: Vec<str> = []
+        for r in entity.relations {
+            let tgt = r.target_entity
+            let tgt_has_rels = match find_query_entity(all_entities, tgt) {
+                .Some(ent) => !ent.relations.is_empty(),
+                .None => false,
+            }
+            let inc_arg = if tgt_has_rels {
+                ", ${tgt}IncludeSchemas"
+            } else {
+                ""
+            }
+            sdk_push_unique(mut extra_types, "${tgt}Projection")
+            let builder = match r.cardinality {
+                .One => {
+                    sdk_push_unique(mut extra_types, "${tgt}ReferenceInclude")
+                    "(subQuery: ${tgt}ReferenceInclude) => buildProjectionSchema<${tgt}Projection>(${tgt}FieldSchemas, subQuery${inc_arg})"
+                },
+                .OptionalOne => {
+                    sdk_push_unique(mut extra_types, "${tgt}ReferenceInclude")
+                    "(subQuery: ${tgt}ReferenceInclude) => buildProjectionSchema<${tgt}Projection>(${tgt}FieldSchemas, subQuery${inc_arg}).nullable()"
+                },
+                .Many => {
+                    sdk_push_unique(mut extra_types, "${tgt}Query")
+                    "(subQuery: ${tgt}Query) => z.array(buildProjectionSchema<${tgt}Projection>(${tgt}FieldSchemas, subQuery${inc_arg}))"
+                },
+            }
+            inc_schema_lines.push("  ${sdk_format_key(r.name)}: ${builder},")
+        }
+        blocks.push(
+            "export const ${e}IncludeSchemas = {\n${std.text.join(inc_schema_lines, "\n")}\n} as const;",
+        )
+    }
+
+    (extra_types, std.text.join(blocks, "\n\n"))
+}
+
+/// Emits Zod v4 projection schema blocks for all deduplicated `QueryEntitySpec`s in `spec`.
+///
+/// Returns `(sdk_value_imports, sdk_type_imports, type_imports, blocks)`.
+pub fn emit_query_schemas_for_spec(
+    spec: ApiSpec,
+    target: TimestampTarget = .Date,
+) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) {
+    let entities = collect_all_query_entities(spec)
+    if entities.is_empty() {
+        return ([], [], [], [])
+    }
+    let needs_build_proj = false
+    for e in entities {
+        if !e.relations.is_empty() {
+            needs_build_proj = true
+        }
+    }
+    let sdk_value_imports: Vec<str> = if needs_build_proj {
+        ["buildProjectionSchema"]
+    } else {
+        []
+    }
+    let sdk_type_imports: Vec<str> = ["FieldSchemas"]
+    let type_imports: Vec<str> = []
+    let blocks: Vec<str> = []
+    for e in entities {
+        let (et, block) = emit_query_entity_schemas(target, entities.view_of(), e)
+        sdk_extend_unique(mut type_imports, et)
+        blocks.push(block)
+    }
+    (sdk_value_imports, sdk_type_imports, type_imports, blocks)
+}
+
+/// Emits a `defineQueryOperation<...>(...)` descriptor for a query route.
+pub fn emit_query_route_op(
+    op_id: str,
+    route: RouteSpec,
+    query_route: QueryRouteSpec,
+    target: TimestampTarget = .Date,
+) -> RouteEmit {
+    let root_name = query_route.root_entity
+    let has_relations = match find_entity_in_query_route(query_route, root_name) {
+        .Some(root) => !root.relations.is_empty(),
+        .None => false,
+    }
+
+    let local_decls: Vec<str> = []
+    let schema_imports: Vec<str> = ["${root_name}FieldSchemas"]
+    if has_relations {
+        schema_imports.push("${root_name}IncludeSchemas")
+    }
+    let type_imports: Vec<str> = ["${root_name}Query", "${root_name}Selected"]
+    let uses_zod = false
+    let err_schema_refs: Vec<str> = []
+    let err_types: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < route.metadata.errors.len() {
+        let err = route.metadata.errors[i]
+        for ref_name in err.schema.collect_direct_refs() {
+            sdk_push_unique(mut schema_imports, "${ref_name}Schema")
+            sdk_push_unique(mut type_imports, ref_name)
+        }
+        if zod_ref_uses_zod(err.schema) {
+            uses_zod = true
+        }
+        let resolved = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        if resolved.local_decl is .Some(d) {
+            local_decls.push(d.clone())
+        }
+        err_schema_refs.push(resolved.schema_ref)
+        err_types.push(resolved.ts_type)
+        i = i + 1u64
+    }
+
+    let err_type = if err_types.is_empty() {
+        "never"
+    } else {
+        std.text.join(err_types, " | ")
+    }
+    let err_schemas = std.text.join(err_schema_refs, ", ")
+    let batchable_str = if route.metadata.batchable { "true" } else { "false" }
+    let transactional_str = if route.metadata.transactional { "true" } else { "false" }
+    let ws_rpc_str = if route.ws_rpc { "true" } else { "false" }
+
+    let body_lines: Vec<str> = [
+        "  operationId: ${sdk_json_str(op_id)},",
+        "  method: ${sdk_json_str(route.method)},",
+        "  path: ${sdk_json_str(route.path)},",
+        "  wsRpc: ${ws_rpc_str},",
+        "  batchable: ${batchable_str},",
+        "  transactional: ${transactional_str},",
+    ]
+    for line in sdk_permission_descriptor_fields(route.metadata) {
+        body_lines.push("  ${line}")
+    }
+    body_lines.push("  fieldSchemas: ${root_name}FieldSchemas,")
+    if has_relations {
+        body_lines.push("  includeSchemas: ${root_name}IncludeSchemas,")
+    }
+    body_lines.push("  errors: [${err_schemas}],")
+
+    let decl = "export const ${op_id} = defineQueryOperation<${root_name}Query, ${root_name}Selected, ${err_type}>({\n${std.text.join(body_lines, "\n")}\n});"
+    let code = if local_decls.is_empty() {
+        decl
+    } else {
+        "${std.text.join(local_decls, "\n")}\n${decl}"
+    }
+
+    RouteEmit {
+        uses_zod,
+        sdk_value_imports: ["defineQueryOperation"],
+        sdk_type_imports: [],
+        schema_imports,
+        type_imports,
+        code,
+    }
+}
