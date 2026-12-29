@@ -1,0 +1,189 @@
+namespace appframe
+
+/// Length abstraction used by `rule_min_length` and `rule_max_length` (Unicode scalar count for `str`).
+pub trait HasLength {
+    fn validation_len(x: Self) -> u64
+    fn length_unit(x: Self) -> str
+}
+
+impl HasLength for str {
+    fn validation_len(x: Self) -> u64 {
+        std.text.char_count(x)
+    }
+
+    fn length_unit(x: Self) -> str {
+        "characters"
+    }
+}
+
+impl<T> HasLength for Vec<T> {
+    fn validation_len(x: Self) -> u64 {
+        x.len()
+    }
+
+    fn length_unit(x: Self) -> str {
+        "items"
+    }
+}
+
+impl<K, V> HasLength for Map<K, V> {
+    fn validation_len(x: Self) -> u64 {
+        x.len()
+    }
+
+    fn length_unit(x: Self) -> str {
+        "items"
+    }
+}
+
+impl<T> HasLength for Set<T> {
+    fn validation_len(x: Self) -> u64 {
+        x.len()
+    }
+
+    fn length_unit(x: Self) -> str {
+        "items"
+    }
+}
+
+/// Finiteness check for floating-point numbers.
+pub trait IsFinite {
+    fn is_finite_value(x: Self) -> bool
+}
+
+impl IsFinite for f32 {
+    fn is_finite_value(x: Self) -> bool {
+        std.f32.is_finite(x)
+    }
+}
+
+impl IsFinite for f64 {
+    fn is_finite_value(x: Self) -> bool {
+        std.f64.is_finite(x)
+    }
+}
+
+pub fn rule_non_empty(value: str, mut ctx: ValidationContext) {
+    ctx.check(!value.is_empty(), "required", "must not be empty")
+}
+
+pub fn rule_trimmed_non_empty(value: str, mut ctx: ValidationContext) {
+    ctx.check(!value.trim().is_empty(), "required", "must not be blank")
+}
+
+pub fn rule_min_length<T: HasLength>(value: T, min: u64, mut ctx: ValidationContext) {
+    if HasLength.validation_len(value) < min {
+        ctx.error("min_length", "must be at least ${min} ${HasLength.length_unit(value)}")
+    }
+}
+
+pub fn rule_max_length<T: HasLength>(value: T, max: u64, mut ctx: ValidationContext) {
+    if HasLength.validation_len(value) > max {
+        ctx.error("max_length", "must be at most ${max} ${HasLength.length_unit(value)}")
+    }
+}
+
+pub fn rule_min_value<T: Ord + Show>(value: T, min: T, mut ctx: ValidationContext) {
+    if std.Ord.unordered(value) || std.Ord.unordered(min) || !(value >= min) {
+        ctx.error("min", "must be at least ${min}")
+    }
+}
+
+pub fn rule_max_value<T: Ord + Show>(value: T, max: T, mut ctx: ValidationContext) {
+    if std.Ord.unordered(value) || std.Ord.unordered(max) || !(value <= max) {
+        ctx.error("max", "must be at most ${max}")
+    }
+}
+
+pub fn rule_finite<T: IsFinite>(value: T, mut ctx: ValidationContext) {
+    ctx.check(IsFinite.is_finite_value(value), "invalid_number", "must be a finite number")
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_valid_email(value: str) -> bool {
+    let at_pos = match try value.find("@") {
+        .Ok(pos) => pos,
+        .Err(_) => return false,
+    }
+    let local = value[0..at_pos]
+    let domain = value[(at_pos + 1)..value.len()]
+    if domain.contains("@") {
+        return false
+    }
+    let local_len = local.len()
+    if local_len == 0u64 || local.byte(0u64) == 46u8 || local.contains("..") {
+        return false
+    }
+    let last_local = local.byte(local_len - 1u64)
+    if !(is_ascii_alnum(last_local) || last_local == 95u8 || last_local == 43u8 || last_local == 45u8) {
+        return false
+    }
+    for i in 0..local_len {
+        let b = local.byte(i)
+        if !(is_ascii_alnum(b) || b == 95u8 || b == 39u8 || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+
+    let labels = domain.clone().split(".")
+    let count = labels.len()
+    if count < 2u64 {
+        return false
+    }
+    for i in 0..(count - 1u64) {
+        let label = labels[i]
+        let len = label.len()
+        if len == 0u64 || !is_ascii_alnum(label.byte(0u64)) {
+            return false
+        }
+        for j in 0..len {
+            let b = label.byte(j)
+            if !(is_ascii_alnum(b) || b == 45u8) {
+                return false
+            }
+        }
+    }
+    let tld = labels[count - 1u64]
+    let tld_len = tld.len()
+    if tld_len < 2u64 {
+        return false
+    }
+    for j in 0..tld_len {
+        if !is_ascii_alpha(tld.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn rule_email(value: str, mut ctx: ValidationContext) {
+    ctx.check(is_valid_email(value), "invalid_email", "must be a valid email address")
+}
+
+pub fn rule_uuid(value: str, mut ctx: ValidationContext) {
+    let ok = (try std.Uuid.parse(value)) is .Ok(_)
+    ctx.check(ok, "invalid_uuid", "must be a valid UUID")
+}
+
+pub fn rule_uuidv7(value: str, mut ctx: ValidationContext) {
+    let ok = (try UuidV7.parse(value)) is .Ok(_)
+    ctx.check(ok, "invalid_uuidv7", "must be a valid UUIDv7")
+}
+
+pub fn rule_pattern(value: str, pattern: str, code: str, message: str, mut ctx: ValidationContext) {
+    match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+        .Ok(matcher) => {
+            ctx.check(matcher.is_match_bytes_at(std.bytes.of_str(value), 0u64), code, message)
+        },
+        .Err(err) => {
+            ctx.error("invalid_pattern", "invalid regex pattern: ${err.why}")
+        },
+    }
+}

@@ -6,10 +6,32 @@ priv enum WriteKind { Insert, Patch, Delete, Merge }
 @derive(Copy, Eq, Show)
 pub enum MutationAction { Inserted, Updated, Deleted }
 
+impl Schema for MutationAction {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.named("MutationAction", .Enum { values: ["Inserted", "Updated", "Deleted"] }, .None)
+    }
+}
+
 @derive(Eq, Show)
 pub struct MutationResult {
     pub action: MutationAction,
     pub row: std.json.Value,
+}
+
+impl Schema for MutationResult {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.named(
+            "MutationResult",
+            SchemaExpr.obj(
+                [
+                    SchemaField.new("action", Schema.schema<MutationAction>(), false),
+                    SchemaField.new("row", Schema.schema<std.json.Value>(), false),
+                ],
+                .None,
+            ),
+            .None,
+        )
+    }
 }
 
 /// One step per input. An unversioned merge tries its guarded update first.

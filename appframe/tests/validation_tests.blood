@@ -1,0 +1,597 @@
+namespace appframe
+
+priv struct TestPositive {
+    pub value: i64,
+}
+
+impl Validate for TestPositive {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        rule_min_value(x.value, 1i64, mut ctx)
+    }
+}
+
+priv struct TestNonEmpty {
+    pub text: str,
+}
+
+impl Validate for TestNonEmpty {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        rule_trimmed_non_empty(x.text, mut ctx)
+    }
+}
+
+test "ValidationError and ValidationErrors JSON and Schema" {
+    let root_err = ValidationError.new("bad_input", "invalid payload")
+    assert root_err.field.is_none()
+    let root_json = std.json.encode(root_err)
+    assert root_json == "{\"code\":\"bad_input\",\"message\":\"invalid payload\"}"
+    assert std.json.decode<ValidationError>(root_json)? == root_err
+
+    let field_err = ValidationError.for_field("email", "invalid_email", "must be a valid email address")
+    assert field_err.field == .Some("email")
+    let field_json = std.json.encode(field_err)
+    assert field_json == "{\"field\":\"email\",\"code\":\"invalid_email\",\"message\":\"must be a valid email address\"}"
+    assert std.json.decode<ValidationError>(field_json)? == field_err
+
+    let errs = ValidationErrors.new()
+    assert errs.is_empty()
+    assert errs.len() == 0u64
+    errs.push(root_err.clone())
+    errs.extend([field_err.clone()])
+    assert !errs.is_empty()
+    assert errs.len() == 2u64
+
+    let errs_json = std.json.encode(errs)
+    assert errs_json == "[${root_json},${field_json}]"
+    assert std.json.decode<ValidationErrors>(errs_json)? == errs
+
+    assert ValidationErrors.new().into_result() is .Ok(())
+    assert errs.clone().into_result() is .Err(_)
+    assert std.Default.default<ValidationErrors>().is_empty()
+
+    assert Schema.schema<ValidationError>().describe() == "named(\"ValidationError\")"
+    match Schema.schema<ValidationError>() {
+        .Named { name, definition, .. } => {
+            assert name == "ValidationError"
+            assert definition.view().describe() == "object({field: exactOptional(string), code: string, message: string})"
+        },
+        _ => { assert false },
+    }
+    assert Schema.schema<ValidationErrors>().describe() == "array(named(\"ValidationError\"))"
+}
+
+test "ValidationContext nested paths and finish" {
+    let ctx = ValidationContext.new()
+    assert ctx.is_empty()
+    assert ctx.format_path().is_none()
+
+    ctx.error("root_err", "at root")
+    ctx.with_field("address", { mut c =>
+        c.with_field("city", { mut c2 =>
+            assert c2.format_path() == .Some("address.city")
+            c2.error("required", "city required")
+        })
+    })
+    ctx.with_field("items", { mut c =>
+        c.with_index(0u64, { mut c2 =>
+            c2.error_at("name", "required", "name required")
+        })
+        c.with_index(1u64, { mut c2 =>
+            assert c2.format_path() == .Some("items[1]")
+            c2.check(true, "unused", "ok")
+            c2.check(false, "invalid", "bad item")
+        })
+    })
+
+    let .Err(errs) = ctx.finish() else { assert false; return }
+    assert errs.len() == 4u64
+    assert errs.errors[0].field.is_none()
+    assert errs.errors[0].code == "root_err"
+    assert errs.errors[1].field == .Some("address.city")
+    assert errs.errors[1].code == "required"
+    assert errs.errors[2].field == .Some("items[0].name")
+    assert errs.errors[2].code == "required"
+    assert errs.errors[3].field == .Some("items[1]")
+    assert errs.errors[3].code == "invalid"
+}
+
+test "Validate impls for Option, Vec, FieldPatch, and Map" {
+    let opt_none: Option<TestPositive> = .None
+    assert validate(opt_none) is .Ok(())
+    assert validate(Option.Some(TestPositive { value: 5i64 })) is .Ok(())
+    let .Err(opt_err) = validate(Option.Some(TestPositive { value: 0i64 })) else { assert false; return }
+    assert opt_err.len() == 1u64
+    assert opt_err.errors[0].field.is_none()
+    assert opt_err.errors[0].code == "min"
+
+    let items: Vec<TestNonEmpty> = [
+        TestNonEmpty { text: "ok" },
+        TestNonEmpty { text: "   " },
+        TestNonEmpty { text: "" },
+    ]
+    let .Err(vec_err) = validate(items) else { assert false; return }
+    assert vec_err.len() == 2u64
+    assert vec_err.errors[0].field == .Some("[1]")
+    assert vec_err.errors[1].field == .Some("[2]")
+
+    let unchanged: std.FieldPatch<TestPositive> = .Unchanged
+    let cleared: std.FieldPatch<TestPositive> = .Clear
+    let valid_set: std.FieldPatch<TestPositive> = .Set { value: TestPositive { value: 1i64 } }
+    let bad_set: std.FieldPatch<TestPositive> = .Set { value: TestPositive { value: -2i64 } }
+    assert validate(unchanged) is .Ok(())
+    assert validate(cleared) is .Ok(())
+    assert validate(valid_set) is .Ok(())
+    assert validate(bad_set) is .Err(_)
+    assert (try validate_or_fail(bad_set)) is .Err(_)
+
+    let m: Map<str, TestPositive> = Map.new()
+    m.insert("good", TestPositive { value: 2i64 })
+    m.insert("bad", TestPositive { value: 0i64 })
+    let .Err(map_err) = validate(m) else { assert false; return }
+    assert map_err.len() == 1u64
+    assert map_err.errors[0].field == .Some("bad")
+    assert map_err.errors[0].code == "min"
+}
+
+test "built-in string and collection length rules" {
+    let ctx = ValidationContext.new()
+    rule_non_empty("a", mut ctx)
+    rule_non_empty("", mut ctx)
+    rule_trimmed_non_empty("  hi  ", mut ctx)
+    rule_trimmed_non_empty("   \t\n ", mut ctx)
+
+    // Unicode scalar count: "éé" is 4 UTF-8 bytes but 2 Unicode scalars.
+    rule_min_length("éé", 2u64, mut ctx)
+    rule_min_length("éé", 3u64, mut ctx)
+    rule_max_length("éé", 2u64, mut ctx)
+    rule_max_length("éé", 1u64, mut ctx)
+
+    let v: Vec<i64> = [1i64, 2i64]
+    rule_min_length(v, 3u64, mut ctx)
+    rule_max_length(v, 1u64, mut ctx)
+
+    let m: Map<str, i64> = Map.new()
+    m.insert("a", 1i64)
+    rule_min_length(m, 2u64, mut ctx)
+    rule_max_length(m, 0u64, mut ctx)
+
+    let s: Set<str> = Set.new()
+    let _ = s.insert("a")
+    rule_min_length(s, 2u64, mut ctx)
+    rule_max_length(s, 0u64, mut ctx)
+
+    let errs = ctx.into_errors()
+    assert errs.len() == 10u64
+    assert errs.errors[0].code == "required"
+    assert errs.errors[0].message == "must not be empty"
+    assert errs.errors[1].code == "required"
+    assert errs.errors[1].message == "must not be blank"
+    assert errs.errors[2].code == "min_length"
+    assert errs.errors[2].message == "must be at least 3 characters"
+    assert errs.errors[3].code == "max_length"
+    assert errs.errors[3].message == "must be at most 1 characters"
+    assert errs.errors[4].message == "must be at least 3 items"
+    assert errs.errors[5].message == "must be at most 1 items"
+    assert errs.errors[6].message == "must be at least 2 items"
+    assert errs.errors[7].message == "must be at most 0 items"
+    assert errs.errors[8].message == "must be at least 2 items"
+    assert errs.errors[9].message == "must be at most 0 items"
+}
+
+test "built-in numeric, email, uuid, uuidv7, and pattern rules" {
+    let ctx = ValidationContext.new()
+    rule_min_value(5i64, 5i64, mut ctx)
+    rule_min_value(4i64, 5i64, mut ctx)
+    rule_max_value(5i64, 5i64, mut ctx)
+    rule_max_value(6i64, 5i64, mut ctx)
+
+    // NaN fails min/max and finite; Inf fails finite.
+    rule_min_value(std.f64.NAN, 0.0f64, mut ctx)
+    rule_max_value(std.f64.NAN, 10.0f64, mut ctx)
+    rule_finite(1.5f64, mut ctx)
+    rule_finite(std.f64.NAN, mut ctx)
+    rule_finite(std.f64.INFINITY, mut ctx)
+    rule_finite(std.f64.NEG_INFINITY, mut ctx)
+    rule_finite(1.5f32, mut ctx)
+    rule_finite(std.f32.NAN, mut ctx)
+    rule_finite(std.f32.INFINITY, mut ctx)
+    rule_finite(std.f32.NEG_INFINITY, mut ctx)
+
+    // Valid emails
+    rule_email("user@example.com", mut ctx)
+    rule_email("first.last+tag_1@sub-domain.example.co", mut ctx)
+    // Invalid emails
+    rule_email("", mut ctx)
+    rule_email("missing-at.example.com", mut ctx)
+    rule_email("a@b@c.com", mut ctx)
+    rule_email(".leading@example.com", mut ctx)
+    rule_email("double..dot@example.com", mut ctx)
+    rule_email("trailing.@example.com", mut ctx)
+    rule_email("user@-bad.com", mut ctx)
+    rule_email("user@nodot", mut ctx)
+    rule_email("user@example.c", mut ctx)
+    rule_email("user@example.c1", mut ctx)
+
+    // UUID / UUIDv7
+    let v4 = "550e8400-e29b-41d4-a716-446655440000"
+    let v7 = "018f2b74-7f1e-7c3d-8a1b-2c3d4e5f6071"
+    rule_uuid(v4, mut ctx)
+    rule_uuid(v7, mut ctx)
+    rule_uuid("not-a-uuid", mut ctx)
+    rule_uuidv7(v7, mut ctx)
+    rule_uuidv7(v4, mut ctx)
+    rule_uuidv7("018f2b74-7f1e-7c3d-0a1b-2c3d4e5f6071", mut ctx)
+
+    // Regex pattern
+    rule_pattern("abc-123", "^[a-z]+-[0-9]+$", "bad_slug", "must match slug format", mut ctx)
+    rule_pattern("ABC!", "^[a-z]+-[0-9]+$", "bad_slug", "must match slug format", mut ctx)
+    rule_pattern("anything", "[unclosed", "bad_slug", "unused", mut ctx)
+
+    let errs = ctx.into_errors()
+    // 2 (int min/max) + 2 (NaN min/max) + 3 (f64 finite) + 3 (f32 finite)
+    // + 10 (email) + 1 (uuid) + 2 (uuidv7) + 2 (pattern + invalid_pattern) = 25
+    assert errs.len() == 25u64
+    assert errs.errors[0].code == "min"
+    assert errs.errors[1].code == "max"
+    assert errs.errors[2].code == "min"
+    assert errs.errors[3].code == "max"
+    assert errs.errors[4].code == "invalid_number"
+    assert errs.errors[9].code == "invalid_number"
+    assert errs.errors[10].code == "invalid_email"
+    assert errs.errors[19].code == "invalid_email"
+    assert errs.errors[20].code == "invalid_uuid"
+    assert errs.errors[21].code == "invalid_uuidv7"
+    assert errs.errors[22].code == "invalid_uuidv7"
+    assert errs.errors[23].code == "bad_slug"
+    assert errs.errors[23].message == "must match slug format"
+    assert errs.errors[24].code == "invalid_pattern"
+}
+
+@derive(appframe.Validate)
+priv struct TestInlineUser {
+    @appframe.Validate(non_empty: true)
+    pub code: str,
+    @appframe.Validate(trimmed_non_empty: true, min_len: 2, max_len: 10)
+    pub display_name: str,
+    @appframe.Validate(email: true)
+    pub email: str,
+    @appframe.Validate(uuid: true)
+    pub id: str,
+    @appframe.Validate(uuidv7: true)
+    pub trace_id: str,
+    @appframe.Validate(min: "18", max: "120")
+    pub age: i64,
+    @appframe.Validate(finite: true, min: "0.5", max: "99.5")
+    pub score: f64,
+    @appframe.Validate(pattern: "^[a-z]+-[0-9]+$", pattern_code: "bad_slug", pattern_message: "invalid slug")
+    pub slug: str,
+    @appframe.Validate(skip: true)
+    pub ignored: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestOptionalAndPatch {
+    @appframe.Validate(email: true)
+    pub email: Option<str> = .None,
+    @appframe.Validate(min: "1", max: "10")
+    pub count: Option<i32> = .None,
+    @appframe.Validate(trimmed_non_empty: true, min_len: 3)
+    pub name: std.FieldPatch<str> = .Unchanged,
+    @appframe.Validate(finite: true, min: "0.0")
+    pub weight: std.FieldPatch<f64> = .Unchanged,
+}
+
+@derive(appframe.Validate)
+@appframe.Validate(rename_all: "camelCase")
+priv struct TestRenamed {
+    @appframe.Validate(non_empty: true)
+    pub first_name: str,
+    @appframe.Validate(non_empty: true, rename: "custom_last")
+    pub last_name: str,
+}
+
+@derive(appframe.Validate)
+@appframe.Validate(rename_all: "kebab-case")
+priv struct TestKebab {
+    @appframe.Validate(non_empty: true)
+    pub postal_code: str,
+}
+
+@derive(appframe.Validate)
+@appframe.Validate(rename_all: "SCREAMING_SNAKE_CASE")
+priv struct TestScreaming {
+    @appframe.Validate(non_empty: true)
+    pub api_key: str,
+}
+
+@derive(appframe.Validate)
+@appframe.Validate(rename_all: "PascalCase")
+priv struct TestPascal {
+    @appframe.Validate(non_empty: true)
+    pub user_id: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestAddress {
+    @appframe.Validate(trimmed_non_empty: true)
+    pub city: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestLineItem {
+    @appframe.Validate(trimmed_non_empty: true)
+    pub sku: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestValOrder {
+    @appframe.Validate(dive: true)
+    pub address: TestAddress,
+    @appframe.Validate(dive: true, min_len: 1)
+    pub items: Vec<TestLineItem>,
+}
+
+@derive(appframe.ValidateFields)
+priv struct TestContactFields {
+    @appframe.Validate(email: true)
+    pub email: str,
+    @appframe.Validate(trimmed_non_empty: true)
+    pub phone: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestCustomer {
+    @appframe.Validate(trimmed_non_empty: true)
+    pub name: str,
+    @appframe.Validate(flatten: true)
+    pub contact: TestContactFields,
+}
+
+@derive(appframe.ValidateFields)
+priv struct TestDateRange {
+    @appframe.Validate(min: "1")
+    pub start_day: i64,
+    @appframe.Validate(min: "1")
+    pub end_day: i64,
+}
+
+impl Validate for TestDateRange {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        ValidateFields.validate_fields(x, mut ctx)
+        if x.end_day < x.start_day {
+            ctx.error("invalid_range", "end_day must be >= start_day")
+        }
+    }
+}
+
+@derive(appframe.Validate)
+priv struct TestUnit {}
+
+@derive(appframe.Validate)
+priv struct TestEmailNewtype {
+    @appframe.Validate(email: true)
+    pub value: str,
+}
+
+@derive(appframe.Validate)
+priv struct TestPair {
+    @appframe.Validate(min: "1")
+    pub first: i64,
+    @appframe.Validate(non_empty: true)
+    pub second: str,
+}
+
+@derive(appframe.Validate)
+@appframe.Validate(rename_all: "camelCase")
+priv enum TestContactMethod {
+    None,
+    Email {
+        @appframe.Validate(email: true)
+        address: str,
+    },
+    WrappedEmail(TestEmailNewtype),
+    Address {
+        @appframe.Validate(trimmed_non_empty: true)
+        street_line: str,
+    },
+    @appframe.Validate(rename_all: "kebab-case")
+    Phone {
+        @appframe.Validate(trimmed_non_empty: true)
+        country_code: str,
+    },
+}
+
+test "derive(Validate) inline rules and skip" {
+    let valid = TestInlineUser {
+        code: "A1",
+        display_name: "Alice",
+        email: "alice@example.com",
+        id: "550e8400-e29b-41d4-a716-446655440000",
+        trace_id: "018f2b74-7f1e-7c3d-8a1b-2c3d4e5f6071",
+        age: 30i64,
+        score: 50.0f64,
+        slug: "hello-42",
+        ignored: "",
+    }
+    assert validate(valid) is .Ok(())
+
+    let invalid = TestInlineUser {
+        code: "",
+        display_name: " ",
+        email: "not-email",
+        id: "bad",
+        trace_id: "550e8400-e29b-41d4-a716-446655440000",
+        age: 10i64,
+        score: std.f64.NAN,
+        slug: "BAD!",
+        ignored: "",
+    }
+    let .Err(errs) = validate(invalid) else { assert false; return }
+    assert errs.errors[0].field == .Some("code")
+    assert errs.errors[0].code == "required"
+    assert errs.errors[1].field == .Some("display_name")
+    assert errs.errors[1].code == "required"
+    assert errs.errors[2].field == .Some("display_name")
+    assert errs.errors[2].code == "min_length"
+    assert errs.errors[3].field == .Some("email")
+    assert errs.errors[3].code == "invalid_email"
+    assert errs.errors[4].field == .Some("id")
+    assert errs.errors[4].code == "invalid_uuid"
+    assert errs.errors[5].field == .Some("trace_id")
+    assert errs.errors[5].code == "invalid_uuidv7"
+    assert errs.errors[6].field == .Some("age")
+    assert errs.errors[6].code == "min"
+    assert errs.errors[7].field == .Some("score")
+    assert errs.errors[7].code == "invalid_number"
+    assert errs.errors[8].field == .Some("score")
+    assert errs.errors[8].code == "min"
+    assert errs.errors[9].field == .Some("score")
+    assert errs.errors[9].code == "max"
+    assert errs.errors[10].field == .Some("slug")
+    assert errs.errors[10].code == "bad_slug"
+    assert errs.errors[10].message == "invalid slug"
+    assert errs.len() == 11u64
+}
+
+test "derive(Validate) unwraps Option and FieldPatch" {
+    let empty = TestOptionalAndPatch {
+        email: .None,
+        count: .None,
+        name: .Unchanged,
+        weight: .Clear,
+    }
+    assert validate(empty) is .Ok(())
+
+    let valid = TestOptionalAndPatch {
+        email: .Some("ok@example.com"),
+        count: .Some(5i32),
+        name: .Set { value: "Bob" },
+        weight: .Set { value: 1.5f64 },
+    }
+    assert validate(valid) is .Ok(())
+
+    let invalid = TestOptionalAndPatch {
+        email: .Some("bad"),
+        count: .Some(11i32),
+        name: .Set { value: " a " },
+        weight: .Set { value: std.f64.INFINITY },
+    }
+    let .Err(errs) = validate(invalid) else { assert false; return }
+    assert errs.len() == 3u64
+    assert errs.errors[0].field == .Some("email")
+    assert errs.errors[0].code == "invalid_email"
+    assert errs.errors[1].field == .Some("count")
+    assert errs.errors[1].code == "max"
+    assert errs.errors[2].field == .Some("weight")
+    assert errs.errors[2].code == "invalid_number"
+
+    let short_name = TestOptionalAndPatch {
+        name: .Set { value: "  " },
+    }
+    let .Err(errs2) = validate(short_name) else { assert false; return }
+    assert errs2.len() == 2u64
+    assert errs2.errors[0].field == .Some("name")
+    assert errs2.errors[0].code == "required"
+    assert errs2.errors[1].code == "min_length"
+}
+
+test "derive(Validate) rename and rename_all" {
+    let .Err(errs) = validate(TestRenamed { first_name: "", last_name: "" }) else { assert false; return }
+    assert errs.len() == 2u64
+    assert errs.errors[0].field == .Some("firstName")
+    assert errs.errors[1].field == .Some("custom_last")
+
+    let .Err(k) = validate(TestKebab { postal_code: "" }) else { assert false; return }
+    assert k.errors[0].field == .Some("postal-code")
+
+    let .Err(sc) = validate(TestScreaming { api_key: "" }) else { assert false; return }
+    assert sc.errors[0].field == .Some("API_KEY")
+
+    let .Err(pa) = validate(TestPascal { user_id: "" }) else { assert false; return }
+    assert pa.errors[0].field == .Some("UserId")
+}
+
+test "derive(Validate) dive into nested struct and Vec" {
+    let order = TestValOrder {
+        address: TestAddress { city: "  " },
+        items: [
+            TestLineItem { sku: "OK-1" },
+            TestLineItem { sku: "" },
+        ],
+    }
+    let .Err(errs) = validate(order) else { assert false; return }
+    assert errs.len() == 2u64
+    assert errs.errors[0].field == .Some("address.city")
+    assert errs.errors[0].code == "required"
+    assert errs.errors[1].field == .Some("items[1].sku")
+    assert errs.errors[1].code == "required"
+
+    let empty_order = TestValOrder {
+        address: TestAddress { city: "Helsinki" },
+        items: [],
+    }
+    let .Err(errs2) = validate(empty_order) else { assert false; return }
+    assert errs2.len() == 1u64
+    assert errs2.errors[0].field == .Some("items")
+    assert errs2.errors[0].code == "min_length"
+}
+
+test "derive(ValidateFields) flatten and manual cross-field check" {
+    let bad = TestCustomer {
+        name: " ",
+        contact: TestContactFields { email: "nope", phone: "" },
+    }
+    let .Err(errs) = validate(bad) else { assert false; return }
+    assert errs.len() == 3u64
+    assert errs.errors[0].field == .Some("name")
+    assert errs.errors[1].field == .Some("email")
+    assert errs.errors[2].field == .Some("phone")
+
+    let bad_range = TestDateRange { start_day: 10i64, end_day: 5i64 }
+    let .Err(rerrs) = validate(bad_range) else { assert false; return }
+    assert rerrs.len() == 1u64
+    assert rerrs.errors[0].field.is_none()
+    assert rerrs.errors[0].code == "invalid_range"
+
+    let bad_range2 = TestDateRange { start_day: 0i64, end_day: -1i64 }
+    let .Err(rerrs2) = validate(bad_range2) else { assert false; return }
+    assert rerrs2.len() == 3u64
+    assert rerrs2.errors[0].field == .Some("start_day")
+    assert rerrs2.errors[1].field == .Some("end_day")
+    assert rerrs2.errors[2].field.is_none()
+}
+
+test "derive(Validate) unit, newtype, tuple structs and enums" {
+    assert validate(TestUnit {}) is .Ok(())
+
+    assert validate(TestEmailNewtype { value: "ok@example.com" }) is .Ok(())
+    let .Err(ne) = validate(TestEmailNewtype { value: "bad" }) else { assert false; return }
+    assert ne.len() == 1u64
+    assert ne.errors[0].field == .Some("value")
+    assert ne.errors[0].code == "invalid_email"
+
+    let .Err(pe) = validate(TestPair { first: 0i64, second: "" }) else { assert false; return }
+    assert pe.len() == 2u64
+    assert pe.errors[0].field == .Some("first")
+    assert pe.errors[0].code == "min"
+    assert pe.errors[1].field == .Some("second")
+    assert pe.errors[1].code == "required"
+
+    assert validate(TestContactMethod.None) is .Ok(())
+    let .Err(ee) = validate(TestContactMethod.Email { address: "nope" }) else { assert false; return }
+    assert ee.len() == 1u64
+    assert ee.errors[0].field == .Some("address")
+    assert ee.errors[0].code == "invalid_email"
+
+    assert validate(TestContactMethod.WrappedEmail(TestEmailNewtype { value: "ok@example.com" })) is .Ok(())
+
+    let .Err(ae) = validate(TestContactMethod.Address { street_line: "  " }) else { assert false; return }
+    assert ae.len() == 1u64
+    assert ae.errors[0].field == .Some("streetLine")
+    assert ae.errors[0].code == "required"
+
+    let .Err(phe) = validate(TestContactMethod.Phone { country_code: "" }) else { assert false; return }
+    assert phe.len() == 1u64
+    assert phe.errors[0].field == .Some("country-code")
+    assert phe.errors[0].code == "required"
+}

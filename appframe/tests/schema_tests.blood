@@ -1,0 +1,575 @@
+namespace appframe
+
+test "SchemaExpr constructors, unwrap_nominal, brand_primitive, branded, describe" {
+    let user_id = SchemaExpr.brand_primitive("UserId", .Uuid)
+    assert user_id.describe() == "named(\"UserId\")"
+    assert user_id.unwrap_nominal() == SchemaExpr.Uuid
+    assert user_id.uses_brand()
+    assert user_id.is_named_ref()
+
+    let opt_id = SchemaExpr.brand_primitive("OptId", SchemaExpr.exact_optional(SchemaExpr.named("Raw", .String, .None)))
+    match opt_id {
+        .Named { name, definition, .. } => {
+            assert name == "OptId"
+            assert definition.view().describe() == "exactOptional(brand(string, \"OptId\"))"
+        },
+        _ => { assert false },
+    }
+
+    let null_id = SchemaExpr.brand_primitive("NullId", SchemaExpr.nullable(.Int))
+    match null_id {
+        .Named { name, definition, .. } => {
+            assert name == "NullId"
+            assert definition.view().describe() == "nullable(brand(int, \"NullId\"))"
+        },
+        _ => { assert false },
+    }
+
+    let branded_email = SchemaExpr.branded(SchemaExpr.named("Inner", .Email, .None), "WorkEmail", .Some("Company email"))
+    assert branded_email.unwrap_nominal() == SchemaExpr.Email
+    match branded_email {
+        .Named { name, description, .. } => {
+            assert name == "WorkEmail"
+            assert description == .Some("Company email")
+        },
+        _ => { assert false },
+    }
+
+    let obj = SchemaExpr.obj(
+        [
+            SchemaField.new("id", .UuidV7, false),
+            SchemaField.new("tag", SchemaExpr.optional(.String), true),
+        ],
+        .Some(.Unknown),
+    )
+    assert obj.describe() == "object({id: uuidv7, tag?: optional(string), ...unknown})"
+    assert !obj.is_all_optional_object()
+
+    let patch_obj = SchemaExpr.obj(
+        [SchemaField.new("name", SchemaExpr.exact_optional(SchemaExpr.nullable(.String)), false)],
+        .None,
+    )
+    assert patch_obj.is_all_optional_object()
+
+    assert SchemaExpr.min(.Int, 0).describe() == "min(int, 0)"
+    assert SchemaExpr.max(.Int, 100).describe() == "max(int, 100)"
+    assert SchemaExpr.regex(.String, "^[a-z]+$", "i").describe() == "regex(string, \"^[a-z]+$\", \"i\")"
+    assert SchemaExpr.array(.Boolean).describe() == "array(boolean)"
+    assert SchemaExpr.BigIntString { min: .Some(-10), max: .None }.describe() == "bigIntString(Some(-10), None)"
+    assert SchemaExpr.IsoDatetime { offset: true }.describe() == "isoDatetime(offset)"
+    assert SchemaExpr.IsoDatetime { offset: false }.describe() == "isoDatetime"
+    assert SchemaExpr.recursive_ref("Node").describe() == "recursiveRef(\"Node\")"
+    assert SchemaExpr.recursive_ref("Node").contains_direct_recursive_ref()
+    assert !SchemaExpr.named("Wrap", SchemaExpr.recursive_ref("Node"), .None).contains_direct_recursive_ref()
+}
+
+test "Schema impls for primitives and containers" {
+    assert Schema.schema<str>() == SchemaExpr.String
+    assert Schema.schema<bool>() == SchemaExpr.Boolean
+    assert Schema.schema<f32>() == SchemaExpr.Number
+    assert Schema.schema<f64>() == SchemaExpr.Number
+    assert Schema.schema<i8>() == SchemaExpr.Int
+    assert Schema.schema<i16>() == SchemaExpr.Int
+    assert Schema.schema<i32>() == SchemaExpr.Int
+    assert Schema.schema<i64>() == SchemaExpr.Int
+    assert Schema.schema<u8>() == SchemaExpr.min(.Int, 0)
+    assert Schema.schema<u16>() == SchemaExpr.min(.Int, 0)
+    assert Schema.schema<u32>() == SchemaExpr.min(.Int, 0)
+    assert Schema.schema<u64>() == SchemaExpr.min(.Int, 0)
+    assert Schema.schema<()>() == SchemaExpr.Null
+    assert Schema.schema<std.json.Value>() == SchemaExpr.Unknown
+    assert Schema.schema<std.Uuid>() == SchemaExpr.Uuid
+    assert Schema.schema<UuidV7>() == SchemaExpr.UuidV7
+    assert Schema.schema<Option<str>>() == SchemaExpr.nullable(.String)
+    assert Schema.schema<Vec<i64>>() == SchemaExpr.array(.Int)
+    assert Schema.schema<Map<str, bool>>().describe() == "record(string, boolean)"
+    assert Schema.schema<std.FieldPatch<i32>>() == SchemaExpr.exact_optional(SchemaExpr.nullable(.Int))
+    assert Schema.schema<Selected<str>>() == SchemaExpr.exact_optional(.String)
+}
+
+test "SchemaRegistry post-order deduplication, conflicts, and RecursiveRef validation" {
+    let address = SchemaExpr.named(
+        "Address",
+        SchemaExpr.obj([SchemaField.new("city", .String, false)], .None),
+        .None,
+    )
+    let user = SchemaExpr.named(
+        "User",
+        SchemaExpr.obj([SchemaField.new("addr", address.clone(), false)], .None),
+        .None,
+    )
+
+    let reg = SchemaRegistry.empty()
+    assert reg.is_empty()
+    reg.register(user)?
+    assert reg.len() == 2u64
+    assert reg.names() == ["Address", "User"]
+    assert reg.find("Address") is .Some(_)
+    assert reg.find("Missing") is .None
+
+    // Re-registering identical definition with a description enriches it without duplicating.
+    let address_with_desc = SchemaExpr.named(
+        "Address",
+        SchemaExpr.obj([SchemaField.new("city", .String, false)], .None),
+        .Some("Postal address"),
+    )
+    reg.register_all([address_with_desc, user])?
+    assert reg.len() == 2u64
+    let .Some(found_addr) = reg.find("Address") else { assert false; return }
+    assert found_addr.description == .Some("Postal address")
+
+    // Conflicting definition raises NameConflict.
+    let bad_address = SchemaExpr.named("Address", .String, .None)
+    assert (try reg.register(bad_address)) is .Err(.NameConflict { name: "Address", .. })
+
+    // Valid RecursiveRef passes validate_refs.
+    let node_reg = SchemaRegistry.empty()
+    let tree_node = SchemaExpr.named(
+        "TreeNode",
+        SchemaExpr.obj(
+            [SchemaField.new("children", SchemaExpr.array(SchemaExpr.recursive_ref("TreeNode")), false)],
+            .None,
+        ),
+        .None,
+    )
+    node_reg.register(tree_node)?
+    node_reg.validate_refs()?
+
+    // Unresolved RecursiveRef fails validate_refs.
+    let broken_reg = SchemaRegistry.empty()
+    let broken = SchemaExpr.named("Broken", SchemaExpr.recursive_ref("DoesNotExist"), .None)
+    broken_reg.register(broken)?
+    assert (try broken_reg.validate_refs()) is .Err(.UnresolvedRef {
+        name: "DoesNotExist",
+        referenced_by: "Broken",
+    })
+}
+
+test "FilterOperator roundtrip, nullary checks, JSON codec, and QueryRouteSpec" {
+    let all = FilterOperator.all()
+    assert all.len() == 26u64
+    assert FilterOperator.names().len() == 26u64
+
+    for op in all {
+        let name = op.as_str()
+        assert FilterOperator.from_name(name) == .Some(op)
+        assert is_valid_query_op(name)
+        let encoded = std.json.encode(op)
+        assert encoded == "\"${name}\""
+        assert std.json.decode<FilterOperator>(encoded)? == op
+        let expected_nullary = op is .IsNull | .IsNotNull
+        assert op.is_nullary() == expected_nullary
+    }
+
+    assert FilterOperator.from_name("bogus").is_none()
+    assert !is_valid_query_op("bogus")
+    assert (try std.json.decode<FilterOperator>("\"bogus\"")) is .Err(_)
+
+    let spec = QueryRouteSpec {
+        root_entity: "Todo",
+        entities: [
+            QueryEntitySpec {
+                entity_name: "Todo",
+                table: "todos",
+                fields: [
+                    QueryFieldSpec {
+                        name: "title",
+                        value_type: "string",
+                        nullable: false,
+                        orderable: true,
+                        allowed_ops: [.Eq, .ILike, .StartsWith],
+                        scalar_schema: Schema.schema<str>(),
+                    },
+                    QueryFieldSpec {
+                        name: "tags",
+                        value_type: "string[]",
+                        nullable: false,
+                        orderable: false,
+                        allowed_ops: [.Contains, .Overlaps],
+                        scalar_schema: Schema.schema<Vec<str>>(),
+                        elem_schema: .Some(Schema.schema<str>()),
+                    },
+                ],
+                relations: [
+                    QueryRelationSpec {
+                        name: "owner",
+                        target_entity: "User",
+                        cardinality: .OptionalOne,
+                    },
+                ],
+            },
+        ],
+    }
+    assert spec.root_entity == "Todo"
+    assert spec.entities.len() == 1u64
+    assert spec.entities[0].fields.len() == 2u64
+    assert spec.entities[0].fields[0].elem_schema.is_none()
+    assert spec.entities[0].fields[1].elem_schema == .Some(.String)
+    assert spec.entities[0].relations[0].cardinality == .OptionalOne
+}
+
+// ── `@derive(appframe.Schema)` test types ───────────────────────────────────────────────────
+
+@derive(Schema)
+@Schema(name: "BaseMeta")
+pub struct ScBaseMeta {
+    pub created_by: str,
+}
+
+@derive(Schema)
+@Schema(brand: true)
+pub struct ScBrandId { pub value: str }
+
+@derive(Schema)
+@Schema(transparent: true)
+pub struct ScTransparentEmail {
+    @Schema(email: true)
+    pub value: str,
+}
+
+@derive(Schema)
+@Schema(transparent: true, brand: true, description: "Branded transparent UUID")
+pub struct ScTransparentBrandId {
+    @Schema(uuidv7: true)
+    pub value: str,
+}
+
+@derive(Schema)
+@Schema(brand: true, description: "Branded composite key")
+pub struct ScBrandComposite {
+    pub tenant: str,
+    pub key: i64,
+}
+
+@derive(Schema)
+@Schema(inline: true)
+pub struct ScInlinePair {
+    pub left: i32,
+    pub right: bool,
+}
+
+@derive(Schema)
+pub struct ScUnitStruct {}
+
+@derive(Schema)
+@Schema(name: "Account", rename_all: "camelCase", description: "User account")
+pub struct ScAccount {
+    @Schema(flatten: true)
+    pub meta: ScBaseMeta,
+    @Schema(rename: "accountId", uuid: true)
+    pub id: str,
+    pub display_name: str,
+    @Schema(skip: true)
+    pub internal_secret: str,
+    @Schema(optional: true)
+    pub nickname: str,
+    @Schema(nullable: true)
+    pub badge: str,
+    @Schema(email: true)
+    pub opt_email: Option<str>,
+    @Schema(min_len: 2, max_len: 40)
+    pub patch_name: std.FieldPatch<str>,
+    @Schema(min: "-10", max: "100")
+    pub sel_score: Selected<i32>,
+    @Schema(pattern: "^[a-z]+$")
+    pub slug: str,
+}
+
+@derive(Schema)
+pub struct ScTreeNode {
+    pub label: str,
+    @Schema(recursive: true)
+    pub parent: Option<Box<ScTreeNode>>,
+    @Schema(recursive: true)
+    pub children: Vec<ScTreeNode>,
+}
+
+@derive(Schema)
+@Schema(rename_all: "snake_case")
+pub enum ScStatus {
+    PendingApproval,
+    @Schema(rename: "done")
+    Completed,
+    @Schema(skip: true)
+    InternalOnly,
+}
+
+@derive(Schema)
+@Schema(tag: "kind", rename_all: "snake_case")
+pub enum ScTaggedEvent {
+    Ping,
+    Created { item_id: i64, display_name: str },
+    Meta(ScBaseMeta),
+}
+
+@derive(Schema)
+@Schema(tag: "type", content: "payload", rename_all: "camelCase")
+pub enum ScAdjacentEvent {
+    Started,
+    Progress(i32),
+    Pair(i32, bool),
+    Done { ok_flag: bool },
+}
+
+@derive(Schema)
+@Schema(untagged: true)
+pub enum ScUntagged {
+    Empty,
+    Num(i64),
+    Text(str),
+    Pair(i32, bool),
+    Obj { flag: bool },
+}
+
+@derive(Schema)
+@Schema(rename_all: "snake_case")
+pub enum ScExternalEvent {
+    Heartbeat,
+    Value(str),
+    Moved { x_pos: i32, y_pos: i32 },
+}
+
+// ── `QueryGraph.route_spec` test models ─────────────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "spec_orgs",
+    relations: "projects: SpecProject | Many | id -> org_id",
+)
+pub struct SpecOrg {
+    @Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+    @Model(orderable: true, query_ops: "eq, ilike")
+    pub name: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "spec_users")
+pub struct SpecUser {
+    @Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+    @Model(query_ops: "eq, contains")
+    pub email: str,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "spec_items")
+pub struct SpecItem {
+    @Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+    @Model(query_ops: "eq")
+    pub project_id: i64,
+    @Model(pg_type: "text[]", sqlite_type: "text", query_ops: "contains, overlaps")
+    pub tags: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "spec_secrets")
+pub struct SpecSecret {
+    @Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "spec_projects",
+    relations: "org: SpecOrg | One | org_id -> id; owner: SpecUser | OptionalOne | owner_id -> id; items: SpecItem | Many | id -> project_id; secret: SpecSecret | One | secret_id -> id [includable = false]",
+)
+pub struct SpecProject {
+    @Model(primary_key: true, query_ops: "eq, any")
+    pub id: i64,
+    @Model(query_ops: "eq")
+    pub org_id: i64,
+    @Model(query_ops: "eq, is_null")
+    pub owner_id: Option<i64> = .None,
+    @Model(query_ops: "eq")
+    pub secret_id: i64,
+    @Model(orderable: true, query_ops: "eq, starts_with")
+    pub title: str,
+}
+
+test "derive Schema on structs: rename, flatten, optional, nullable, constraints" {
+    let acc = Schema.schema<ScAccount>()
+    match acc {
+        .Named { name, description, definition } => {
+            assert name == "Account"
+            assert description == .Some("User account")
+            match definition.view() {
+                .Object { fields, catchall } => {
+                    assert catchall.is_none()
+                    // internal_secret is skipped; created_by is flattened from ScBaseMeta.
+                    assert fields.len() == 9u64
+                    assert fields[0].name == "created_by"
+                    assert fields[0].schema == .String
+                    assert fields[1].name == "accountId"
+                    assert fields[1].schema == .Uuid
+                    assert fields[2].name == "displayName"
+                    assert fields[2].schema == .String
+                    assert fields[3].name == "nickname"
+                    assert fields[3].optional
+                    assert fields[4].name == "badge"
+                    assert fields[4].schema == SchemaExpr.nullable(.String)
+                    assert fields[5].name == "optEmail"
+                    assert fields[5].schema == SchemaExpr.nullable(.Email)
+                    assert fields[6].name == "patchName"
+                    assert fields[6].schema == SchemaExpr.exact_optional(
+                        SchemaExpr.nullable(SchemaExpr.max(SchemaExpr.min(.String, 2), 40)),
+                    )
+                    assert fields[7].name == "selScore"
+                    assert fields[7].schema == SchemaExpr.exact_optional(
+                        SchemaExpr.max(SchemaExpr.min(.Int, -10), 100),
+                    )
+                    assert fields[8].name == "slug"
+                    assert fields[8].schema == SchemaExpr.regex(.String, "^[a-z]+$", "")
+                },
+                _ => { assert false },
+            }
+        },
+        _ => { assert false },
+    }
+}
+
+test "derive Schema on brand, transparent, inline, and unit structs" {
+    let bid = Schema.schema<ScBrandId>()
+    assert bid.describe() == "named(\"ScBrandId\")"
+    assert bid.uses_brand()
+    assert bid.unwrap_nominal() == SchemaExpr.String
+
+    assert Schema.schema<ScTransparentEmail>() == SchemaExpr.Email
+
+    let tbid = Schema.schema<ScTransparentBrandId>()
+    match tbid {
+        .Named { name, description, definition } => {
+            assert name == "ScTransparentBrandId"
+            assert description == .Some("Branded transparent UUID")
+            assert definition.view().describe() == "brand(uuidv7, \"ScTransparentBrandId\")"
+        },
+        _ => { assert false },
+    }
+
+    let bcomp = Schema.schema<ScBrandComposite>()
+    assert bcomp.uses_brand()
+    match bcomp {
+        .Named { name, description, definition } => {
+            assert name == "ScBrandComposite"
+            assert description == .Some("Branded composite key")
+            assert definition.view().describe() == "brand(object({tenant: string, key: int}), \"ScBrandComposite\")"
+        },
+        _ => { assert false },
+    }
+
+    let inl = Schema.schema<ScInlinePair>()
+    assert inl.describe() == "object({left: int, right: boolean})"
+
+    let u = Schema.schema<ScUnitStruct>()
+    match u {
+        .Named { name, definition, .. } => {
+            assert name == "ScUnitStruct"
+            assert definition.view() == SchemaExpr.Null
+        },
+        _ => { assert false },
+    }
+}
+
+test "derive Schema recursive refs pass SchemaRegistry.validate_refs" {
+    let reg = SchemaRegistry.empty()
+    reg.register_type<ScTreeNode>()?
+    reg.validate_refs()?
+    assert reg.names() == ["ScTreeNode"]
+    let .Some(node_def) = reg.find("ScTreeNode") else { assert false; return }
+    assert node_def.definition.describe() == "object({label: string, parent: nullable(recursiveRef(\"ScTreeNode\")), children: array(recursiveRef(\"ScTreeNode\"))})"
+}
+
+test "derive Schema on enums: unit, tagged, adjacent, untagged, external" {
+    match Schema.schema<ScStatus>() {
+        .Named { name, definition, .. } => {
+            assert name == "ScStatus"
+            assert definition.view().describe() == "enum([\"pending_approval\", \"done\"])"
+        },
+        _ => { assert false },
+    }
+
+    match Schema.schema<ScTaggedEvent>() {
+        .Named { definition, .. } => {
+            assert definition.view().describe() == "discriminatedUnion(\"kind\", object({kind: literal(\"ping\")}) | object({kind: literal(\"created\"), item_id: int, display_name: string}) | object({kind: literal(\"meta\"), created_by: string}))"
+        },
+        _ => { assert false },
+    }
+
+    match Schema.schema<ScAdjacentEvent>() {
+        .Named { definition, .. } => {
+            assert definition.view().describe() == "discriminatedUnion(\"type\", object({type: literal(\"started\")}) | object({type: literal(\"progress\"), payload: int}) | object({type: literal(\"pair\"), payload: tuple([int, boolean])}) | object({type: literal(\"done\"), payload: object({okFlag: boolean})}))"
+        },
+        _ => { assert false },
+    }
+
+    match Schema.schema<ScUntagged>() {
+        .Named { definition, .. } => {
+            assert definition.view().describe() == "union(null | int | string | tuple([int, boolean]) | object({flag: boolean}))"
+        },
+        _ => { assert false },
+    }
+
+    match Schema.schema<ScExternalEvent>() {
+        .Named { definition, .. } => {
+            assert definition.view().describe() == "union(literal(\"heartbeat\") | object({value: string}) | object({moved: object({x_pos: int, y_pos: int})}))"
+        },
+        _ => { assert false },
+    }
+}
+
+test "QueryGraph.route_spec walks reachable includable models and handles cycles" {
+    let graph = QueryGraph.new()
+        .add<SpecProject.Column>()
+        .add<SpecOrg.Column>()
+        .add<SpecUser.Column>()
+        .add<SpecItem.Column>()
+        .add<SpecSecret.Column>()
+
+    let spec = graph.route_spec("SpecProject")?
+    assert spec.root_entity == "SpecProject"
+    // SpecSecret is excluded because its relation has includable = false.
+    assert spec.entities.len() == 4u64
+    assert spec.entities[0].entity_name == "SpecProject"
+    assert spec.entities[0].table == "spec_projects"
+    // Three includable relations: One, OptionalOne, Many.
+    assert spec.entities[0].relations.len() == 3u64
+    assert spec.entities[0].relations[0] == QueryRelationSpec { name: "org", target_entity: "SpecOrg", cardinality: .One }
+    assert spec.entities[0].relations[1] == QueryRelationSpec { name: "owner", target_entity: "SpecUser", cardinality: .OptionalOne }
+    assert spec.entities[0].relations[2] == QueryRelationSpec { name: "items", target_entity: "SpecItem", cardinality: .Many }
+    // Verify title field ops and orderable flag.
+    let title_field = spec.entities[0].fields[4]
+    assert title_field.name == "title"
+    assert title_field.orderable
+    assert title_field.allowed_ops == [.Eq, .StartsWith]
+    assert title_field.scalar_schema == SchemaExpr.String
+    // Verify nullable owner_id field.
+    assert spec.entities[0].fields[2].nullable
+    assert spec.entities[0].fields[2].allowed_ops == [.Eq, .IsNull]
+    // Verify array field tags on SpecItem.
+    let tags_field = spec.entities[3].fields[2]
+    assert tags_field.name == "tags"
+    assert tags_field.value_type == "string[]"
+    assert tags_field.scalar_schema == SchemaExpr.array(.String)
+    assert tags_field.elem_schema == .Some(.String)
+    assert tags_field.allowed_ops == [.Contains, .Overlaps]
+
+    // Unregistered root model fails.
+    assert (try graph.route_spec("DoesNotExist")) is .Err(_)
+}
+
+test "Schema impls for MutationAction and MutationResult" {
+    match Schema.schema<MutationAction>() {
+        .Named { name, definition, .. } => {
+            assert name == "MutationAction"
+            assert definition.view().describe() == "enum([\"Inserted\", \"Updated\", \"Deleted\"])"
+        },
+        _ => { assert false },
+    }
+
+    let reg = SchemaRegistry.empty()
+    reg.register_type<MutationResult>()?
+    assert reg.names() == ["MutationAction", "MutationResult"]
+    let .Some(res_def) = reg.find("MutationResult") else { assert false; return }
+    assert res_def.definition.describe() == "object({action: named(\"MutationAction\"), row: unknown})"
+}

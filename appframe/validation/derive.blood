@@ -1,0 +1,825 @@
+/// Comptime `@derive(appframe.Validate)` and `@derive(appframe.ValidateFields)` derivers.
+namespace appframe
+
+/// Attribute keys accepted inside `@appframe.Validate(...)` on structs, enums, variants, and fields.
+///
+/// Note: `custom` function-by-name hooks are omitted because `std.meta` cannot resolve functions
+/// from string names; implement `Validate` manually and delegate field checks to
+/// `@derive(appframe.ValidateFields)` for custom or cross-field rules.
+pub struct ValidateAttrs {
+    // ── Container / variant attributes ──────────────────────────────────────────────────────
+    /// Field naming conversion: `"camelCase"`, `"snake_case"`, `"PascalCase"`,
+    /// `"kebab-case"`, or `"SCREAMING_SNAKE_CASE"`.
+    pub rename_all: str = "",
+
+    // ── Field attributes ────────────────────────────────────────────────────────────────────
+    /// Explicit wire field name override for a named field.
+    pub rename: str = "",
+    /// Skips validating this field. Cannot be combined with other rules.
+    pub skip: bool = false,
+    /// Delegates to `ValidateFields.validate_fields` at the current path (no field segment pushed).
+    pub flatten: bool = false,
+    /// Calls `Validate.validate_into` on the field value after any inline rules.
+    pub dive: bool = false,
+    /// Inline string/number validation rules.
+    pub email: bool = false,
+    pub uuid: bool = false,
+    pub uuidv7: bool = false,
+    pub non_empty: bool = false,
+    pub trimmed_non_empty: bool = false,
+    pub finite: bool = false,
+    /// Minimum length (`>= 0` enables `rule_min_length`; `-1` leaves it unset).
+    pub min_len: i64 = -1i64,
+    /// Maximum length (`>= 0` enables `rule_max_length`; `-1` leaves it unset).
+    pub max_len: i64 = -1i64,
+    /// Inclusive lower bound literal string parsed according to the field's numeric type.
+    pub min: str = "",
+    /// Inclusive upper bound literal string parsed according to the field's numeric type.
+    pub max: str = "",
+    /// Regular expression pattern checked with `rule_pattern`.
+    pub pattern: str = "",
+    /// Error code emitted when `pattern` does not match.
+    pub pattern_code: str = "pattern",
+    /// Error message emitted when `pattern` does not match.
+    pub pattern_message: str = "does not match expected format",
+}
+
+priv struct DvContainerAttrs {
+    priv rename_all: str,
+}
+
+priv struct DvFieldAttrs {
+    priv rename: str,
+    priv skip: bool,
+    priv flatten: bool,
+    priv dive: bool,
+    priv email: bool,
+    priv uuid: bool,
+    priv uuidv7: bool,
+    priv non_empty: bool,
+    priv trimmed_non_empty: bool,
+    priv finite: bool,
+    priv min_len: i64,
+    priv max_len: i64,
+    priv min: str,
+    priv max: str,
+    priv pattern: str,
+    priv pattern_code: str,
+    priv pattern_message: str,
+}
+
+priv fn DvFieldAttrs.has_inline_rules(a: DvFieldAttrs) -> bool {
+    a.email
+        || a.uuid
+        || a.uuidv7
+        || a.non_empty
+        || a.trimmed_non_empty
+        || a.finite
+        || a.min_len >= 0i64
+        || a.max_len >= 0i64
+        || !a.min.is_empty()
+        || !a.max.is_empty()
+        || !a.pattern.is_empty()
+}
+
+priv struct DvUses {
+    priv tr_validate: std.meta.Def,
+    priv tr_validate_fields: std.meta.Def,
+    priv fn_push_field: std.meta.Def,
+    priv fn_push_index: std.meta.Def,
+    priv fn_pop_path: std.meta.Def,
+    priv fn_non_empty: std.meta.Def,
+    priv fn_trimmed_non_empty: std.meta.Def,
+    priv fn_min_length: std.meta.Def,
+    priv fn_max_length: std.meta.Def,
+    priv fn_min_value: std.meta.Def,
+    priv fn_max_value: std.meta.Def,
+    priv fn_finite: std.meta.Def,
+    priv fn_email: std.meta.Def,
+    priv fn_uuid: std.meta.Def,
+    priv fn_uuidv7: std.meta.Def,
+    priv fn_pattern: std.meta.Def,
+    priv ty_option: std.meta.Def,
+    priv ty_field_patch: std.meta.Def,
+}
+
+priv fn dv_load_uses(s: std.meta.Schema, fields_only: bool) -> DvUses fails { std.meta.Refused } {
+    DvUses {
+        tr_validate: if fields_only { std.meta.declared_use(s, "appframe.Validate")? } else { s.trait_def },
+        tr_validate_fields: if fields_only { s.trait_def } else { std.meta.declared_use(s, "appframe.ValidateFields")? },
+        fn_push_field: std.meta.declared_use(s, "appframe.ValidationContext.push_field")?,
+        fn_push_index: std.meta.declared_use(s, "appframe.ValidationContext.push_index")?,
+        fn_pop_path: std.meta.declared_use(s, "appframe.ValidationContext.pop_path")?,
+        fn_non_empty: std.meta.declared_use(s, "appframe.rule_non_empty")?,
+        fn_trimmed_non_empty: std.meta.declared_use(s, "appframe.rule_trimmed_non_empty")?,
+        fn_min_length: std.meta.declared_use(s, "appframe.rule_min_length")?,
+        fn_max_length: std.meta.declared_use(s, "appframe.rule_max_length")?,
+        fn_min_value: std.meta.declared_use(s, "appframe.rule_min_value")?,
+        fn_max_value: std.meta.declared_use(s, "appframe.rule_max_value")?,
+        fn_finite: std.meta.declared_use(s, "appframe.rule_finite")?,
+        fn_email: std.meta.declared_use(s, "appframe.rule_email")?,
+        fn_uuid: std.meta.declared_use(s, "appframe.rule_uuid")?,
+        fn_uuidv7: std.meta.declared_use(s, "appframe.rule_uuidv7")?,
+        fn_pattern: std.meta.declared_use(s, "appframe.rule_pattern")?,
+        ty_option: std.meta.declared_use(s, "std.Option")?,
+        ty_field_patch: std.meta.declared_use(s, "std.FieldPatch")?,
+    }
+}
+
+priv fn dv_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn dv_expect_str(owner: str, arg: std.meta.AttrArg) -> str fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Str { value } => value.clone(),
+        _ => fail dv_refuse(owner, "attribute key `${arg.key}` must be a string literal"),
+    }
+}
+
+priv fn dv_expect_bool(owner: str, arg: std.meta.AttrArg) -> bool fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Bool { value } => value,
+        _ => fail dv_refuse(owner, "attribute key `${arg.key}` must be a boolean literal"),
+    }
+}
+
+priv fn dv_expect_int(owner: str, arg: std.meta.AttrArg) -> i64 fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Int { value } => value,
+        _ => fail dv_refuse(owner, "attribute key `${arg.key}` must be an integer literal"),
+    }
+}
+
+priv fn dv_check_rename_all(owner: str, raw: str) fails { std.meta.Refused } {
+    if raw.is_empty()
+        || raw == "camelCase"
+        || raw == "snake_case"
+        || raw == "PascalCase"
+        || raw == "kebab-case"
+        || raw == "SCREAMING_SNAKE_CASE"
+    {
+        return
+    }
+    fail dv_refuse(
+        owner,
+        "unknown `rename_all` value `${raw}`; expected `camelCase`, `snake_case`, `PascalCase`, `kebab-case`, or `SCREAMING_SNAKE_CASE`",
+    )
+}
+
+priv fn dv_parse_container_attrs(owner: str, attrs: Vec<std.meta.AttrArg>) -> DvContainerAttrs fails { std.meta.Refused } {
+    let rename_all: str = ""
+    for arg in attrs {
+        if arg.key == "rename_all" {
+            rename_all = dv_expect_str(owner, arg)?
+        } else {
+            fail dv_refuse(owner, "unexpected container/variant `@appframe.Validate` key `${arg.key}`; only `rename_all` is allowed")
+        }
+    }
+    dv_check_rename_all(owner, rename_all)?
+    DvContainerAttrs { rename_all }
+}
+
+priv fn dv_parse_field_attrs(fname: str, attrs: Vec<std.meta.AttrArg>) -> DvFieldAttrs fails { std.meta.Refused } {
+    let out = DvFieldAttrs {
+        rename: "",
+        skip: false,
+        flatten: false,
+        dive: false,
+        email: false,
+        uuid: false,
+        uuidv7: false,
+        non_empty: false,
+        trimmed_non_empty: false,
+        finite: false,
+        min_len: -1i64,
+        max_len: -1i64,
+        min: "",
+        max: "",
+        pattern: "",
+        pattern_code: "pattern",
+        pattern_message: "does not match expected format",
+    }
+    for arg in attrs {
+        if arg.key == "rename" { out.rename = dv_expect_str(fname, arg)? }
+        else if arg.key == "skip" { out.skip = dv_expect_bool(fname, arg)? }
+        else if arg.key == "flatten" { out.flatten = dv_expect_bool(fname, arg)? }
+        else if arg.key == "dive" { out.dive = dv_expect_bool(fname, arg)? }
+        else if arg.key == "email" { out.email = dv_expect_bool(fname, arg)? }
+        else if arg.key == "uuid" { out.uuid = dv_expect_bool(fname, arg)? }
+        else if arg.key == "uuidv7" { out.uuidv7 = dv_expect_bool(fname, arg)? }
+        else if arg.key == "non_empty" { out.non_empty = dv_expect_bool(fname, arg)? }
+        else if arg.key == "trimmed_non_empty" { out.trimmed_non_empty = dv_expect_bool(fname, arg)? }
+        else if arg.key == "finite" { out.finite = dv_expect_bool(fname, arg)? }
+        else if arg.key == "min_len" {
+            let v = dv_expect_int(fname, arg)?
+            if v < -1i64 {
+                fail dv_refuse(fname, "`min_len` on `${fname}` must be >= 0 (or -1 to unset)")
+            }
+            out.min_len = v
+        } else if arg.key == "max_len" {
+            let v = dv_expect_int(fname, arg)?
+            if v < -1i64 {
+                fail dv_refuse(fname, "`max_len` on `${fname}` must be >= 0 (or -1 to unset)")
+            }
+            out.max_len = v
+        } else if arg.key == "min" { out.min = dv_expect_str(fname, arg)? }
+        else if arg.key == "max" { out.max = dv_expect_str(fname, arg)? }
+        else if arg.key == "pattern" { out.pattern = dv_expect_str(fname, arg)? }
+        else if arg.key == "pattern_code" { out.pattern_code = dv_expect_str(fname, arg)? }
+        else if arg.key == "pattern_message" { out.pattern_message = dv_expect_str(fname, arg)? }
+        else {
+            fail dv_refuse(fname, "unexpected field-level `@appframe.Validate` key `${arg.key}`")
+        }
+    }
+    if out.skip && (out.flatten || out.dive || out.has_inline_rules()) {
+        fail dv_refuse(fname, "`skip: true` on `${fname}` cannot be combined with `flatten`, `dive`, or validation rules")
+    }
+    if out.flatten && (!out.rename.is_empty() || out.dive || out.has_inline_rules()) {
+        fail dv_refuse(fname, "`flatten: true` on `${fname}` cannot be combined with `rename`, `dive`, or inline validation rules")
+    }
+    out
+}
+
+priv fn dv_is_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn dv_is_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn dv_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn dv_to_lower(b: u8) -> u8 { if dv_is_upper(b) { b + 32u8 } else { b } }
+priv fn dv_to_upper(b: u8) -> u8 { if dv_is_lower(b) { b - 32u8 } else { b } }
+
+priv fn dv_split_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 95u8 || b == 45u8 {
+            if cur.len() > 0u64 {
+                words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+                cur.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        let split_before = if cur.len() > 0u64 && dv_is_upper(b) {
+            let prev = s.byte(i - 1u64)
+            let next_is_lower = (i + 1u64 < n) && dv_is_lower(s.byte(i + 1u64))
+            dv_is_lower(prev) || dv_is_digit(prev) || (dv_is_upper(prev) && next_is_lower)
+        } else {
+            false
+        }
+        if split_before {
+            words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+            cur.clear()
+        }
+        cur.push_byte(dv_to_lower(b))
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+    words
+}
+
+priv fn dv_rename_all(name: str, mode: str) -> str {
+    let base = if name.starts_with("r#") { name[2u64..name.len()] } else { name }
+    if mode.is_empty() {
+        return base.clone()
+    }
+    let words = dv_split_words(base)
+    if words.is_empty() {
+        return base.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 4u64)
+    let wi: u64 = 0u64
+    for w in words {
+        if mode == "snake_case" {
+            if wi > 0u64 { out.push_byte(95u8) }
+            out.push_bytes(std.bytes.of_str(w))
+        } else if mode == "SCREAMING_SNAKE_CASE" {
+            if wi > 0u64 { out.push_byte(95u8) }
+            let bi: u64 = 0u64
+            while bi < w.len() {
+                out.push_byte(dv_to_upper(w.byte(bi)))
+                bi = bi + 1u64
+            }
+        } else if mode == "kebab-case" {
+            if wi > 0u64 { out.push_byte(45u8) }
+            out.push_bytes(std.bytes.of_str(w))
+        } else if mode == "camelCase" {
+            if wi == 0u64 {
+                out.push_bytes(std.bytes.of_str(w))
+            } else {
+                let bi: u64 = 0u64
+                while bi < w.len() {
+                    let b = w.byte(bi)
+                    out.push_byte(if bi == 0u64 { dv_to_upper(b) } else { b })
+                    bi = bi + 1u64
+                }
+            }
+        } else if mode == "PascalCase" {
+            let bi: u64 = 0u64
+            while bi < w.len() {
+                let b = w.byte(bi)
+                out.push_byte(if bi == 0u64 { dv_to_upper(b) } else { b })
+                bi = bi + 1u64
+            }
+        }
+        wi = wi + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+}
+
+priv fn dv_is_named(s: std.meta.Schema, def: std.meta.Def, full: str, short: str) -> bool {
+    let info = std.meta.def_info(s, def)
+    info.path == full || info.name == full || (info.name == short && info.path.is_empty())
+}
+
+priv enum DvWrapper {
+    Plain { inner: std.meta.Ty },
+    Opt { inner: std.meta.Ty },
+    Patch { inner: std.meta.Ty },
+}
+
+priv fn dv_unwrap_wrapper(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> DvWrapper {
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() == 1u64 {
+                if dv_is_named(s, def, "std.Option", "Option") {
+                    DvWrapper.Opt { inner: args[0] }
+                } else if dv_is_named(s, def, "std.FieldPatch", "FieldPatch") {
+                    DvWrapper.Patch { inner: args[0] }
+                } else {
+                    DvWrapper.Plain { inner: ty }
+                }
+            } else {
+                DvWrapper.Plain { inner: ty }
+            }
+        },
+        _ => DvWrapper.Plain { inner: ty },
+    }
+}
+
+priv fn dv_parse_i64(fname: str, key: str, raw: str) -> i64 fails { std.meta.Refused } {
+    try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail dv_refuse(fname, "invalid integer literal `${raw}` for `${key}` on `${fname}`"),
+    }
+}
+
+priv fn dv_parse_u64(fname: str, key: str, raw: str) -> u64 fails { std.meta.Refused } {
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail dv_refuse(fname, "invalid unsigned integer literal `${raw}` for `${key}` on `${fname}`"),
+    }
+}
+
+priv fn dv_parse_numeric_lit(
+    mut b: std.meta.Builder,
+    fname: str,
+    key: str,
+    raw: str,
+    inner_ty: std.meta.Ty,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let std.meta.TyNode.Scalar { kind } = b.types[inner_ty.id] else {
+        fail dv_refuse(fname, "attribute `${key}` on `${fname}` requires a numeric field type")
+    }
+    let lit: std.meta.Literal = match kind {
+        std.meta.Scalar.I8 => {
+            let v = dv_parse_i64(fname, key, raw)?
+            if v < -128i64 || v > 127i64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `i8`")
+            }
+            std.meta.Literal.I8 { value: v.to_i8() }
+        },
+        std.meta.Scalar.I16 => {
+            let v = dv_parse_i64(fname, key, raw)?
+            if v < -32768i64 || v > 32767i64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `i16`")
+            }
+            std.meta.Literal.I16 { value: v.to_i16() }
+        },
+        std.meta.Scalar.I32 => {
+            let v = dv_parse_i64(fname, key, raw)?
+            if v < -2147483648i64 || v > 2147483647i64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `i32`")
+            }
+            std.meta.Literal.I32 { value: v.to_i32() }
+        },
+        std.meta.Scalar.I64 => std.meta.Literal.I64 { value: dv_parse_i64(fname, key, raw)? },
+        std.meta.Scalar.U8 => {
+            let v = dv_parse_u64(fname, key, raw)?
+            if v > 255u64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `u8`")
+            }
+            std.meta.Literal.U8 { value: v.to_u8() }
+        },
+        std.meta.Scalar.U16 => {
+            let v = dv_parse_u64(fname, key, raw)?
+            if v > 65535u64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `u16`")
+            }
+            std.meta.Literal.U16 { value: v.to_u16() }
+        },
+        std.meta.Scalar.U32 => {
+            let v = dv_parse_u64(fname, key, raw)?
+            if v > 4294967295u64 {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` is out of range for `u32`")
+            }
+            std.meta.Literal.U32 { value: v.to_u32() }
+        },
+        std.meta.Scalar.U64 => std.meta.Literal.U64 { value: dv_parse_u64(fname, key, raw)? },
+        std.meta.Scalar.F32 => {
+            let v = match try std.num.parse_f32(raw.trim()) {
+                .Ok(x) => x,
+                .Err(_) => fail dv_refuse(fname, "invalid `f32` literal `${raw}` for `${key}` on `${fname}`"),
+            }
+            if !std.f32.is_finite(v) {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` must be a finite `f32`")
+            }
+            std.meta.Literal.F32 { bits: std.f32.to_bits(v) }
+        },
+        std.meta.Scalar.F64 => {
+            let v = match try std.num.parse_f64(raw.trim()) {
+                .Ok(x) => x,
+                .Err(_) => fail dv_refuse(fname, "invalid `f64` literal `${raw}` for `${key}` on `${fname}`"),
+            }
+            if !std.f64.is_finite(v) {
+                fail dv_refuse(fname, "value `${raw}` for `${key}` on `${fname}` must be a finite `f64`")
+            }
+            std.meta.Literal.F64 { bits: std.f64.to_bits(v) }
+        },
+        _ => fail dv_refuse(fname, "attribute `${key}` on `${fname}` requires an integer or floating-point field type"),
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit })
+}
+
+priv fn dv_str(mut b: std.meta.Builder, value: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } })
+}
+
+priv fn dv_u64(mut b: std.meta.Builder, value: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value } })
+}
+
+priv fn dv_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [], has_member: false, member: "", args })
+}
+
+priv fn dv_call_typed(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    move type_args: Vec<std.meta.Ty>,
+    move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args, has_member: false, member: "", args })
+}
+
+priv fn dv_read(v: std.meta.Expr) -> std.meta.CallArg { std.meta.read_arg(v) }
+priv fn dv_inout(v: std.meta.Expr) -> std.meta.CallArg { std.meta.inout_arg(v) }
+
+priv fn dv_seq(mut b: std.meta.Builder, first: std.meta.Expr, next: std.meta.Expr) -> std.meta.Expr {
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: unit_ty, value: first, name: "_dv_stmt", body: next })
+}
+
+priv fn dv_seq_all(mut b: std.meta.Builder, stmts: Vec<std.meta.Expr>) -> std.meta.Expr {
+    if stmts.is_empty() {
+        return std.meta.unit(mut b)
+    }
+    let acc = stmts[stmts.len() - 1u64]
+    let i = stmts.len() - 1u64
+    while i > 0u64 {
+        acc = dv_seq(mut b, stmts[i - 1u64], acc)
+        i = i - 1u64
+    }
+    acc
+}
+
+priv fn dv_build_inline_rules(
+    mut b: std.meta.Builder,
+    uses: DvUses,
+    fname: str,
+    inner_ty: std.meta.Ty,
+    attrs: DvFieldAttrs,
+    val_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let stmts: Vec<std.meta.Expr> = []
+    if attrs.non_empty {
+        stmts.push(dv_call(mut b, uses.fn_non_empty, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.trimmed_non_empty {
+        stmts.push(dv_call(mut b, uses.fn_trimmed_non_empty, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.email {
+        stmts.push(dv_call(mut b, uses.fn_email, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.uuid {
+        stmts.push(dv_call(mut b, uses.fn_uuid, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.uuidv7 {
+        stmts.push(dv_call(mut b, uses.fn_uuidv7, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.finite {
+        stmts.push(dv_call_typed(mut b, uses.fn_finite, [inner_ty], [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.min_len >= 0i64 {
+        stmts.push(dv_call_typed(mut b, uses.fn_min_length, [inner_ty], [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_read(dv_u64(mut b, attrs.min_len.to_u64())),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if attrs.max_len >= 0i64 {
+        stmts.push(dv_call_typed(mut b, uses.fn_max_length, [inner_ty], [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_read(dv_u64(mut b, attrs.max_len.to_u64())),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if !attrs.min.is_empty() {
+        let min_lit = dv_parse_numeric_lit(mut b, fname, "min", attrs.min, inner_ty)?
+        stmts.push(dv_call_typed(mut b, uses.fn_min_value, [inner_ty], [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_read(min_lit),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if !attrs.max.is_empty() {
+        let max_lit = dv_parse_numeric_lit(mut b, fname, "max", attrs.max, inner_ty)?
+        stmts.push(dv_call_typed(mut b, uses.fn_max_value, [inner_ty], [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_read(max_lit),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    if !attrs.pattern.is_empty() {
+        stmts.push(dv_call(mut b, uses.fn_pattern, [
+            dv_read(std.meta.local(mut b, val_name)),
+            dv_read(dv_str(mut b, attrs.pattern)),
+            dv_read(dv_str(mut b, attrs.pattern_code)),
+            dv_read(dv_str(mut b, attrs.pattern_message)),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+    dv_seq_all(mut b, stmts)
+}
+
+priv fn dv_build_field_stmt(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: DvUses,
+    f: std.meta.Field,
+    field_expr: std.meta.Expr,
+    rename_all: str,
+    transparent: bool,
+    is_positional: bool,
+    pos_index: u64,
+) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let attrs = dv_parse_field_attrs(f.name, f.attrs)?
+    if attrs.skip {
+        return .None
+    }
+    if attrs.flatten {
+        let call = std.meta.trait_call_typed(mut b, uses.tr_validate_fields, "validate_fields", [f.ty], [
+            dv_read(field_expr),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ])
+        return .Some(call)
+    }
+
+    let has_inline = attrs.has_inline_rules()
+    if !has_inline && !attrs.dive {
+        return .None
+    }
+
+    let inner_stmts: Vec<std.meta.Expr> = []
+    if has_inline {
+        let val_name = "_dv_val"
+        let wrapped = match dv_unwrap_wrapper(b, s, f.ty) {
+            DvWrapper.Opt { inner } => {
+                let body = dv_build_inline_rules(mut b, uses, f.name, inner, attrs, val_name)?
+                let some_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                    ty: uses.ty_option,
+                    variant: "Some",
+                    fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, val_name) }],
+                })
+                let none_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                    ty: uses.ty_option,
+                    variant: "None",
+                    fields: [],
+                })
+                let unit_expr = std.meta.unit(mut b)
+                std.meta.match_expr(mut b, field_expr, [
+                    std.meta.arm(mut b, some_pat, body),
+                    std.meta.arm(mut b, none_pat, unit_expr),
+                ])
+            },
+            DvWrapper.Patch { inner } => {
+                let body = dv_build_inline_rules(mut b, uses, f.name, inner, attrs, val_name)?
+                let set_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                    ty: uses.ty_field_patch,
+                    variant: "Set",
+                    fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, val_name) }],
+                })
+                let unch_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                    ty: uses.ty_field_patch,
+                    variant: "Unchanged",
+                    fields: [],
+                })
+                let clear_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                    ty: uses.ty_field_patch,
+                    variant: "Clear",
+                    fields: [],
+                })
+                let unit_a = std.meta.unit(mut b)
+                let unit_b = std.meta.unit(mut b)
+                std.meta.match_expr(mut b, field_expr, [
+                    std.meta.arm(mut b, set_pat, body),
+                    std.meta.arm(mut b, unch_pat, unit_a),
+                    std.meta.arm(mut b, clear_pat, unit_b),
+                ])
+            },
+            DvWrapper.Plain { inner } => {
+                let body = dv_build_inline_rules(mut b, uses, f.name, inner, attrs, val_name)?
+                std.meta.let_expr(mut b, val_name, inner, field_expr, body)
+            },
+        }
+        inner_stmts.push(wrapped)
+    }
+
+    if attrs.dive {
+        inner_stmts.push(std.meta.trait_call_typed(mut b, uses.tr_validate, "validate_into", [f.ty], [
+            dv_read(field_expr),
+            dv_inout(std.meta.param(mut b, 1u32)),
+        ]))
+    }
+
+    let body = dv_seq_all(mut b, inner_stmts)
+    if transparent {
+        return .Some(body)
+    }
+
+    let push_call = if is_positional {
+        dv_call(mut b, uses.fn_push_index, [
+            dv_inout(std.meta.param(mut b, 1u32)),
+            dv_read(dv_u64(mut b, pos_index)),
+        ])
+    } else {
+        let wire_name = if !attrs.rename.is_empty() {
+            attrs.rename.clone()
+        } else {
+            dv_rename_all(f.name, rename_all)
+        }
+        dv_call(mut b, uses.fn_push_field, [
+            dv_inout(std.meta.param(mut b, 1u32)),
+            dv_read(dv_str(mut b, wire_name)),
+        ])
+    }
+    let pop_call = dv_call(mut b, uses.fn_pop_path, [
+        dv_inout(std.meta.param(mut b, 1u32)),
+    ])
+    .Some(dv_seq_all(mut b, [push_call, body, pop_call]))
+}
+
+priv fn dv_build_struct_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: DvUses,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+    allow_positional: bool,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if fields.is_empty() {
+        return std.meta.unit(mut b)
+    }
+    let is_pos = std.meta.is_positional(fields.view_of())
+    if is_pos && !allow_positional {
+        fail dv_refuse("", "`@derive(appframe.ValidateFields)` can only be applied to a named `struct`")
+    }
+    let transparent = is_pos && fields.len() == 1u64
+    let stmts: Vec<std.meta.Expr> = []
+    let i: u64 = 0u64
+    for f in fields {
+        let fexpr = std.meta.field_expr(mut b, std.meta.param(mut b, 0u32), f.name)
+        match dv_build_field_stmt(mut b, s, uses, f, fexpr, rename_all, transparent, is_pos, i)? {
+            .Some(stmt) => stmts.push(stmt),
+            .None => (),
+        }
+        i = i + 1u64
+    }
+    dv_seq_all(mut b, stmts)
+}
+
+priv fn dv_build_enum_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: DvUses,
+    variants: Vec<std.meta.Variant>,
+    container_rename_all: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let vattrs = dv_parse_container_attrs(v.name, v.attrs)?
+        let eff_rename = if !vattrs.rename_all.is_empty() { vattrs.rename_all } else { container_rename_all }
+        let is_pos = v.positional || std.meta.is_positional(v.fields.view_of())
+        let transparent = is_pos && v.fields.len() == 1u64
+
+        let pat_fields: Vec<std.meta.PatField> = []
+        let stmts: Vec<std.meta.Expr> = []
+        let i: u64 = 0u64
+        for f in v.fields {
+            let bind_name = "_dv_vf_${i}"
+            pat_fields.push(std.meta.PatField {
+                name: f.name.clone(),
+                pat: std.meta.bind_pat(mut b, bind_name),
+            })
+            let fexpr = std.meta.local(mut b, bind_name)
+            match dv_build_field_stmt(mut b, s, uses, f, fexpr, eff_rename, transparent, is_pos, i)? {
+                .Some(stmt) => stmts.push(stmt),
+                .None => (),
+            }
+            i = i + 1u64
+        }
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+            ty: s.target,
+            variant: v.name.clone(),
+            fields: pat_fields,
+        })
+        let body = dv_seq_all(mut b, stmts)
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    std.meta.match_expr(mut b, std.meta.param(mut b, 0u32), arms)
+}
+
+priv fn dv_plan(s: std.meta.Schema, fields_only: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let trait_name = if fields_only { "appframe.ValidateFields" } else { "appframe.Validate" }
+    std.meta.check_target_non_generic(s, trait_name)?
+    let std.meta.DefInfo { name: full_name, shape, .. } = std.meta.def_info(s, s.target)
+    let container = dv_parse_container_attrs(full_name, std.meta.def_attrs(s, s.target))?
+    let uses = dv_load_uses(s, fields_only)?
+    let b = std.meta.builder(s)
+
+    let body: std.meta.Expr = match shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            dv_build_struct_body(mut b, s, uses, fields, container.rename_all, !fields_only)?
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            if fields_only {
+                fail dv_refuse("", "`@derive(appframe.ValidateFields)` can only be applied to a named `struct`")
+            }
+            dv_build_enum_body(mut b, s, uses, variants, container.rename_all)?
+        },
+        _ => fail dv_refuse("", "`@derive(${trait_name})` can only be applied to a `struct` or `enum`"),
+    }
+
+    let fn_name = if fields_only { "validate_fields" } else { "validate_into" }
+    std.meta.emit_one(b, fn_name, .Default, body)
+}
+
+/// Deriver entry point referenced by `@deriver(derive_validate, ...)` on [[Validate]].
+@budget(max_steps: 20000000)
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        dv_plan(s, false)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Deriver entry point referenced by `@deriver(derive_validate_fields, ...)` on [[ValidateFields]].
+@budget(max_steps: 20000000)
+pub fn derive_validate_fields(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        dv_plan(s, true)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

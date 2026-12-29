@@ -1,0 +1,132 @@
+namespace appframe
+
+priv fn map_relation_cardinality(c: Cardinality) -> QueryRelationCardinality {
+    match c {
+        .One => .One,
+        .OptionalOne => .OptionalOne,
+        .Many => .Many,
+    }
+}
+
+priv fn model_table_name(meta: ModelMeta) -> str {
+    match meta.kind {
+        .Table { name } => name.clone(),
+        .View { name, .. } => name.clone(),
+        .Subquery { .. } | .Fragment => meta.model_name.clone(),
+    }
+}
+
+priv fn column_schema_info(pg_type: str, sqlite_type: str) -> (str, SchemaExpr, Option<SchemaExpr>) {
+    let raw = if !pg_type.trim().is_empty() {
+        ascii_lower(pg_type.trim())
+    } else {
+        ascii_lower(sqlite_type.trim())
+    }
+    if raw.ends_with("[]") {
+        let elem_raw = raw[0u64..raw.len() - 2u64].trim()
+        let (elem_vt, elem_schema, _) = column_schema_info(elem_raw, "")
+        return ("${elem_vt}[]", SchemaExpr.array(elem_schema.clone()), .Some(elem_schema))
+    }
+    match raw {
+        "uuid" => ("uuid", .Uuid, .None),
+        "text" | "citext" => ("string", .String, .None),
+        "boolean" | "bool" => ("boolean", .Boolean, .None),
+        "smallint" | "int2" | "integer" | "int" | "int4" | "bigint" | "int8" => ("int", .Int, .None),
+        "real" | "float4" | "double precision" | "float8" => ("number", .Number, .None),
+        "json" | "jsonb" => ("json", .Unknown, .None),
+        "timestamptz" | "timestamp with time zone" => ("datetime", .IsoDatetime { offset: true }, .None),
+        "timestamp" | "timestamp without time zone" => ("datetime", .IsoDatetime { offset: false }, .None),
+        "date" => ("date", .IsoDate, .None),
+        "time" | "time without time zone" | "timetz" => ("time", .IsoTime, .None),
+        other => {
+            if other.starts_with("varchar") || other.starts_with("char") || other.starts_with("character varying") {
+                ("string", .String, .None)
+            } else if other.starts_with("numeric") || other.starts_with("decimal") {
+                ("number", .Number, .None)
+            } else {
+                (other.clone(), .Unknown, .None)
+            }
+        },
+    }
+}
+
+priv fn has_source_model(graph: QueryGraph, model: str) -> bool {
+    for src in graph.sources {
+        if src.meta.model_name == model { return true }
+    }
+    false
+}
+
+priv fn model_to_entity_spec(graph: QueryGraph, meta: ModelMeta) -> QueryEntitySpec {
+    let fields: Vec<QueryFieldSpec> = []
+    for col in meta.columns {
+        let allowed_ops: Vec<FilterOperator> = []
+        for op_name in col.query_ops {
+            if FilterOperator.from_name(op_name) is .Some(op) {
+                allowed_ops.push(op)
+            }
+        }
+        let (value_type, scalar_schema, elem_schema) = column_schema_info(col.pg_type, col.sqlite_type)
+        fields.push(QueryFieldSpec {
+            name: col.name.clone(),
+            value_type,
+            nullable: col.nullable,
+            orderable: col.orderable,
+            allowed_ops,
+            scalar_schema,
+            elem_schema,
+        })
+    }
+
+    let relations: Vec<QueryRelationSpec> = []
+    for edge in meta.relations {
+        if !edge.includable { continue }
+        if !has_source_model(graph, edge.target) { continue }
+        relations.push(QueryRelationSpec {
+            name: edge.name.clone(),
+            target_entity: edge.target.clone(),
+            cardinality: map_relation_cardinality(edge.cardinality),
+        })
+    }
+
+    QueryEntitySpec {
+        entity_name: meta.model_name.clone(),
+        table: model_table_name(meta),
+        fields,
+        relations,
+    }
+}
+
+/// Builds a `QueryRouteSpec` by BFS over `graph`, starting at `root_model` and following `includable` relations.
+pub fn QueryGraph.route_spec(graph: QueryGraph, root_model: str) -> QueryRouteSpec fails { QueryError } {
+    let _ = source_index(graph, root_model, root_model)?
+
+    let queue: Vec<str> = [root_model.clone()]
+    let visited: Vec<str> = []
+    let entities: Vec<QueryEntitySpec> = []
+    let head: u64 = 0u64
+
+    while head < queue.len() {
+        let model_name = queue[head].clone()
+        head = head + 1u64
+        if visited.contains(model_name) { continue }
+        visited.push(model_name.clone())
+
+        let idx = source_index(graph, model_name, model_name)?
+        let meta = graph.sources[idx].meta
+        entities.push(model_to_entity_spec(graph, meta))
+
+        for edge in meta.relations {
+            if !edge.includable { continue }
+            if !has_source_model(graph, edge.target) { continue }
+            if !visited.contains(edge.target) {
+                queue.push(edge.target.clone())
+            }
+        }
+    }
+
+    QueryRouteSpec {
+        root_entity: root_model.clone(),
+        entities,
+    }
+}

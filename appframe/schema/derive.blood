@@ -1,0 +1,1118 @@
+/// Comptime `@derive(appframe.Schema)` deriver and generated-code builder helpers.
+namespace appframe
+
+/// Attribute keys accepted inside `@appframe.Schema(...)` on structs, enums, variants, and fields.
+pub struct SchemaAttrs {
+    // ── Container attributes ────────────────────────────────────────────────────────────────
+    /// Overrides the emitted `Named` schema name.
+    pub name: str = "",
+    /// Field/variant naming conversion: `"camelCase"`, `"snake_case"`, `"PascalCase"`,
+    /// `"kebab-case"`, or `"SCREAMING_SNAKE_CASE"`.
+    pub rename_all: str = "",
+    /// Optional schema description attached to `SchemaExpr.Named`.
+    pub description: str = "",
+    /// Emits the schema body directly without wrapping in `SchemaExpr.Named`.
+    pub inline: bool = false,
+    /// Marks the schema as a branded nominal definition.
+    pub brand: bool = false,
+    /// Single-field struct emits the inner field's schema directly (or `branded` if `brand: true`).
+    pub transparent: bool = false,
+    /// Discriminator field name for internally or adjacently tagged enums.
+    pub tag: str = "",
+    /// Payload field name for adjacently tagged enums (requires `tag`).
+    pub content: str = "",
+    /// Emits an untagged `SchemaExpr.Union` for enums.
+    pub untagged: bool = false,
+
+    // ── Field / variant attributes ──────────────────────────────────────────────────────────
+    /// Explicit wire name override for a field or variant.
+    pub rename: str = "",
+    /// Omits the field or variant from the generated schema.
+    pub skip: bool = false,
+    /// Marks a struct field as optional (`SchemaField.optional = true`).
+    pub optional: bool = false,
+    /// Wraps a field schema in `SchemaExpr.nullable(...)`.
+    pub nullable: bool = false,
+    /// Emits `SchemaExpr.recursive_ref(...)` instead of calling `Schema.schema<T>()`.
+    pub recursive: bool = false,
+    /// Flattens a nested object field's properties into the enclosing object.
+    pub flatten: bool = false,
+
+    // ── Validation constraint reflection ────────────────────────────────────────────────────
+    // Blood's `std.meta` only delivers attributes belonging to the derived trait itself, not
+    // cross-trait `@appframe.Validate(...)` attributes, so constraints are specified here.
+    pub email: bool = false,
+    pub uuid: bool = false,
+    pub uuidv7: bool = false,
+    /// Minimum string/array length (`>= 0` emits `SchemaExpr.min`; `-1` leaves it unset).
+    pub min_len: i64 = -1i64,
+    /// Maximum string/array length (`>= 0` emits `SchemaExpr.max`; `-1` leaves it unset).
+    pub max_len: i64 = -1i64,
+    /// Inclusive lower bound integer literal string (e.g. `"0"`, `"-10"`).
+    pub min: str = "",
+    /// Inclusive upper bound integer literal string (e.g. `"100"`).
+    pub max: str = "",
+    /// Regular expression pattern wrapped in `SchemaExpr.regex(inner, pattern, "")`.
+    pub pattern: str = "",
+}
+
+// ── Runtime helpers called by generated `impl Schema` bodies ────────────────────────────────
+
+pub fn schema_new_fields() -> Vec<SchemaField> { [] }
+pub fn schema_new_exprs() -> Vec<SchemaExpr> { [] }
+pub fn schema_new_strs() -> Vec<str> { [] }
+
+pub fn schema_push_field(mut fields: Vec<SchemaField>, name: str, move schema: SchemaExpr, optional: bool) {
+    fields.push(SchemaField.new(name, schema, optional))
+}
+
+/// Unwraps outer `Named`/`Brand` layers and appends every field of an `Object` schema to `fields`.
+pub fn schema_push_flattened(mut fields: Vec<SchemaField>, expr: SchemaExpr) {
+    match expr.unwrap_nominal() {
+        .Object { fields: nested, .. } => {
+            for f in nested {
+                fields.push(f.clone())
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn schema_push_expr(mut exprs: Vec<SchemaExpr>, move expr: SchemaExpr) {
+    exprs.push(expr)
+}
+
+pub fn schema_push_str(mut strs: Vec<str>, s: str) {
+    strs.push(s.clone())
+}
+
+pub fn schema_make_obj(move fields: Vec<SchemaField>) -> SchemaExpr {
+    SchemaExpr.obj(fields, .None)
+}
+
+pub fn schema_make_tuple(move items: Vec<SchemaExpr>) -> SchemaExpr {
+    .Tuple { items }
+}
+
+pub fn schema_make_enum(move values: Vec<str>) -> SchemaExpr {
+    .Enum { values }
+}
+
+pub fn schema_make_union(move members: Vec<SchemaExpr>) -> SchemaExpr {
+    .Union { members }
+}
+
+pub fn schema_make_discriminated(discriminator: str, move members: Vec<SchemaExpr>) -> SchemaExpr {
+    .DiscriminatedUnion { discriminator: discriminator.clone(), members }
+}
+
+pub fn schema_make_named(name: str, move definition: SchemaExpr, description: str) -> SchemaExpr {
+    let desc: Option<str> = if description.is_empty() { .None } else { .Some(description.clone()) }
+    SchemaExpr.named(name, definition, desc)
+}
+
+pub fn schema_make_brand_primitive(name: str, move inner: SchemaExpr) -> SchemaExpr {
+    SchemaExpr.brand_primitive(name, inner)
+}
+
+pub fn schema_make_branded(move expr: SchemaExpr, name: str, description: str) -> SchemaExpr {
+    let desc: Option<str> = if description.is_empty() { .None } else { .Some(description.clone()) }
+    SchemaExpr.branded(expr, name, desc)
+}
+
+pub fn schema_make_literal(value: str) -> SchemaExpr {
+    .Literal { value: value.clone() }
+}
+
+pub fn schema_make_null() -> SchemaExpr { .Null }
+pub fn schema_make_email() -> SchemaExpr { .Email }
+pub fn schema_make_uuid() -> SchemaExpr { .Uuid }
+pub fn schema_make_uuidv7() -> SchemaExpr { .UuidV7 }
+
+pub fn schema_make_nullable(move inner: SchemaExpr) -> SchemaExpr {
+    SchemaExpr.nullable(inner)
+}
+
+pub fn schema_make_optional(move inner: SchemaExpr) -> SchemaExpr {
+    SchemaExpr.optional(inner)
+}
+
+pub fn schema_make_exact_optional(move inner: SchemaExpr) -> SchemaExpr {
+    SchemaExpr.exact_optional(inner)
+}
+
+pub fn schema_make_array(move elem: SchemaExpr) -> SchemaExpr {
+    SchemaExpr.array(elem)
+}
+
+pub fn schema_make_min(move inner: SchemaExpr, n: i64) -> SchemaExpr {
+    SchemaExpr.min(inner, n)
+}
+
+pub fn schema_make_max(move inner: SchemaExpr, n: i64) -> SchemaExpr {
+    SchemaExpr.max(inner, n)
+}
+
+pub fn schema_make_regex(move inner: SchemaExpr, pattern: str, flags: str) -> SchemaExpr {
+    SchemaExpr.regex(inner, pattern, flags)
+}
+
+pub fn schema_make_recursive_ref(name: str) -> SchemaExpr {
+    SchemaExpr.recursive_ref(name)
+}
+
+// ── Attribute parsing ───────────────────────────────────────────────────────────────────────
+
+priv struct ScContainerAttrs {
+    priv name: str,
+    priv rename_all: str,
+    priv description: str,
+    priv inline: bool,
+    priv brand: bool,
+    priv transparent: bool,
+    priv tag: str,
+    priv content: str,
+    priv untagged: bool,
+}
+
+priv struct ScVariantAttrs {
+    priv rename: str,
+    priv rename_all: str,
+    priv skip: bool,
+}
+
+priv struct ScFieldAttrs {
+    priv rename: str,
+    priv skip: bool,
+    priv optional: bool,
+    priv nullable: bool,
+    priv recursive: bool,
+    priv flatten: bool,
+    priv email: bool,
+    priv uuid: bool,
+    priv uuidv7: bool,
+    priv min_len: i64,
+    priv max_len: i64,
+    priv min: str,
+    priv max: str,
+    priv pattern: str,
+}
+
+priv struct ScUses {
+    priv ty_schema_field: std.meta.Def,
+    priv ty_schema_expr: std.meta.Def,
+    priv ty_vec: std.meta.Def,
+    priv fn_new_fields: std.meta.Def,
+    priv fn_new_exprs: std.meta.Def,
+    priv fn_new_strs: std.meta.Def,
+    priv fn_push_field: std.meta.Def,
+    priv fn_push_flattened: std.meta.Def,
+    priv fn_push_expr: std.meta.Def,
+    priv fn_push_str: std.meta.Def,
+    priv fn_make_obj: std.meta.Def,
+    priv fn_make_tuple: std.meta.Def,
+    priv fn_make_enum: std.meta.Def,
+    priv fn_make_union: std.meta.Def,
+    priv fn_make_discriminated: std.meta.Def,
+    priv fn_make_named: std.meta.Def,
+    priv fn_make_brand_primitive: std.meta.Def,
+    priv fn_make_branded: std.meta.Def,
+    priv fn_make_literal: std.meta.Def,
+    priv fn_make_null: std.meta.Def,
+    priv fn_make_email: std.meta.Def,
+    priv fn_make_uuid: std.meta.Def,
+    priv fn_make_uuidv7: std.meta.Def,
+    priv fn_make_nullable: std.meta.Def,
+    priv fn_make_exact_optional: std.meta.Def,
+    priv fn_make_array: std.meta.Def,
+    priv fn_make_min: std.meta.Def,
+    priv fn_make_max: std.meta.Def,
+    priv fn_make_regex: std.meta.Def,
+    priv fn_make_recursive_ref: std.meta.Def,
+}
+
+priv fn sc_load_uses(s: std.meta.Schema) -> ScUses fails { std.meta.Refused } {
+    ScUses {
+        ty_schema_field: std.meta.declared_use(s, "appframe.SchemaField")?,
+        ty_schema_expr: std.meta.declared_use(s, "appframe.SchemaExpr")?,
+        ty_vec: std.meta.declared_use(s, "std.Vec")?,
+        fn_new_fields: std.meta.declared_use(s, "appframe.schema_new_fields")?,
+        fn_new_exprs: std.meta.declared_use(s, "appframe.schema_new_exprs")?,
+        fn_new_strs: std.meta.declared_use(s, "appframe.schema_new_strs")?,
+        fn_push_field: std.meta.declared_use(s, "appframe.schema_push_field")?,
+        fn_push_flattened: std.meta.declared_use(s, "appframe.schema_push_flattened")?,
+        fn_push_expr: std.meta.declared_use(s, "appframe.schema_push_expr")?,
+        fn_push_str: std.meta.declared_use(s, "appframe.schema_push_str")?,
+        fn_make_obj: std.meta.declared_use(s, "appframe.schema_make_obj")?,
+        fn_make_tuple: std.meta.declared_use(s, "appframe.schema_make_tuple")?,
+        fn_make_enum: std.meta.declared_use(s, "appframe.schema_make_enum")?,
+        fn_make_union: std.meta.declared_use(s, "appframe.schema_make_union")?,
+        fn_make_discriminated: std.meta.declared_use(s, "appframe.schema_make_discriminated")?,
+        fn_make_named: std.meta.declared_use(s, "appframe.schema_make_named")?,
+        fn_make_brand_primitive: std.meta.declared_use(s, "appframe.schema_make_brand_primitive")?,
+        fn_make_branded: std.meta.declared_use(s, "appframe.schema_make_branded")?,
+        fn_make_literal: std.meta.declared_use(s, "appframe.schema_make_literal")?,
+        fn_make_null: std.meta.declared_use(s, "appframe.schema_make_null")?,
+        fn_make_email: std.meta.declared_use(s, "appframe.schema_make_email")?,
+        fn_make_uuid: std.meta.declared_use(s, "appframe.schema_make_uuid")?,
+        fn_make_uuidv7: std.meta.declared_use(s, "appframe.schema_make_uuidv7")?,
+        fn_make_nullable: std.meta.declared_use(s, "appframe.schema_make_nullable")?,
+        fn_make_exact_optional: std.meta.declared_use(s, "appframe.schema_make_exact_optional")?,
+        fn_make_array: std.meta.declared_use(s, "appframe.schema_make_array")?,
+        fn_make_min: std.meta.declared_use(s, "appframe.schema_make_min")?,
+        fn_make_max: std.meta.declared_use(s, "appframe.schema_make_max")?,
+        fn_make_regex: std.meta.declared_use(s, "appframe.schema_make_regex")?,
+        fn_make_recursive_ref: std.meta.declared_use(s, "appframe.schema_make_recursive_ref")?,
+    }
+}
+
+priv fn sc_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn sc_expect_str(owner: str, arg: std.meta.AttrArg) -> str fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Str { value } => value.clone(),
+        _ => fail sc_refuse(owner, "attribute key `${arg.key}` must be a string literal"),
+    }
+}
+
+priv fn sc_expect_bool(owner: str, arg: std.meta.AttrArg) -> bool fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Bool { value } => value,
+        _ => fail sc_refuse(owner, "attribute key `${arg.key}` must be a boolean literal"),
+    }
+}
+
+priv fn sc_expect_int(owner: str, arg: std.meta.AttrArg) -> i64 fails { std.meta.Refused } {
+    match arg.value {
+        std.meta.AttrValue.Int { value } => value,
+        _ => fail sc_refuse(owner, "attribute key `${arg.key}` must be an integer literal"),
+    }
+}
+
+priv fn sc_parse_bound(owner: str, key: str, raw: str) -> i64 fails { std.meta.Refused } {
+    try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail sc_refuse(owner, "invalid integer literal `${raw}` for `${key}` on `${owner}`"),
+    }
+}
+
+priv fn sc_check_rename_all(owner: str, raw: str) fails { std.meta.Refused } {
+    if raw.is_empty()
+        || raw == "camelCase"
+        || raw == "snake_case"
+        || raw == "PascalCase"
+        || raw == "kebab-case"
+        || raw == "SCREAMING_SNAKE_CASE"
+    {
+        return
+    }
+    fail sc_refuse(
+        owner,
+        "unknown `rename_all` value `${raw}`; expected `camelCase`, `snake_case`, `PascalCase`, `kebab-case`, or `SCREAMING_SNAKE_CASE`",
+    )
+}
+
+priv fn sc_parse_container_attrs(owner: str, attrs: Vec<std.meta.AttrArg>) -> ScContainerAttrs fails { std.meta.Refused } {
+    let out = ScContainerAttrs {
+        name: "",
+        rename_all: "",
+        description: "",
+        inline: false,
+        brand: false,
+        transparent: false,
+        tag: "",
+        content: "",
+        untagged: false,
+    }
+    for arg in attrs {
+        if arg.key == "name" { out.name = sc_expect_str(owner, arg)? }
+        else if arg.key == "rename_all" { out.rename_all = sc_expect_str(owner, arg)? }
+        else if arg.key == "description" { out.description = sc_expect_str(owner, arg)? }
+        else if arg.key == "inline" { out.inline = sc_expect_bool(owner, arg)? }
+        else if arg.key == "brand" { out.brand = sc_expect_bool(owner, arg)? }
+        else if arg.key == "transparent" { out.transparent = sc_expect_bool(owner, arg)? }
+        else if arg.key == "tag" { out.tag = sc_expect_str(owner, arg)? }
+        else if arg.key == "content" { out.content = sc_expect_str(owner, arg)? }
+        else if arg.key == "untagged" { out.untagged = sc_expect_bool(owner, arg)? }
+        else {
+            fail sc_refuse(owner, "unexpected container `@appframe.Schema` key `${arg.key}`")
+        }
+    }
+    sc_check_rename_all(owner, out.rename_all)?
+    if out.untagged && (!out.tag.is_empty() || !out.content.is_empty()) {
+        fail sc_refuse(owner, "`untagged: true` cannot be combined with `tag` or `content`")
+    }
+    if !out.content.is_empty() && out.tag.is_empty() {
+        fail sc_refuse(owner, "`content` requires `tag`")
+    }
+    if out.brand && out.inline {
+        fail sc_refuse(owner, "`brand: true` cannot be combined with `inline: true`")
+    }
+    out
+}
+
+priv fn sc_parse_variant_attrs(vname: str, attrs: Vec<std.meta.AttrArg>) -> ScVariantAttrs fails { std.meta.Refused } {
+    let out = ScVariantAttrs { rename: "", rename_all: "", skip: false }
+    for arg in attrs {
+        if arg.key == "rename" { out.rename = sc_expect_str(vname, arg)? }
+        else if arg.key == "rename_all" { out.rename_all = sc_expect_str(vname, arg)? }
+        else if arg.key == "skip" { out.skip = sc_expect_bool(vname, arg)? }
+        else {
+            fail sc_refuse(vname, "unexpected variant `@appframe.Schema` key `${arg.key}`")
+        }
+    }
+    sc_check_rename_all(vname, out.rename_all)?
+    out
+}
+
+priv fn sc_parse_field_attrs(fname: str, attrs: Vec<std.meta.AttrArg>) -> ScFieldAttrs fails { std.meta.Refused } {
+    let out = ScFieldAttrs {
+        rename: "",
+        skip: false,
+        optional: false,
+        nullable: false,
+        recursive: false,
+        flatten: false,
+        email: false,
+        uuid: false,
+        uuidv7: false,
+        min_len: -1i64,
+        max_len: -1i64,
+        min: "",
+        max: "",
+        pattern: "",
+    }
+    for arg in attrs {
+        if arg.key == "rename" { out.rename = sc_expect_str(fname, arg)? }
+        else if arg.key == "skip" { out.skip = sc_expect_bool(fname, arg)? }
+        else if arg.key == "optional" { out.optional = sc_expect_bool(fname, arg)? }
+        else if arg.key == "nullable" { out.nullable = sc_expect_bool(fname, arg)? }
+        else if arg.key == "recursive" { out.recursive = sc_expect_bool(fname, arg)? }
+        else if arg.key == "flatten" { out.flatten = sc_expect_bool(fname, arg)? }
+        else if arg.key == "email" { out.email = sc_expect_bool(fname, arg)? }
+        else if arg.key == "uuid" { out.uuid = sc_expect_bool(fname, arg)? }
+        else if arg.key == "uuidv7" { out.uuidv7 = sc_expect_bool(fname, arg)? }
+        else if arg.key == "min_len" {
+            let v = sc_expect_int(fname, arg)?
+            if v < -1i64 {
+                fail sc_refuse(fname, "`min_len` on `${fname}` must be >= 0 (or -1 to unset)")
+            }
+            out.min_len = v
+        } else if arg.key == "max_len" {
+            let v = sc_expect_int(fname, arg)?
+            if v < -1i64 {
+                fail sc_refuse(fname, "`max_len` on `${fname}` must be >= 0 (or -1 to unset)")
+            }
+            out.max_len = v
+        } else if arg.key == "min" { out.min = sc_expect_str(fname, arg)? }
+        else if arg.key == "max" { out.max = sc_expect_str(fname, arg)? }
+        else if arg.key == "pattern" { out.pattern = sc_expect_str(fname, arg)? }
+        else {
+            fail sc_refuse(fname, "unexpected field `@appframe.Schema` key `${arg.key}`")
+        }
+    }
+    if out.skip && out.flatten {
+        fail sc_refuse(fname, "`skip: true` on `${fname}` cannot be combined with `flatten: true`")
+    }
+    out
+}
+
+// ── Name casing helper ──────────────────────────────────────────────────────────────────────
+
+priv fn sc_is_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn sc_is_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn sc_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn sc_to_lower(b: u8) -> u8 { if sc_is_upper(b) { b + 32u8 } else { b } }
+priv fn sc_to_upper(b: u8) -> u8 { if sc_is_lower(b) { b - 32u8 } else { b } }
+
+priv fn sc_split_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 95u8 || b == 45u8 {
+            if cur.len() > 0u64 {
+                words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+                cur.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        let split_before = if cur.len() > 0u64 && sc_is_upper(b) {
+            let prev = s.byte(i - 1u64)
+            let next_is_lower = (i + 1u64 < n) && sc_is_lower(s.byte(i + 1u64))
+            sc_is_lower(prev) || sc_is_digit(prev) || (sc_is_upper(prev) && next_is_lower)
+        } else {
+            false
+        }
+        if split_before {
+            words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+            cur.clear()
+        }
+        cur.push_byte(sc_to_lower(b))
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        words.push(try { cur.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+    words
+}
+
+priv fn sc_rename_all(name: str, mode: str) -> str {
+    let base = if name.starts_with("r#") { name[2u64..name.len()] } else { name }
+    if mode.is_empty() {
+        return base.clone()
+    }
+    let words = sc_split_words(base)
+    if words.is_empty() {
+        return base.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 4u64)
+    let wi: u64 = 0u64
+    for w in words {
+        if mode == "snake_case" {
+            if wi > 0u64 { out.push_byte(95u8) }
+            out.push_bytes(std.bytes.of_str(w))
+        } else if mode == "SCREAMING_SNAKE_CASE" {
+            if wi > 0u64 { out.push_byte(95u8) }
+            let bi: u64 = 0u64
+            while bi < w.len() {
+                out.push_byte(sc_to_upper(w.byte(bi)))
+                bi = bi + 1u64
+            }
+        } else if mode == "kebab-case" {
+            if wi > 0u64 { out.push_byte(45u8) }
+            out.push_bytes(std.bytes.of_str(w))
+        } else if mode == "camelCase" {
+            if wi == 0u64 {
+                out.push_bytes(std.bytes.of_str(w))
+            } else {
+                let bi: u64 = 0u64
+                while bi < w.len() {
+                    let b = w.byte(bi)
+                    out.push_byte(if bi == 0u64 { sc_to_upper(b) } else { b })
+                    bi = bi + 1u64
+                }
+            }
+        } else if mode == "PascalCase" {
+            let bi: u64 = 0u64
+            while bi < w.len() {
+                let b = w.byte(bi)
+                out.push_byte(if bi == 0u64 { sc_to_upper(b) } else { b })
+                bi = bi + 1u64
+            }
+        }
+        wi = wi + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+}
+
+priv fn sc_is_named(s: std.meta.Schema, def: std.meta.Def, full: str, short: str) -> bool {
+    let info = std.meta.def_info(s, def)
+    info.path == full || info.name == full || (info.name == short && info.path.is_empty())
+}
+
+// ── AST builder helpers ─────────────────────────────────────────────────────────────────────
+
+priv fn sc_str(mut b: std.meta.Builder, value: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } })
+}
+
+priv fn sc_bool(mut b: std.meta.Builder, value: bool) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } })
+}
+
+priv fn sc_i64(mut b: std.meta.Builder, value: i64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value } })
+}
+
+priv fn sc_call(mut b: std.meta.Builder, callee: std.meta.Def, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [], has_member: false, member: "", args })
+}
+
+priv fn sc_read(v: std.meta.Expr) -> std.meta.CallArg { std.meta.read_arg(v) }
+priv fn sc_move(v: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value: v } }
+priv fn sc_inout(v: std.meta.Expr) -> std.meta.CallArg { std.meta.inout_arg(v) }
+
+priv fn sc_let(mut b: std.meta.Builder, name: str, ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty, value, name: name.clone(), body })
+}
+
+priv fn sc_seq(mut b: std.meta.Builder, first: std.meta.Expr, next: std.meta.Expr) -> std.meta.Expr {
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    sc_let(mut b, "_sc_stmt", unit_ty, first, next)
+}
+
+priv fn sc_seq_with_tail(mut b: std.meta.Builder, stmts: Vec<std.meta.Expr>, tail: std.meta.Expr) -> std.meta.Expr {
+    let acc = tail
+    let i = stmts.len()
+    while i > 0u64 {
+        acc = sc_seq(mut b, stmts[i - 1u64], acc)
+        i = i - 1u64
+    }
+    acc
+}
+
+priv fn sc_build_type_schema(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: ScUses,
+    ty: std.meta.Ty,
+    recursive: bool,
+    schema_name: str,
+) -> std.meta.Expr {
+    if recursive {
+        match b.types[ty.id] {
+            std.meta.TyNode.Named { def, args } => {
+                if args.len() == 1u64 {
+                    if sc_is_named(s, def, "std.Option", "Option") {
+                        let inner = sc_build_type_schema(mut b, s, uses, args[0], true, schema_name)
+                        return sc_call(mut b, uses.fn_make_nullable, [sc_move(inner)])
+                    }
+                    if sc_is_named(s, def, "std.Vec", "Vec") {
+                        let inner = sc_build_type_schema(mut b, s, uses, args[0], true, schema_name)
+                        return sc_call(mut b, uses.fn_make_array, [sc_move(inner)])
+                    }
+                    if sc_is_named(s, def, "std.Box", "Box") {
+                        return sc_build_type_schema(mut b, s, uses, args[0], true, schema_name)
+                    }
+                }
+                if args.is_empty() {
+                    let target_name = if def.id == s.target.id {
+                        schema_name.clone()
+                    } else {
+                        std.meta.def_info(s, def).name.clone()
+                    }
+                    return sc_call(mut b, uses.fn_make_recursive_ref, [sc_read(sc_str(mut b, target_name))])
+                }
+            },
+            _ => {},
+        }
+    }
+    std.meta.trait_call_typed(mut b, s.trait_def, "schema", [ty], [])
+}
+
+priv fn sc_apply_refinements(
+    mut b: std.meta.Builder,
+    uses: ScUses,
+    owner: str,
+    base: std.meta.Expr,
+    attrs: ScFieldAttrs,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let expr = base
+    if attrs.email {
+        expr = sc_call(mut b, uses.fn_make_email, [])
+    } else if attrs.uuidv7 {
+        expr = sc_call(mut b, uses.fn_make_uuidv7, [])
+    } else if attrs.uuid {
+        expr = sc_call(mut b, uses.fn_make_uuid, [])
+    }
+    if attrs.min_len >= 0i64 {
+        expr = sc_call(mut b, uses.fn_make_min, [sc_move(expr), sc_read(sc_i64(mut b, attrs.min_len))])
+    }
+    if !attrs.min.is_empty() {
+        let n = sc_parse_bound(owner, "min", attrs.min)?
+        expr = sc_call(mut b, uses.fn_make_min, [sc_move(expr), sc_read(sc_i64(mut b, n))])
+    }
+    if attrs.max_len >= 0i64 {
+        expr = sc_call(mut b, uses.fn_make_max, [sc_move(expr), sc_read(sc_i64(mut b, attrs.max_len))])
+    }
+    if !attrs.max.is_empty() {
+        let n = sc_parse_bound(owner, "max", attrs.max)?
+        expr = sc_call(mut b, uses.fn_make_max, [sc_move(expr), sc_read(sc_i64(mut b, n))])
+    }
+    if !attrs.pattern.is_empty() {
+        expr = sc_call(mut b, uses.fn_make_regex, [
+            sc_move(expr),
+            sc_read(sc_str(mut b, attrs.pattern)),
+            sc_read(sc_str(mut b, "")),
+        ])
+    }
+    expr
+}
+
+priv fn sc_has_refinements(a: ScFieldAttrs) -> bool {
+    a.email || a.uuid || a.uuidv7 || a.min_len >= 0i64 || a.max_len >= 0i64 || !a.min.is_empty() || !a.max.is_empty() || !a.pattern.is_empty()
+}
+
+priv enum ScFieldWrap {
+    None { inner: std.meta.Ty },
+    Opt { inner: std.meta.Ty },
+    Patch { inner: std.meta.Ty },
+    Sel { inner: std.meta.Ty },
+}
+
+priv fn sc_unwrap_field_wrap(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> ScFieldWrap {
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() == 1u64 {
+                if sc_is_named(s, def, "std.Option", "Option") {
+                    return ScFieldWrap.Opt { inner: args[0] }
+                }
+                if sc_is_named(s, def, "std.FieldPatch", "FieldPatch") {
+                    return ScFieldWrap.Patch { inner: args[0] }
+                }
+                if sc_is_named(s, def, "appframe.Selected", "Selected") {
+                    return ScFieldWrap.Sel { inner: args[0] }
+                }
+            }
+            ScFieldWrap.None { inner: ty }
+        },
+        _ => ScFieldWrap.None { inner: ty },
+    }
+}
+
+priv fn sc_build_field_value_schema(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: ScUses,
+    owner: str,
+    ty: std.meta.Ty,
+    attrs: ScFieldAttrs,
+    schema_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let expr: std.meta.Expr = if sc_has_refinements(attrs) {
+        match sc_unwrap_field_wrap(b, s, ty) {
+            ScFieldWrap.Opt { inner } => {
+                let inner_base = sc_build_type_schema(mut b, s, uses, inner, attrs.recursive, schema_name)
+                let refined = sc_apply_refinements(mut b, uses, owner, inner_base, attrs)?
+                sc_call(mut b, uses.fn_make_nullable, [sc_move(refined)])
+            },
+            ScFieldWrap.Patch { inner } => {
+                let inner_base = sc_build_type_schema(mut b, s, uses, inner, attrs.recursive, schema_name)
+                let refined = sc_apply_refinements(mut b, uses, owner, inner_base, attrs)?
+                let nulled = sc_call(mut b, uses.fn_make_nullable, [sc_move(refined)])
+                sc_call(mut b, uses.fn_make_exact_optional, [sc_move(nulled)])
+            },
+            ScFieldWrap.Sel { inner } => {
+                let inner_base = sc_build_type_schema(mut b, s, uses, inner, attrs.recursive, schema_name)
+                let refined = sc_apply_refinements(mut b, uses, owner, inner_base, attrs)?
+                sc_call(mut b, uses.fn_make_exact_optional, [sc_move(refined)])
+            },
+            ScFieldWrap.None { inner } => {
+                let base = sc_build_type_schema(mut b, s, uses, inner, attrs.recursive, schema_name)
+                sc_apply_refinements(mut b, uses, owner, base, attrs)?
+            },
+        }
+    } else {
+        sc_build_type_schema(mut b, s, uses, ty, attrs.recursive, schema_name)
+    }
+
+    if attrs.nullable {
+        let already_opt = sc_unwrap_field_wrap(b, s, ty) is ScFieldWrap.Opt { .. }
+        if !already_opt {
+            expr = sc_call(mut b, uses.fn_make_nullable, [sc_move(expr)])
+        }
+    }
+    expr
+}
+
+priv fn sc_build_named_obj(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: ScUses,
+    fields: Vec<std.meta.Field>,
+    rename_all: str,
+    schema_name: str,
+    move extra_stmts: Vec<std.meta.Expr>,
+    vec_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let field_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_schema_field, args: [] })
+    let vec_field_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_vec, args: [field_ty] })
+
+    let stmts: Vec<std.meta.Expr> = extra_stmts
+    for f in fields {
+        let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+        if fattrs.skip { continue }
+        if fattrs.flatten {
+            let flat_expr = sc_build_type_schema(mut b, s, uses, f.ty, false, schema_name)
+            stmts.push(sc_call(mut b, uses.fn_push_flattened, [
+                sc_inout(std.meta.local(mut b, vec_name)),
+                sc_read(flat_expr),
+            ]))
+            continue
+        }
+        let wire_name = if !fattrs.rename.is_empty() {
+            fattrs.rename.clone()
+        } else {
+            sc_rename_all(f.name, rename_all)
+        }
+        let val_expr = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+        stmts.push(sc_call(mut b, uses.fn_push_field, [
+            sc_inout(std.meta.local(mut b, vec_name)),
+            sc_read(sc_str(mut b, wire_name)),
+            sc_move(val_expr),
+            sc_read(sc_bool(mut b, fattrs.optional)),
+        ]))
+    }
+
+    let make_obj = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vec_name))])
+    let body = sc_seq_with_tail(mut b, stmts, make_obj)
+    let init_vec = sc_call(mut b, uses.fn_new_fields, [])
+    sc_let(mut b, vec_name, vec_field_ty, init_vec, body)
+}
+
+priv fn sc_build_tuple_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: ScUses,
+    fields: Vec<std.meta.Field>,
+    schema_name: str,
+    vec_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let expr_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_schema_expr, args: [] })
+    let vec_expr_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_vec, args: [expr_ty] })
+    let stmts: Vec<std.meta.Expr> = []
+    for f in fields {
+        let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+        let item_expr = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+        stmts.push(sc_call(mut b, uses.fn_push_expr, [
+            sc_inout(std.meta.local(mut b, vec_name)),
+            sc_move(item_expr),
+        ]))
+    }
+    let make_tup = sc_call(mut b, uses.fn_make_tuple, [sc_move(std.meta.local(mut b, vec_name))])
+    let body = sc_seq_with_tail(mut b, stmts, make_tup)
+    sc_let(mut b, vec_name, vec_expr_ty, sc_call(mut b, uses.fn_new_exprs, []), body)
+}
+
+priv fn sc_build_enum_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    uses: ScUses,
+    variants: Vec<std.meta.Variant>,
+    container: ScContainerAttrs,
+    schema_name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if container.brand {
+        fail sc_refuse(schema_name, "`brand: true` is not supported on enums")
+    }
+    let active_indices: Vec<u64> = []
+    let active_attrs: Vec<ScVariantAttrs> = []
+    let all_unit = true
+    let raw_vi: u64 = 0u64
+    for v in variants {
+        let vattrs = sc_parse_variant_attrs(v.name, v.attrs)?
+        if vattrs.skip {
+            raw_vi = raw_vi + 1u64
+            continue
+        }
+        if !v.fields.is_empty() { all_unit = false }
+        active_indices.push(raw_vi)
+        active_attrs.push(vattrs)
+        raw_vi = raw_vi + 1u64
+    }
+    if active_indices.is_empty() {
+        fail sc_refuse(schema_name, "`Schema` cannot be derived for an enum with no active variants")
+    }
+
+    // Unit-only enum with no tagging flags -> SchemaExpr.Enum
+    if all_unit && container.tag.is_empty() && container.content.is_empty() && !container.untagged {
+        let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        let vec_str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_vec, args: [str_ty] })
+        let stmts: Vec<std.meta.Expr> = []
+        let i: u64 = 0u64
+        while i < active_indices.len() {
+            let v = variants[active_indices[i]]
+            let va = active_attrs[i]
+            let vname = if !va.rename.is_empty() { va.rename.clone() } else { sc_rename_all(v.name, container.rename_all) }
+            stmts.push(sc_call(mut b, uses.fn_push_str, [
+                sc_inout(std.meta.local(mut b, "_sc_vals")),
+                sc_read(sc_str(mut b, vname)),
+            ]))
+            i = i + 1u64
+        }
+        let make_e = sc_call(mut b, uses.fn_make_enum, [sc_move(std.meta.local(mut b, "_sc_vals"))])
+        let body = sc_seq_with_tail(mut b, stmts, make_e)
+        return sc_let(mut b, "_sc_vals", vec_str_ty, sc_call(mut b, uses.fn_new_strs, []), body)
+    }
+
+    let expr_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_schema_expr, args: [] })
+    let vec_expr_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_vec, args: [expr_ty] })
+    let field_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_schema_field, args: [] })
+    let vec_field_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: uses.ty_vec, args: [field_ty] })
+
+    let member_stmts: Vec<std.meta.Expr> = []
+    let vi: u64 = 0u64
+    while vi < active_indices.len() {
+        let v = variants[active_indices[vi]]
+        let va = active_attrs[vi]
+        let vname = if !va.rename.is_empty() { va.rename.clone() } else { sc_rename_all(v.name, container.rename_all) }
+        let eff_rename = if !va.rename_all.is_empty() { va.rename_all.clone() } else { container.rename_all.clone() }
+        let is_pos = v.positional || std.meta.is_positional(v.fields.view_of())
+        let vf_vec = "_sc_vf_${vi}"
+
+        let member_expr: std.meta.Expr = if !container.tag.is_empty() && container.content.is_empty() {
+            // Internally tagged: { <tag>: Literal(vname), ...variant fields }
+            let tag_lit = sc_call(mut b, uses.fn_make_literal, [sc_read(sc_str(mut b, vname))])
+            let tag_push = sc_call(mut b, uses.fn_push_field, [
+                sc_inout(std.meta.local(mut b, vf_vec)),
+                sc_read(sc_str(mut b, container.tag)),
+                sc_move(tag_lit),
+                sc_read(sc_bool(mut b, false)),
+            ])
+            if v.fields.is_empty() {
+                let tail = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vf_vec))])
+                sc_let(mut b, vf_vec, vec_field_ty, sc_call(mut b, uses.fn_new_fields, []), sc_seq(mut b, tag_push, tail))
+            } else if !is_pos {
+                sc_build_named_obj(mut b, s, uses, v.fields, eff_rename, schema_name, [tag_push], vf_vec)?
+            } else if v.fields.len() == 1u64 {
+                let f = v.fields[0]
+                let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                let inner = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                let flat_push = sc_call(mut b, uses.fn_push_flattened, [
+                    sc_inout(std.meta.local(mut b, vf_vec)),
+                    sc_read(inner),
+                ])
+                let tail = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vf_vec))])
+                let body = sc_seq_with_tail(mut b, [tag_push, flat_push], tail)
+                sc_let(mut b, vf_vec, vec_field_ty, sc_call(mut b, uses.fn_new_fields, []), body)
+            } else {
+                fail sc_refuse(v.name, "internally tagged enum tuple variants may only have a single field")
+            }
+        } else if !container.tag.is_empty() && !container.content.is_empty() {
+            // Adjacently tagged: { <tag>: Literal(vname)[, <content>: payload] }
+            let tag_lit = sc_call(mut b, uses.fn_make_literal, [sc_read(sc_str(mut b, vname))])
+            let tag_push = sc_call(mut b, uses.fn_push_field, [
+                sc_inout(std.meta.local(mut b, vf_vec)),
+                sc_read(sc_str(mut b, container.tag)),
+                sc_move(tag_lit),
+                sc_read(sc_bool(mut b, false)),
+            ])
+            if v.fields.is_empty() {
+                let tail = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vf_vec))])
+                sc_let(mut b, vf_vec, vec_field_ty, sc_call(mut b, uses.fn_new_fields, []), sc_seq(mut b, tag_push, tail))
+            } else {
+                let payload: std.meta.Expr = if !is_pos {
+                    sc_build_named_obj(mut b, s, uses, v.fields, eff_rename, schema_name, [], "_sc_vp_${vi}")?
+                } else if v.fields.len() == 1u64 {
+                    let f = v.fields[0]
+                    let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                    sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                } else {
+                    sc_build_tuple_expr(mut b, s, uses, v.fields, schema_name, "_sc_vt_${vi}")?
+                }
+                let content_push = sc_call(mut b, uses.fn_push_field, [
+                    sc_inout(std.meta.local(mut b, vf_vec)),
+                    sc_read(sc_str(mut b, container.content)),
+                    sc_move(payload),
+                    sc_read(sc_bool(mut b, false)),
+                ])
+                let tail = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vf_vec))])
+                let body = sc_seq_with_tail(mut b, [tag_push, content_push], tail)
+                sc_let(mut b, vf_vec, vec_field_ty, sc_call(mut b, uses.fn_new_fields, []), body)
+            }
+        } else if container.untagged {
+            // Untagged union
+            if v.fields.is_empty() {
+                sc_call(mut b, uses.fn_make_null, [])
+            } else if !is_pos {
+                sc_build_named_obj(mut b, s, uses, v.fields, eff_rename, schema_name, [], vf_vec)?
+            } else if v.fields.len() == 1u64 {
+                let f = v.fields[0]
+                let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+            } else {
+                sc_build_tuple_expr(mut b, s, uses, v.fields, schema_name, "_sc_vt_${vi}")?
+            }
+        } else {
+            // Default externally tagged: unit -> Literal(vname), data -> { <vname>: payload }
+            if v.fields.is_empty() {
+                sc_call(mut b, uses.fn_make_literal, [sc_read(sc_str(mut b, vname))])
+            } else {
+                let payload: std.meta.Expr = if !is_pos {
+                    sc_build_named_obj(mut b, s, uses, v.fields, eff_rename, schema_name, [], "_sc_vp_${vi}")?
+                } else if v.fields.len() == 1u64 {
+                    let f = v.fields[0]
+                    let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                    sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                } else {
+                    sc_build_tuple_expr(mut b, s, uses, v.fields, schema_name, "_sc_vt_${vi}")?
+                }
+                let p_push = sc_call(mut b, uses.fn_push_field, [
+                    sc_inout(std.meta.local(mut b, vf_vec)),
+                    sc_read(sc_str(mut b, vname)),
+                    sc_move(payload),
+                    sc_read(sc_bool(mut b, false)),
+                ])
+                let tail = sc_call(mut b, uses.fn_make_obj, [sc_move(std.meta.local(mut b, vf_vec))])
+                sc_let(mut b, vf_vec, vec_field_ty, sc_call(mut b, uses.fn_new_fields, []), sc_seq(mut b, p_push, tail))
+            }
+        }
+
+        member_stmts.push(sc_call(mut b, uses.fn_push_expr, [
+            sc_inout(std.meta.local(mut b, "_sc_members")),
+            sc_move(member_expr),
+        ]))
+        vi = vi + 1u64
+    }
+
+    let make_union = if !container.tag.is_empty() {
+        sc_call(mut b, uses.fn_make_discriminated, [
+            sc_read(sc_str(mut b, container.tag)),
+            sc_move(std.meta.local(mut b, "_sc_members")),
+        ])
+    } else {
+        sc_call(mut b, uses.fn_make_union, [sc_move(std.meta.local(mut b, "_sc_members"))])
+    }
+    let body = sc_seq_with_tail(mut b, member_stmts, make_union)
+    sc_let(mut b, "_sc_members", vec_expr_ty, sc_call(mut b, uses.fn_new_exprs, []), body)
+}
+
+priv fn sc_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "appframe.Schema")?
+    let std.meta.DefInfo { name: short_name, shape, .. } = std.meta.def_info(s, s.target)
+    let container = sc_parse_container_attrs(short_name, std.meta.def_attrs(s, s.target))?
+    let schema_name = if !container.name.is_empty() { container.name.clone() } else { short_name.clone() }
+    let uses = sc_load_uses(s)?
+    let b = std.meta.builder(s)
+
+    let final_expr: std.meta.Expr = match shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            if fields.is_empty() {
+                if container.transparent {
+                    fail sc_refuse(short_name, "`transparent: true` requires a single-field struct")
+                }
+                let null_e = sc_call(mut b, uses.fn_make_null, [])
+                if container.brand {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(null_e),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                } else if container.inline {
+                    null_e
+                } else {
+                    sc_call(mut b, uses.fn_make_named, [
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_move(null_e),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                }
+            } else if container.transparent {
+                if fields.len() != 1u64 {
+                    fail sc_refuse(short_name, "`transparent: true` requires a single-field struct")
+                }
+                let f = fields[0]
+                let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                let inner = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                if container.brand {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(inner),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                } else {
+                    inner
+                }
+            } else if container.brand && fields.len() == 1u64 && std.meta.is_positional(fields.view_of()) {
+                let f = fields[0]
+                let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                let inner = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                if container.description.is_empty() {
+                    sc_call(mut b, uses.fn_make_brand_primitive, [
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_move(inner),
+                    ])
+                } else {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(inner),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                }
+            } else if container.brand && fields.len() == 1u64 && !std.meta.is_positional(fields.view_of()) {
+                // Single-field named struct with brand: true uses brand_primitive on inner field.
+                let f = fields[0]
+                let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                let inner = sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                if container.description.is_empty() {
+                    sc_call(mut b, uses.fn_make_brand_primitive, [
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_move(inner),
+                    ])
+                } else {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(inner),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                }
+            } else if std.meta.is_positional(fields.view_of()) {
+                let body = if fields.len() == 1u64 {
+                    let f = fields[0]
+                    let fattrs = sc_parse_field_attrs(f.name, f.attrs)?
+                    sc_build_field_value_schema(mut b, s, uses, f.name, f.ty, fattrs, schema_name)?
+                } else {
+                    sc_build_tuple_expr(mut b, s, uses, fields, schema_name, "_sc_items")?
+                }
+                if container.brand {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(body),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                } else if container.inline {
+                    body
+                } else {
+                    sc_call(mut b, uses.fn_make_named, [
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_move(body),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                }
+            } else {
+                let body = sc_build_named_obj(mut b, s, uses, fields, container.rename_all, schema_name, [], "_sc_fields")?
+                if container.brand {
+                    sc_call(mut b, uses.fn_make_branded, [
+                        sc_move(body),
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                } else if container.inline {
+                    body
+                } else {
+                    sc_call(mut b, uses.fn_make_named, [
+                        sc_read(sc_str(mut b, schema_name)),
+                        sc_move(body),
+                        sc_read(sc_str(mut b, container.description)),
+                    ])
+                }
+            }
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            if container.transparent {
+                fail sc_refuse(short_name, "`transparent: true` is only supported on single-field structs")
+            }
+            let body = sc_build_enum_expr(mut b, s, uses, variants, container, schema_name)?
+            if container.inline {
+                body
+            } else {
+                sc_call(mut b, uses.fn_make_named, [
+                    sc_read(sc_str(mut b, schema_name)),
+                    sc_move(body),
+                    sc_read(sc_str(mut b, container.description)),
+                ])
+            }
+        },
+        _ => fail sc_refuse("", "`@derive(appframe.Schema)` can only be applied to a `struct` or `enum`"),
+    }
+
+    std.meta.emit_one(b, "schema", .Default, final_expr)
+}
+
+/// Deriver entry point referenced by `@deriver(derive_schema, ...)` on [[Schema]].
+@budget(max_steps: 20000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        sc_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

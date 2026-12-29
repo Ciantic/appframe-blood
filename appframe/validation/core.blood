@@ -1,0 +1,283 @@
+namespace appframe
+
+/// One structured validation failure, omitting `field` for root-level errors.
+@derive(Eq, Show, std.Json)
+pub struct ValidationError {
+    @std.Json(omit_empty)
+    pub field: Option<str> = .None,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn ValidationError.new(code: str, message: str) -> ValidationError {
+    ValidationError { field: .None, code: code.clone(), message: message.clone() }
+}
+
+pub fn ValidationError.for_field(field: str, code: str, message: str) -> ValidationError {
+    ValidationError { field: .Some(field.clone()), code: code.clone(), message: message.clone() }
+}
+
+impl Schema for ValidationError {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.named(
+            "ValidationError",
+            SchemaExpr.obj(
+                [
+                    SchemaField.new("field", SchemaExpr.exact_optional(.String), false),
+                    SchemaField.new("code", .String, false),
+                    SchemaField.new("message", .String, false),
+                ],
+                .None,
+            ),
+            .None,
+        )
+    }
+}
+
+/// Accumulated list of validation failures returned by `validate`.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct ValidationErrors {
+    pub errors: Vec<ValidationError>,
+}
+
+pub fn ValidationErrors.new() -> ValidationErrors {
+    ValidationErrors { errors: [] }
+}
+
+pub fn ValidationErrors.from_vec(move errors: Vec<ValidationError>) -> ValidationErrors {
+    ValidationErrors { errors }
+}
+
+pub fn ValidationErrors.is_empty(e: ValidationErrors) -> bool {
+    e.errors.is_empty()
+}
+
+pub fn ValidationErrors.len(e: ValidationErrors) -> u64 {
+    e.errors.len()
+}
+
+pub fn ValidationErrors.push(mut e: ValidationErrors, move error: ValidationError) {
+    e.errors.push(move error)
+}
+
+pub fn ValidationErrors.extend(mut e: ValidationErrors, move errors: Vec<ValidationError>) {
+    for err in move errors {
+        e.errors.push(move err)
+    }
+}
+
+pub fn ValidationErrors.into_result(move e: ValidationErrors) -> Result<(), ValidationErrors> {
+    if e.errors.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+impl std.Default for ValidationErrors {
+    fn r#default() -> ValidationErrors {
+        ValidationErrors.new()
+    }
+}
+
+impl Schema for ValidationErrors {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.array(Schema.schema<ValidationError>())
+    }
+}
+
+priv enum PathSeg {
+    Field { name: str },
+    Index { index: u64 },
+}
+
+/// Validation accumulator tracking the current field/index path on a stack.
+pub struct ValidationContext {
+    priv path: Vec<PathSeg>,
+    pub errors: Vec<ValidationError>,
+}
+
+pub fn ValidationContext.new() -> ValidationContext {
+    ValidationContext { path: [], errors: [] }
+}
+
+pub fn ValidationContext.format_path(ctx: ValidationContext) -> Option<str> {
+    if ctx.path.is_empty() {
+        return .None
+    }
+    let out = ""
+    for seg in ctx.path {
+        match seg {
+            .Field { name } => {
+                if !out.is_empty() {
+                    out.push(".")
+                }
+                out.push(name)
+            },
+            .Index { index } => {
+                out.push("[${index}]")
+            },
+        }
+    }
+    .Some(out)
+}
+
+pub fn ValidationContext.error(mut ctx: ValidationContext, code: str, message: str) {
+    let field = ctx.format_path()
+    ctx.errors.push(ValidationError { field, code: code.clone(), message: message.clone() })
+}
+
+pub fn ValidationContext.error_at(mut ctx: ValidationContext, field: str, code: str, message: str) {
+    ctx.push_field(field)
+    ctx.error(code, message)
+    ctx.pop_path()
+}
+
+pub fn ValidationContext.check(mut ctx: ValidationContext, ok: bool, code: str, message: str) {
+    if !ok {
+        ctx.error(code, message)
+    }
+}
+
+pub fn ValidationContext.push_field(mut ctx: ValidationContext, name: str) {
+    ctx.path.push(.Field { name: name.clone() })
+}
+
+pub fn ValidationContext.push_index(mut ctx: ValidationContext, index: u64) {
+    ctx.path.push(.Index { index })
+}
+
+pub fn ValidationContext.pop_path(mut ctx: ValidationContext) {
+    let _ = try ctx.path.pop()
+}
+
+pub fn ValidationContext.with_field(mut ctx: ValidationContext, name: str, f: (mut ValidationContext) -> ()) {
+    ctx.push_field(name)
+    f(mut ctx)
+    ctx.pop_path()
+}
+
+pub fn ValidationContext.with_index(mut ctx: ValidationContext, index: u64, f: (mut ValidationContext) -> ()) {
+    ctx.push_index(index)
+    f(mut ctx)
+    ctx.pop_path()
+}
+
+pub fn ValidationContext.is_empty(ctx: ValidationContext) -> bool {
+    ctx.errors.is_empty()
+}
+
+pub fn ValidationContext.finish(move ctx: ValidationContext) -> Result<(), ValidationErrors> {
+    ValidationErrors.from_vec(move ctx.errors).into_result()
+}
+
+pub fn ValidationContext.into_errors(move ctx: ValidationContext) -> ValidationErrors {
+    ValidationErrors.from_vec(move ctx.errors)
+}
+
+/// Validates a value by appending structured errors into a `ValidationContext`.
+@deriver(
+    derive_validate,
+    attrs: ValidateAttrs,
+    uses: [
+        ValidateFields,
+        ValidationContext,
+        ValidationContext.push_field,
+        ValidationContext.push_index,
+        ValidationContext.pop_path,
+        rule_non_empty,
+        rule_trimmed_non_empty,
+        rule_min_length,
+        rule_max_length,
+        rule_min_value,
+        rule_max_value,
+        rule_finite,
+        rule_email,
+        rule_uuid,
+        rule_uuidv7,
+        rule_pattern,
+        std.Option,
+        std.FieldPatch,
+    ],
+)
+pub trait Validate {
+    fn validate_into(x: Self, mut ctx: ValidationContext)
+}
+
+/// Validates `x` into a fresh context and returns `Ok(())` or `Err(ValidationErrors)`.
+pub fn validate<T: Validate>(x: T) -> Result<(), ValidationErrors> {
+    let ctx = ValidationContext.new()
+    Validate.validate_into(x, mut ctx)
+    ValidationContext.finish(move ctx)
+}
+
+/// Validates `x` into a fresh context and fails with `ValidationErrors` on any error.
+pub fn validate_or_fail<T: Validate>(x: T) fails { ValidationErrors } {
+    let ctx = ValidationContext.new()
+    Validate.validate_into(x, mut ctx)
+    if !ctx.is_empty() {
+        fail ValidationContext.into_errors(move ctx)
+    }
+}
+
+/// Field-only validation hook for types that supply a manual `impl Validate` with cross-field checks.
+@deriver(
+    derive_validate_fields,
+    attr_owner: appframe.Validate,
+    uses: [
+        Validate,
+        ValidationContext,
+        ValidationContext.push_field,
+        ValidationContext.push_index,
+        ValidationContext.pop_path,
+        rule_non_empty,
+        rule_trimmed_non_empty,
+        rule_min_length,
+        rule_max_length,
+        rule_min_value,
+        rule_max_value,
+        rule_finite,
+        rule_email,
+        rule_uuid,
+        rule_uuidv7,
+        rule_pattern,
+        std.Option,
+        std.FieldPatch,
+    ],
+)
+pub trait ValidateFields {
+    fn validate_fields(x: Self, mut ctx: ValidationContext)
+}
+
+impl<T: Validate> Validate for Option<T> {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        if x is .Some(v) {
+            Validate.validate_into(v, mut ctx)
+        }
+    }
+}
+
+impl<T: Validate> Validate for Vec<T> {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        for i in 0..x.len() {
+            ctx.push_index(i)
+            Validate.validate_into(x[i], mut ctx)
+            ctx.pop_path()
+        }
+    }
+}
+
+impl<T: Validate> Validate for std.FieldPatch<T> {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        if x is .Set { value } {
+            Validate.validate_into(value, mut ctx)
+        }
+    }
+}
+
+impl<V: Validate> Validate for Map<str, V> {
+    fn validate_into(x: Self, mut ctx: ValidationContext) {
+        x.for_each { k, v =>
+            ctx.push_field(k)
+            Validate.validate_into(v, mut ctx)
+            ctx.pop_path()
+        }
+    }
+}

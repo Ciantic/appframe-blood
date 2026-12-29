@@ -22,23 +22,23 @@ Keep core pure-data layers strictly acyclic and capability-free (`caps: []`), wi
 
 ---
 
-## Phase 1: Schema & Validation Layers *(Planned — Next)*
+## Phase 1: Schema & Validation Layers *(Done)*
 
 Foundation layers with zero host capabilities (`caps: []`), unlocking API request validation, DB ↔ API error/schema sharing, and TypeScript/Zod SDK generation.
 
-- [ ] **`appframe/schema/`**:
-  - [ ] Target-neutral `SchemaExpr` AST, `SchemaField`, and nominal/brand helpers (`unwrap_nominal`, `brand_primitive`, `branded`)
-  - [ ] `Schema` trait + implementations for Blood primitives, `Option<T>`, `Vec<T>`, `Map<str, T>`, `std.Uuid`, `appframe.UuidV7`, `std.FieldPatch<T>`, `appframe.Selected<T>`, `std.json.Value`
-  - [ ] `SchemaRegistry` (post-order registration, conflict detection, `RecursiveRef` validation)
-  - [ ] `FilterOperator` enum and pure-data query metadata descriptors (`QueryRouteSpec`, `QueryEntitySpec`, `QueryFieldSpec`, `QueryRelationSpec`, `QueryRelationCardinality`)
-  - [ ] `@derive(appframe.Schema)` comptime deriver (`@appframe.Schema(...)` container/field/variant attributes + integration with `@appframe.Validate(...)` constraints)
-  - [ ] Bridge `appframe/db` (`QueryGraph` / `ModelMeta` → `QueryRouteSpec`, `Schema` impls for `DbType`, `MergeAction`, `MergeOutcome`)
-- [ ] **`appframe/validation/`**:
-  - [ ] `ValidationError` and `ValidationErrors` (with `std.Json` + `Schema` impls)
-  - [ ] `ValidationContext` with nested field (`a.b`) and index (`items[0]`) path tracking
-  - [ ] `Validate` and `ValidateFields` traits + container impls (`Option<T>`, `Vec<T>`, `std.FieldPatch<T>`, `Map<K, V>`)
-  - [ ] Built-in rules (`non_empty`, `trimmed_non_empty`, `min_length`, `max_length`, `min_value`, `max_value`, `finite`, `email`, `uuid`, `uuidv7`, `pattern` via Blood `regex` or pure matcher)
-  - [ ] `@derive(appframe.Validate)` and `@derive(appframe.ValidateFields)` comptime derivers (`@appframe.Validate(...)` rules, `dive`, `flatten`, `skip`, `custom`)
+- [x] **`appframe/schema/`**:
+  - [x] Target-neutral `SchemaExpr` AST, `SchemaField`, and nominal/brand helpers (`unwrap_nominal`, `brand_primitive`, `branded`)
+  - [x] `Schema` trait + implementations for Blood primitives, `Option<T>`, `Vec<T>`, `Map<K, V>`, `Box<T>`, `std.Uuid`, `appframe.UuidV7`, `std.FieldPatch<T>`, `appframe.Selected<T>`, `std.json.Value`
+  - [x] `SchemaRegistry` (post-order registration, conflict detection, `RecursiveRef` validation)
+  - [x] `FilterOperator` enum and pure-data query metadata descriptors (`QueryRouteSpec`, `QueryEntitySpec`, `QueryFieldSpec`, `QueryRelationSpec`, `QueryRelationCardinality`)
+  - [x] `@derive(appframe.Schema)` comptime deriver (`@appframe.Schema(...)` container/field/variant attributes and constraint keys)
+  - [x] Bridge `appframe/db` (`QueryGraph.route_spec`, `Schema` impls for `MutationAction` and `MutationResult`)
+- [x] **`appframe/validation/`**:
+  - [x] `ValidationError` and `ValidationErrors` (with `std.Json` + `Schema` impls)
+  - [x] `ValidationContext` with nested field (`a.b`) and index (`items[0]`) path tracking
+  - [x] `Validate` and `ValidateFields` traits + container impls (`Option<T>`, `Vec<T>`, `std.FieldPatch<T>`, `Map<str, V>`)
+  - [x] Built-in rules (`rule_non_empty`, `rule_trimmed_non_empty`, `rule_min_length`, `rule_max_length`, `rule_min_value`, `rule_max_value`, `rule_finite`, `rule_email`, `rule_uuid`, `rule_uuidv7`, `rule_pattern` via Blood `regex`)
+  - [x] `@derive(appframe.Validate)` and `@derive(appframe.ValidateFields)` comptime derivers (`@appframe.Validate(...)` rules, `dive`, `flatten`, `skip`)
 
 ---
 

@@ -1,0 +1,379 @@
+namespace appframe
+
+/// Convenience field descriptor for building `SchemaExpr.Object`.
+@derive(Eq, Show)
+pub struct SchemaField {
+    pub name: str,
+    pub schema: SchemaExpr,
+    pub optional: bool,
+}
+
+pub fn SchemaField.new(name: str, move schema: SchemaExpr, optional: bool) -> SchemaField {
+    SchemaField { name: name.clone(), schema, optional }
+}
+
+/// Target-neutral structured AST describing wire and domain schemas.
+///
+/// Blood does not have `i128`, so `BigIntString`, `Min`, and `Max` use `i64`.
+@derive(Eq, Show)
+pub enum SchemaExpr {
+    String,
+    Email,
+    Uuid,
+    UuidV7,
+    IsoDatetime { offset: bool },
+    IsoDate,
+    IsoTime,
+    Number,
+    Int,
+    BigIntString { min: Option<i64>, max: Option<i64> },
+    Boolean,
+    Null,
+    Unknown,
+    Literal { value: str },
+    Enum { values: Vec<str> },
+    Regex { inner: Box<SchemaExpr>, pattern: str, flags: str },
+    Min { inner: Box<SchemaExpr>, n: i64 },
+    Max { inner: Box<SchemaExpr>, n: i64 },
+    Nullable { inner: Box<SchemaExpr> },
+    Optional { inner: Box<SchemaExpr> },
+    ExactOptional { inner: Box<SchemaExpr> },
+    Array { inner: Box<SchemaExpr> },
+    Record { key: Box<SchemaExpr>, value: Box<SchemaExpr> },
+    Tuple { items: Vec<SchemaExpr> },
+    Object { fields: Vec<SchemaField>, catchall: Option<Box<SchemaExpr>> },
+    Union { members: Vec<SchemaExpr> },
+    DiscriminatedUnion { discriminator: str, members: Vec<SchemaExpr> },
+    Brand { inner: Box<SchemaExpr>, name: str },
+    Named { name: str, definition: Box<SchemaExpr>, description: Option<str> },
+    RecursiveRef { name: str },
+}
+
+impl std.Default for SchemaExpr {
+    fn r#default() -> SchemaExpr { .Unknown }
+}
+
+pub fn SchemaExpr.obj(move fields: Vec<SchemaField>, move catchall: Option<SchemaExpr>) -> SchemaExpr {
+    let boxed: Option<Box<SchemaExpr>> = match move catchall {
+        .Some(c) => .Some(Box.new(c)),
+        .None => .None,
+    }
+    .Object { fields, catchall: boxed }
+}
+
+pub fn SchemaExpr.nullable(move inner: SchemaExpr) -> SchemaExpr {
+    .Nullable { inner: Box.new(inner) }
+}
+
+pub fn SchemaExpr.optional(move inner: SchemaExpr) -> SchemaExpr {
+    .Optional { inner: Box.new(inner) }
+}
+
+pub fn SchemaExpr.exact_optional(move inner: SchemaExpr) -> SchemaExpr {
+    .ExactOptional { inner: Box.new(inner) }
+}
+
+pub fn SchemaExpr.array(move elem: SchemaExpr) -> SchemaExpr {
+    .Array { inner: Box.new(elem) }
+}
+
+pub fn SchemaExpr.min(move inner: SchemaExpr, n: i64) -> SchemaExpr {
+    .Min { inner: Box.new(inner), n }
+}
+
+pub fn SchemaExpr.max(move inner: SchemaExpr, n: i64) -> SchemaExpr {
+    .Max { inner: Box.new(inner), n }
+}
+
+pub fn SchemaExpr.regex(move inner: SchemaExpr, pattern: str, flags: str) -> SchemaExpr {
+    .Regex { inner: Box.new(inner), pattern: pattern.clone(), flags: flags.clone() }
+}
+
+pub fn SchemaExpr.named(name: str, move definition: SchemaExpr, move description: Option<str>) -> SchemaExpr {
+    .Named { name: name.clone(), definition: Box.new(definition), description }
+}
+
+pub fn SchemaExpr.recursive_ref(name: str) -> SchemaExpr {
+    .RecursiveRef { name: name.clone() }
+}
+
+/// Strips outer `Named` and `Brand` layers so wrapper types can apply their own brand.
+pub fn SchemaExpr.unwrap_nominal(expr: SchemaExpr) -> SchemaExpr {
+    match expr {
+        .Named { definition, .. } => definition.view().unwrap_nominal(),
+        .Brand { inner, .. } => inner.view().unwrap_nominal(),
+        other => other.clone(),
+    }
+}
+
+/// Wraps an inner schema in a branded `Named` definition, preserving outer `ExactOptional` or `Nullable`.
+pub fn SchemaExpr.brand_primitive(name: str, move inner: SchemaExpr) -> SchemaExpr {
+    let u = inner.unwrap_nominal()
+    match move u {
+        .ExactOptional { inner: x } => {
+            let base = x.view().unwrap_nominal()
+            SchemaExpr.named(
+                name,
+                SchemaExpr.exact_optional(.Brand { inner: Box.new(base), name: name.clone() }),
+                .None,
+            )
+        },
+        .Nullable { inner: x } => {
+            let base = x.view().unwrap_nominal()
+            SchemaExpr.named(
+                name,
+                SchemaExpr.nullable(.Brand { inner: Box.new(base), name: name.clone() }),
+                .None,
+            )
+        },
+        other => SchemaExpr.named(
+            name,
+            .Brand { inner: Box.new(other), name: name.clone() },
+            .None,
+        ),
+    }
+}
+
+/// Wraps an expression in a branded `Named` schema definition.
+pub fn SchemaExpr.branded(move expr: SchemaExpr, name: str, move description: Option<str>) -> SchemaExpr {
+    let base = expr.unwrap_nominal()
+    SchemaExpr.named(
+        name,
+        .Brand { inner: Box.new(base), name: name.clone() },
+        description,
+    )
+}
+
+/// Compact structural debug summary of a `SchemaExpr`.
+pub fn SchemaExpr.describe(expr: SchemaExpr) -> str {
+    match expr {
+        .String => "string",
+        .Email => "email",
+        .Uuid => "uuid",
+        .UuidV7 => "uuidv7",
+        .IsoDatetime { offset: true } => "isoDatetime(offset)",
+        .IsoDatetime { offset: false } => "isoDatetime",
+        .IsoDate => "isoDate",
+        .IsoTime => "isoTime",
+        .Number => "number",
+        .Int => "int",
+        .BigIntString { min, max } => "bigIntString(${fmt_opt_i64(min)}, ${fmt_opt_i64(max)})",
+        .Boolean => "boolean",
+        .Null => "null",
+        .Unknown => "unknown",
+        .Literal { value } => "literal(\"${value}\")",
+        .Enum { values } => {
+            let items: Vec<str> = []
+            for v in values { items.push("\"${v}\"") }
+            "enum([${std.text.join(items, ", ")}])"
+        },
+        .Regex { inner, pattern, flags } => "regex(${inner.view().describe()}, \"${pattern}\", \"${flags}\")",
+        .Min { inner, n } => "min(${inner.view().describe()}, ${n})",
+        .Max { inner, n } => "max(${inner.view().describe()}, ${n})",
+        .Nullable { inner } => "nullable(${inner.view().describe()})",
+        .Optional { inner } => "optional(${inner.view().describe()})",
+        .ExactOptional { inner } => "exactOptional(${inner.view().describe()})",
+        .Array { inner } => "array(${inner.view().describe()})",
+        .Record { key, value } => "record(${key.view().describe()}, ${value.view().describe()})",
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for el in items { parts.push(el.describe()) }
+            "tuple([${std.text.join(parts, ", ")}])"
+        },
+        .Object { fields, catchall } => {
+            let parts: Vec<str> = []
+            for f in fields {
+                let opt = if f.optional { "?" } else { "" }
+                parts.push("${f.name}${opt}: ${f.schema.describe()}")
+            }
+            let ca = match catchall {
+                .Some(c) => ", ...${c.view().describe()}",
+                .None => "",
+            }
+            "object({${std.text.join(parts, ", ")}${ca}})"
+        },
+        .Union { members } => {
+            let parts: Vec<str> = []
+            for m in members { parts.push(m.describe()) }
+            "union(${std.text.join(parts, " | ")})"
+        },
+        .DiscriminatedUnion { discriminator, members } => {
+            let parts: Vec<str> = []
+            for m in members { parts.push(m.describe()) }
+            "discriminatedUnion(\"${discriminator}\", ${std.text.join(parts, " | ")})"
+        },
+        .Brand { inner, name } => "brand(${inner.view().describe()}, \"${name}\")",
+        .Named { name, .. } => "named(\"${name}\")",
+        .RecursiveRef { name } => "recursiveRef(\"${name}\")",
+    }
+}
+
+priv fn fmt_opt_i64(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "Some(${n})",
+        .None => "None",
+    }
+}
+
+/// Collects `Named` and `RecursiveRef` names referenced directly at the surface of `expr`.
+pub fn SchemaExpr.collect_direct_refs(expr: SchemaExpr) -> Vec<str> {
+    let acc: Vec<str> = []
+    collect_direct_refs_aux(expr, mut acc)
+    acc
+}
+
+priv fn collect_direct_refs_aux(expr: SchemaExpr, mut acc: Vec<str>) {
+    match expr {
+        .Named { name, .. } | .RecursiveRef { name } => {
+            if !acc.contains(name) { acc.push(name.clone()) }
+        },
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Brand { inner, .. } => collect_direct_refs_aux(inner.view(), mut acc),
+        .Record { key, value } => {
+            collect_direct_refs_aux(key.view(), mut acc)
+            collect_direct_refs_aux(value.view(), mut acc)
+        },
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items { collect_direct_refs_aux(el, mut acc) }
+        },
+        .Object { fields, catchall } => {
+            for f in fields { collect_direct_refs_aux(f.schema, mut acc) }
+            if catchall is .Some(ca) { collect_direct_refs_aux(ca.view(), mut acc) }
+        },
+        _ => {},
+    }
+}
+
+/// Returns `true` if `expr` is a bare `Named` or `RecursiveRef` reference.
+pub fn SchemaExpr.is_named_ref(expr: SchemaExpr) -> bool {
+    expr is .Named { .. } | .RecursiveRef { .. }
+}
+
+/// Returns `true` if `RecursiveRef` appears at the surface of `expr` without descending into `Named`.
+pub fn SchemaExpr.contains_direct_recursive_ref(expr: SchemaExpr) -> bool {
+    match expr {
+        .RecursiveRef { .. } => true,
+        .Named { .. } => false,
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Brand { inner, .. } => inner.view().contains_direct_recursive_ref(),
+        .Record { key, value } => {
+            key.view().contains_direct_recursive_ref() || value.view().contains_direct_recursive_ref()
+        },
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items {
+                if el.contains_direct_recursive_ref() { return true }
+            }
+            false
+        },
+        .Object { fields, catchall } => {
+            for f in fields {
+                if f.schema.contains_direct_recursive_ref() { return true }
+            }
+            if catchall is .Some(ca) { return ca.view().contains_direct_recursive_ref() }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Collects `RecursiveRef` target names at the surface of `expr` without descending into `Named`.
+pub fn SchemaExpr.collect_recursive_ref_targets(expr: SchemaExpr) -> Vec<str> {
+    let acc: Vec<str> = []
+    collect_recursive_ref_targets_aux(expr, mut acc)
+    acc
+}
+
+priv fn collect_recursive_ref_targets_aux(expr: SchemaExpr, mut acc: Vec<str>) {
+    match expr {
+        .RecursiveRef { name } => {
+            if !acc.contains(name) { acc.push(name.clone()) }
+        },
+        .Named { .. } => {},
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Brand { inner, .. } => collect_recursive_ref_targets_aux(inner.view(), mut acc),
+        .Record { key, value } => {
+            collect_recursive_ref_targets_aux(key.view(), mut acc)
+            collect_recursive_ref_targets_aux(value.view(), mut acc)
+        },
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items { collect_recursive_ref_targets_aux(el, mut acc) }
+        },
+        .Object { fields, catchall } => {
+            for f in fields { collect_recursive_ref_targets_aux(f.schema, mut acc) }
+            if catchall is .Some(ca) { collect_recursive_ref_targets_aux(ca.view(), mut acc) }
+        },
+        _ => {},
+    }
+}
+
+/// Returns `true` if `expr` is an object schema (possibly `Named`) whose fields are all optional.
+pub fn SchemaExpr.is_all_optional_object(expr: SchemaExpr) -> bool {
+    match expr {
+        .Named { definition, .. } => definition.view().is_all_optional_object(),
+        .Object { fields, .. } => {
+            for f in fields {
+                if !f.optional && !(f.schema is .Optional { .. } | .ExactOptional { .. }) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` if `Brand` appears anywhere in `expr`.
+pub fn SchemaExpr.uses_brand(expr: SchemaExpr) -> bool {
+    match expr {
+        .Brand { .. } => true,
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Named { definition: inner, .. } => inner.view().uses_brand(),
+        .Record { key, value } => key.view().uses_brand() || value.view().uses_brand(),
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items {
+                if el.uses_brand() { return true }
+            }
+            false
+        },
+        .Object { fields, catchall } => {
+            for f in fields {
+                if f.schema.uses_brand() { return true }
+            }
+            if catchall is .Some(ca) { return ca.view().uses_brand() }
+            false
+        },
+        _ => false,
+    }
+}

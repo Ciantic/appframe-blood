@@ -1,0 +1,141 @@
+namespace appframe
+
+/// Named top-level schema definition collected from a `SchemaExpr`.
+@derive(Eq, Show)
+pub struct NamedSchemaDef {
+    pub name: str,
+    pub definition: SchemaExpr,
+    pub description: Option<str>,
+}
+
+/// Errors raised when registering or validating schemas in a `SchemaRegistry`.
+@derive(Eq, Show)
+pub enum SchemaRegistryError {
+    NameConflict {
+        name: str,
+        existing: SchemaExpr,
+        incoming: SchemaExpr,
+    },
+    UnresolvedRef {
+        name: str,
+        referenced_by: str,
+    },
+}
+
+/// Deduplicated, dependency-ordered registry of named schema definitions.
+@derive(Eq, Show)
+pub struct SchemaRegistry {
+    pub defs: Vec<NamedSchemaDef>,
+}
+
+impl std.Default for SchemaRegistry {
+    fn r#default() -> SchemaRegistry { SchemaRegistry.empty() }
+}
+
+pub fn SchemaRegistry.empty() -> SchemaRegistry {
+    SchemaRegistry { defs: [] }
+}
+
+pub fn SchemaRegistry.len(reg: SchemaRegistry) -> u64 {
+    reg.defs.len()
+}
+
+pub fn SchemaRegistry.is_empty(reg: SchemaRegistry) -> bool {
+    reg.defs.is_empty()
+}
+
+pub fn SchemaRegistry.find(reg: SchemaRegistry, name: str) -> Option<view NamedSchemaDef> from { reg } {
+    for d in reg.defs {
+        if d.name == name { return .Some(d) }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.names(reg: SchemaRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in reg.defs { out.push(d.name.clone()) }
+    out
+}
+
+priv fn SchemaRegistry.add_named_def(mut reg: SchemaRegistry, move defn: NamedSchemaDef) fails { SchemaRegistryError } {
+    for i in 0u64..reg.defs.len() {
+        if reg.defs[i].name == defn.name {
+            if reg.defs[i].definition != defn.definition {
+                fail SchemaRegistryError.NameConflict {
+                    name: defn.name,
+                    existing: reg.defs[i].definition.clone(),
+                    incoming: defn.definition,
+                }
+            }
+            if reg.defs[i].description.is_none() && defn.description.is_some() {
+                reg.defs[i].description = defn.description
+            }
+            return
+        }
+    }
+    reg.defs.push(defn)
+}
+
+/// Registers all `Named` schemas reachable from `expr` in post-order (dependencies before dependents).
+pub fn SchemaRegistry.register(mut reg: SchemaRegistry, expr: SchemaExpr) fails { SchemaRegistryError } {
+    match expr {
+        .Regex { inner, .. }
+        | .Min { inner, .. }
+        | .Max { inner, .. }
+        | .Nullable { inner }
+        | .Optional { inner }
+        | .ExactOptional { inner }
+        | .Array { inner }
+        | .Brand { inner, .. } => SchemaRegistry.register(mut reg, inner.view())?,
+        .Record { key, value } => {
+            SchemaRegistry.register(mut reg, key.view())?
+            SchemaRegistry.register(mut reg, value.view())?
+        },
+        .Tuple { items }
+        | .Union { members: items }
+        | .DiscriminatedUnion { members: items, .. } => {
+            for el in items { SchemaRegistry.register(mut reg, el)? }
+        },
+        .Object { fields, catchall } => {
+            for f in fields { SchemaRegistry.register(mut reg, f.schema)? }
+            if catchall is .Some(ca) { SchemaRegistry.register(mut reg, ca.view())? }
+        },
+        .Named { name, definition, description } => {
+            SchemaRegistry.register(mut reg, definition.view())?
+            SchemaRegistry.add_named_def(mut reg, NamedSchemaDef {
+                name: name.clone(),
+                definition: definition.get(),
+                description: description.clone(),
+            })?
+        },
+        _ => {},
+    }
+}
+
+pub fn SchemaRegistry.register_all(mut reg: SchemaRegistry, exprs: [SchemaExpr]) fails { SchemaRegistryError } {
+    for expr in exprs { SchemaRegistry.register(mut reg, expr)? }
+}
+
+pub fn SchemaRegistry.register_type<T: Schema>(mut reg: SchemaRegistry) fails { SchemaRegistryError } {
+    SchemaRegistry.register(mut reg, Schema.schema<T>())?
+}
+
+pub fn SchemaRegistry.merge(mut reg: SchemaRegistry, move other: SchemaRegistry) fails { SchemaRegistryError } {
+    for defn in move other.defs {
+        SchemaRegistry.add_named_def(mut reg, defn)?
+    }
+}
+
+/// Verifies that every `RecursiveRef` inside registered schema definitions resolves in `reg`.
+pub fn SchemaRegistry.validate_refs(reg: SchemaRegistry) fails { SchemaRegistryError } {
+    for d in reg.defs {
+        for ref_name in d.definition.collect_recursive_ref_targets() {
+            if reg.find(ref_name).is_none() {
+                fail SchemaRegistryError.UnresolvedRef {
+                    name: ref_name.clone(),
+                    referenced_by: d.name.clone(),
+                }
+            }
+        }
+    }
+}

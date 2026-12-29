@@ -1,0 +1,140 @@
+namespace appframe
+
+/// Types that expose a target-neutral `SchemaExpr` describing their wire representation.
+@deriver(
+    derive_schema,
+    attrs: SchemaAttrs,
+    uses: [
+        SchemaField,
+        SchemaExpr,
+        schema_new_fields,
+        schema_new_exprs,
+        schema_new_strs,
+        schema_push_field,
+        schema_push_flattened,
+        schema_push_expr,
+        schema_push_str,
+        schema_make_obj,
+        schema_make_tuple,
+        schema_make_enum,
+        schema_make_union,
+        schema_make_discriminated,
+        schema_make_named,
+        schema_make_brand_primitive,
+        schema_make_branded,
+        schema_make_literal,
+        schema_make_null,
+        schema_make_email,
+        schema_make_uuid,
+        schema_make_uuidv7,
+        schema_make_nullable,
+        schema_make_optional,
+        schema_make_exact_optional,
+        schema_make_array,
+        schema_make_min,
+        schema_make_max,
+        schema_make_regex,
+        schema_make_recursive_ref,
+        std.Vec,
+    ],
+)
+pub trait Schema {
+    fn schema() -> SchemaExpr
+}
+
+impl Schema for str {
+    fn schema() -> SchemaExpr { .String }
+}
+
+impl Schema for bool {
+    fn schema() -> SchemaExpr { .Boolean }
+}
+
+impl Schema for f32 {
+    fn schema() -> SchemaExpr { .Number }
+}
+
+impl Schema for f64 {
+    fn schema() -> SchemaExpr { .Number }
+}
+
+impl Schema for i8 {
+    fn schema() -> SchemaExpr { .Int }
+}
+
+impl Schema for i16 {
+    fn schema() -> SchemaExpr { .Int }
+}
+
+impl Schema for i32 {
+    fn schema() -> SchemaExpr { .Int }
+}
+
+impl Schema for i64 {
+    fn schema() -> SchemaExpr { .Int }
+}
+
+impl Schema for u8 {
+    fn schema() -> SchemaExpr { SchemaExpr.min(.Int, 0) }
+}
+
+impl Schema for u16 {
+    fn schema() -> SchemaExpr { SchemaExpr.min(.Int, 0) }
+}
+
+impl Schema for u32 {
+    fn schema() -> SchemaExpr { SchemaExpr.min(.Int, 0) }
+}
+
+impl Schema for u64 {
+    fn schema() -> SchemaExpr { SchemaExpr.min(.Int, 0) }
+}
+
+impl Schema for () {
+    fn schema() -> SchemaExpr { .Null }
+}
+
+impl Schema for std.json.Value {
+    fn schema() -> SchemaExpr { .Unknown }
+}
+
+impl Schema for std.Uuid {
+    fn schema() -> SchemaExpr { .Uuid }
+}
+
+impl Schema for UuidV7 {
+    fn schema() -> SchemaExpr { .UuidV7 }
+}
+
+impl<T: Schema> Schema for Box<T> {
+    fn schema() -> SchemaExpr { Schema.schema<T>() }
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn schema() -> SchemaExpr { SchemaExpr.nullable(Schema.schema<T>()) }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn schema() -> SchemaExpr { SchemaExpr.array(Schema.schema<T>()) }
+}
+
+impl<K: Schema, V: Schema> Schema for Map<K, V> {
+    fn schema() -> SchemaExpr {
+        .Record {
+            key: Box.new(Schema.schema<K>()),
+            value: Box.new(Schema.schema<V>()),
+        }
+    }
+}
+
+impl<T: Schema> Schema for std.FieldPatch<T> {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.exact_optional(SchemaExpr.nullable(Schema.schema<T>()))
+    }
+}
+
+impl<T: Schema> Schema for Selected<T> {
+    fn schema() -> SchemaExpr {
+        SchemaExpr.exact_optional(Schema.schema<T>())
+    }
+}

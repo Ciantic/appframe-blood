@@ -1,0 +1,213 @@
+namespace appframe
+
+/// Canonical filter operator vocabulary shared by query parsing, schema metadata, and SDK codegen.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FilterOperator {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Like,
+    ILike,
+    NotLike,
+    NotILike,
+    StartsWith,
+    EndsWith,
+    NotStartsWith,
+    NotEndsWith,
+    /// `"column" = ANY($n)`, the list bound as one array parameter.
+    Any,
+    /// `"column" <> ALL($n)`.
+    NotAny,
+    /// Whether an array column holds the value: `$1 = ANY("column")`.
+    Contains,
+    NotContains,
+    /// Whether an array column shares any element with the list.
+    Overlaps,
+    NotOverlaps,
+    /// Whether an array column holds every element of the list.
+    ContainsAll,
+    NotContainsAll,
+    IsNull,
+    IsNotNull,
+    Between,
+    NotBetween,
+}
+
+/// Every operator, in the order the vocabulary lists them.
+pub fn FilterOperator.all() -> Vec<FilterOperator> {
+    [
+        .Eq,
+        .Neq,
+        .Gt,
+        .Gte,
+        .Lt,
+        .Lte,
+        .Like,
+        .ILike,
+        .NotLike,
+        .NotILike,
+        .StartsWith,
+        .EndsWith,
+        .NotStartsWith,
+        .NotEndsWith,
+        .Any,
+        .NotAny,
+        .Contains,
+        .NotContains,
+        .Overlaps,
+        .NotOverlaps,
+        .ContainsAll,
+        .NotContainsAll,
+        .IsNull,
+        .IsNotNull,
+        .Between,
+        .NotBetween,
+    ]
+}
+
+/// The operator as the annotation, the JSON key suffix, and the handle method spell it.
+pub fn FilterOperator.as_str(op: FilterOperator) -> str {
+    match op {
+        .Eq => "eq",
+        .Neq => "neq",
+        .Gt => "gt",
+        .Gte => "gte",
+        .Lt => "lt",
+        .Lte => "lte",
+        .Like => "like",
+        .ILike => "ilike",
+        .NotLike => "not_like",
+        .NotILike => "not_ilike",
+        .StartsWith => "starts_with",
+        .EndsWith => "ends_with",
+        .NotStartsWith => "not_starts_with",
+        .NotEndsWith => "not_ends_with",
+        .Any => "any",
+        .NotAny => "not_any",
+        .Contains => "contains",
+        .NotContains => "not_contains",
+        .Overlaps => "overlaps",
+        .NotOverlaps => "not_overlaps",
+        .ContainsAll => "contains_all",
+        .NotContainsAll => "not_contains_all",
+        .IsNull => "is_null",
+        .IsNotNull => "is_not_null",
+        .Between => "between",
+        .NotBetween => "not_between",
+    }
+}
+
+/// The operator of that name, or `None` when no operator is spelled so.
+pub fn FilterOperator.from_name(name: str) -> Option<FilterOperator> {
+    match name {
+        "eq" => .Some(.Eq),
+        "neq" => .Some(.Neq),
+        "gt" => .Some(.Gt),
+        "gte" => .Some(.Gte),
+        "lt" => .Some(.Lt),
+        "lte" => .Some(.Lte),
+        "like" => .Some(.Like),
+        "ilike" => .Some(.ILike),
+        "not_like" => .Some(.NotLike),
+        "not_ilike" => .Some(.NotILike),
+        "starts_with" => .Some(.StartsWith),
+        "ends_with" => .Some(.EndsWith),
+        "not_starts_with" => .Some(.NotStartsWith),
+        "not_ends_with" => .Some(.NotEndsWith),
+        "any" => .Some(.Any),
+        "not_any" => .Some(.NotAny),
+        "contains" => .Some(.Contains),
+        "not_contains" => .Some(.NotContains),
+        "overlaps" => .Some(.Overlaps),
+        "not_overlaps" => .Some(.NotOverlaps),
+        "contains_all" => .Some(.ContainsAll),
+        "not_contains_all" => .Some(.NotContainsAll),
+        "is_null" => .Some(.IsNull),
+        "is_not_null" => .Some(.IsNotNull),
+        "between" => .Some(.Between),
+        "not_between" => .Some(.NotBetween),
+        _ => .None,
+    }
+}
+
+/// Whether the operator takes no value, so it needs no `query_ops` declaration and no operand.
+pub fn FilterOperator.is_nullary(op: FilterOperator) -> bool {
+    op is .IsNull | .IsNotNull
+}
+
+/// The names of every operator, for an error that lists what is accepted.
+pub fn FilterOperator.names() -> Vec<str> {
+    let out: Vec<str> = []
+    for op in FilterOperator.all() { out.push(op.as_str().clone()) }
+    out
+}
+
+impl std.Json for FilterOperator {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FilterOperator fails { std.json.Bad } {
+        std.Json.from_json_at<FilterOperator>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FilterOperator fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let .Some(op) = FilterOperator.from_name(s) else {
+            fail std.json.Bad { at: start, expected: "filter operator", found: .Str }
+        }
+        op
+    }
+
+    fn absent() -> FilterOperator fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "filter operator", found: .Missing }
+    }
+}
+
+/// Cardinality of an includable relation in `QueryRelationSpec`.
+@derive(Copy, Eq, Show)
+pub enum QueryRelationCardinality {
+    One,
+    OptionalOne,
+    Many,
+}
+
+/// Target-neutral descriptor of one queryable column for SDK/schema generation.
+@derive(Eq, Show)
+pub struct QueryFieldSpec {
+    pub name: str,
+    pub value_type: str,
+    pub nullable: bool,
+    pub orderable: bool,
+    pub allowed_ops: Vec<FilterOperator>,
+    pub scalar_schema: SchemaExpr = .Unknown,
+    pub elem_schema: Option<SchemaExpr> = .None,
+}
+
+/// Target-neutral descriptor of one includable relation edge on a queryable entity.
+@derive(Eq, Show)
+pub struct QueryRelationSpec {
+    pub name: str,
+    pub target_entity: str,
+    pub cardinality: QueryRelationCardinality,
+}
+
+/// Target-neutral descriptor of a single `Queryable` entity (columns and outgoing relations).
+@derive(Eq, Show)
+pub struct QueryEntitySpec {
+    pub entity_name: str,
+    pub table: str,
+    pub fields: Vec<QueryFieldSpec>,
+    pub relations: Vec<QueryRelationSpec>,
+}
+
+/// Target-neutral descriptor of a queryable HTTP route: its root entity and all entities reachable via `include`.
+@derive(Eq, Show)
+pub struct QueryRouteSpec {
+    pub root_entity: str,
+    pub entities: Vec<QueryEntitySpec>,
+}
