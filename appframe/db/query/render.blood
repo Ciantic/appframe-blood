@@ -102,19 +102,20 @@ pub fn TypedQuery.render<C: Queryable>(
     if !q.node.includes.is_empty() { fail query_error("q.include", "use QueryGraph.plan for includes") }
     let graph = QueryGraph.new().add<C>()
     let projection = query_projection(graph.sources[0].meta, q.node, "q")?
-    render_root(graph.sources[0], q.node, projection, dialect, limits, false)?
+    render_root(graph.sources[0], q.node, projection, dialect, limits, false, .Global)?
 }
 
 priv fn render_root(
     source: QuerySource, node: QueryNode, projection: QueryProjection, dialect: Dialect,
-    limits: QueryLimits, apply_default: bool,
+    limits: QueryLimits, apply_default: bool, scope: QueryScope,
 ) -> RenderedQuery fails { QueryError } {
     let w = SqlWriter { dialect }
     let from_sql = query_source(source.meta, dialect, "q")?
     let columns = select_sql(projection)
     let sql = "SELECT ${columns} FROM ${from_sql}"
+    render_tenant(mut sql, mut w, source, scope, " WHERE ", "q")?
     if !node.filters.is_empty() {
-        sql.push(" WHERE ")
+        sql.push(if scope is .Global { " WHERE " } else { " AND " })
         render_filters(mut sql, mut w, source, node.filters.view_of(), false, 0, limits, "q.filters")?
     }
     sql.push(order_sql(source.meta, node.order_by.view_of(), dialect, "q.order_by", limits)?)

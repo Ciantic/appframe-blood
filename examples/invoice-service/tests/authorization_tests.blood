@@ -1,0 +1,535 @@
+namespace invoice_service
+
+priv const T1: str = "11111111-1111-7111-8111-111111111111"
+priv const T2: str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+priv const C1: str = "22222222-2222-7222-8222-222222222221"
+priv const C2: str = "22222222-2222-7222-8222-222222222222"
+priv const T1_I1: str = "33333333-3333-7333-8333-333333333311"
+priv const T1_I2: str = "33333333-3333-7333-8333-333333333312"
+priv const T1_I_DEL: str = "33333333-3333-7333-8333-333333333313"
+priv const T1_I_NO_CUST: str = "33333333-3333-7333-8333-333333333314"
+priv const T2_I1: str = "33333333-3333-7333-8333-333333333321"
+priv const T2_I2: str = "33333333-3333-7333-8333-333333333322"
+priv const T2_I3: str = "33333333-3333-7333-8333-333333333323"
+priv const T1_R1: str = "44444444-4444-7444-8444-444444444411"
+priv const T1_R2: str = "44444444-4444-7444-8444-444444444412"
+priv const T1_R3: str = "44444444-4444-7444-8444-444444444413"
+priv const T2_R1: str = "44444444-4444-7444-8444-444444444421"
+priv const T2_R2: str = "44444444-4444-7444-8444-444444444422"
+priv const T2_R3: str = "44444444-4444-7444-8444-444444444423"
+
+priv layer TestAuthorizer(scope: appframe.QueryScope, allowed: Vec<str>): appframe.QueryAuthorizer {
+    fn scope() -> appframe.QueryScope {
+        scope.clone()
+    }
+
+    fn allows(s: appframe.QueryScope, permission: str) -> bool {
+        s == scope && allowed.contains(permission)
+    }
+}
+
+priv fn tenant_scope(id: str) -> appframe.QueryScope {
+    .Tenant { id: .Str(id.clone()) }
+}
+
+priv fn all_read_perms() -> Vec<str> {
+    ["invoice:read", "customer:read", "invoice_row:read"]
+}
+
+priv fn is_forbidden_for<C: appframe.Queryable>(
+    graph: appframe.QueryGraph,
+    query: appframe.TypedQuery<C>,
+    expected_permission: str,
+) -> bool needs { appframe.QueryAuthorizer } fails { appframe.QueryError } {
+    try {
+        let _ = graph.authorize(query, .Sqlite)?
+        false
+    } catch {
+        appframe.AuthorizationError.Forbidden { permission } => permission == expected_permission,
+        e => fail e,
+    }
+}
+
+priv fn seed_two_tenants() needs { appframe.DbSession } fails { appframe.DbError } {
+    appframe.DbSession.exec_script("CREATE TABLE \"tenant\" (\"id\" text NOT NULL PRIMARY KEY);")?
+    appframe.DbSession.exec_script(invoice_schema().ddl(appframe.Dialect.Sqlite))?
+    appframe.DbSession.exec_script("""
+        INSERT INTO "tenant" ("id") VALUES ('${T1}'), ('${T2}');
+        INSERT INTO "customer" ("id","tenant_id","name","email","address","business_id") VALUES
+            ('${C1}','${T1}','Acme','billing@acme.test','Main 1','1234567-8'),
+            ('${C2}','${T2}','Beta','billing@beta.test','Side 2','8765432-1');
+        INSERT INTO "invoice" ("id","tenant_id","number","customer_id","net_amount","tax_amount","created_at","deleted_at") VALUES
+            ('${T1_I1}','${T1}','T1-INV-1','${C1}','10.00','2.40','2026-01-01T10:00:00Z',NULL),
+            ('${T2_I1}','${T2}','T2-INV-1','${C2}','100.00','24.00','2026-01-02T10:00:00Z',NULL),
+            ('${T1_I2}','${T1}','T1-INV-2','${C1}','20.00','4.80','2026-01-03T10:00:00Z',NULL),
+            ('${T2_I2}','${T2}','T2-INV-2','${C2}','200.00','48.00','2026-01-04T10:00:00Z',NULL),
+            ('${T1_I_DEL}','${T1}','T1-INV-DEL','${C1}','99.00','23.76','2026-01-05T10:00:00Z','2026-01-05T12:00:00Z'),
+            ('${T2_I3}','${T2}','T2-INV-3','${C2}','300.00','72.00','2026-01-06T10:00:00Z',NULL),
+            ('${T1_I_NO_CUST}','${T1}','T1-INV-UNASSIGNED',NULL,'50.00','12.00','2026-01-07T10:00:00Z',NULL);
+        INSERT INTO "invoice_row" ("id","tenant_id","invoice_id","description","net_amount","tax_amount","total_amount") VALUES
+            ('${T1_R1}','${T1}','${T1_I1}','T1-Small','5.00','1.20','6.20'),
+            ('${T1_R2}','${T1}','${T1_I1}','T1-Big','50.00','12.00','62.00'),
+            ('${T1_R3}','${T1}','${T1_I1}','T1-Mid','20.00','4.80','24.80'),
+            ('${T2_R1}','${T2}','${T2_I1}','T2-Small','15.00','3.60','18.60'),
+            ('${T2_R2}','${T2}','${T2_I1}','T2-Big','150.00','36.00','186.00'),
+            ('${T2_R3}','${T2}','${T2_I1}','T2-Mid','40.00','9.60','49.60');
+    """)?
+}
+
+priv fn str_field(rows: [appframe.ProjectedRow], field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows {
+        if row.value.get_view(field) is .Some(v) && v.as_str() is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+test "authorize requires no DbSession and enforces default table permissions" {
+    let graph = invoice_query_graph()
+    let inv_q = graph.parse<Invoice.Column>(r#"{"select":["number"]}"#)?
+    let nested_q = graph.parse<Invoice.Column>(r#"{
+        "select":["number"],
+        "include":{
+            "customer":{"select":["name"]},
+            "rows":{"select":["description"]}
+        }
+    }"#)?
+
+    provide { TestAuthorizer(tenant_scope(T1), ["invoice:read"]) } {
+        let _ = graph.authorize(inv_q, .Sqlite)?
+        assert is_forbidden_for(graph, nested_q, "customer:read")?
+    }
+
+    let deep = graph.parse<Customer.Column>(r#"{
+        "include":{"invoices":{"include":{"rows":{"select":["description"]}}}}
+    }"#)?
+    provide { TestAuthorizer(tenant_scope(T1), ["invoice:read", "customer:read"]) } {
+        assert is_forbidden_for(graph, deep, "invoice_row:read")?
+        assert is_forbidden_for(graph, nested_q, "invoice_row:read")?
+    }
+
+    provide { TestAuthorizer(tenant_scope(T1), all_read_perms()) } {
+        let _ = graph.authorize(nested_q, .Sqlite)?
+    }
+
+    provide { TestAuthorizer(tenant_scope(T1), []) } {
+        assert is_forbidden_for(graph, inv_q, "invoice:read")?
+    }
+
+    provide { TestAuthorizer(.Global, ["invoice:read"]) } {
+        assert is_forbidden_for(graph, nested_q, "customer:read")?
+    }
+}
+
+test "authorize isolates two tenants and nested includes on SQLite" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            let graph = invoice_query_graph()
+            let q = graph.parse<Invoice.Column>(r#"{
+                "select":["number","total_amount"],
+                "include":{
+                    "customer":{
+                        "select":["name"],
+                        "include":{
+                            "invoice_summary":{
+                                "select":["invoice_count","net_amount","tax_amount","total_amount"]
+                            }
+                        }
+                    },
+                    "rows":{
+                        "select":["description","total_amount"],
+                        "order_by":["total_amount desc"]
+                    }
+                },
+                "order_by":["created_at asc"]
+            }"#)?
+
+            provide { TestAuthorizer(tenant_scope(T1), all_read_perms()) } {
+                let rows = graph.authorize(q, .Sqlite)?.execute()?
+                assert str_field(rows.view_of(), "number") == ["T1-INV-1", "T1-INV-2", "T1-INV-DEL", "T1-INV-UNASSIGNED"]
+                assert rows[0].value.get_view("tenant_id").is_none()
+                assert rows[0].value.get_view("customer_id").is_none()
+                assert rows[0].value.get_view("id").is_none()
+                let .Some(cust) = rows[0].value.get_view("customer") else { assert false }
+                assert cust.get_view("name") is .Some(nm) && nm.as_str() == .Some("Acme")
+                let .Some(summary) = cust.get_view("invoice_summary") else { assert false }
+                assert summary.get_view("invoice_count") is .Some(cnt) && cnt.as_i64() == .Some(2i64)
+                assert summary.get_view("total_amount") is .Some(tot) && tot.as_str() == .Some("37.20")
+                let .Some(line_rows) = rows[0].value.get_view("rows") else { assert false }
+                assert line_rows.len() == 3u64
+                assert line_rows.at_view(0u64) is .Some(r0) && r0.get_view("description") is .Some(d0) && d0.as_str() == .Some("T1-Big")
+                assert rows[3].value.get_view("customer") is .Some(cnull) && cnull.is_null()
+
+                let typed = graph.authorize(q, .Sqlite)?.execute_typed<Invoice.Select>()?
+                assert typed.len() == 4u64
+                assert typed[0].row.id.is_absent()
+                assert typed[0].row.tenant_id.is_absent()
+                assert typed[0].row.customer_id.is_absent()
+                assert typed[0].row.number == appframe.Selected.Present { value: .Some("T1-INV-1") }
+                let .Some(tc) = typed[0].included.get_view("customer") else { assert false }
+                assert tc.get_view("name") is .Some(tn) && tn.as_str() == .Some("Acme")
+            }
+
+            provide { TestAuthorizer(tenant_scope(T2), all_read_perms()) } {
+                let rows = graph.authorize(q, .Sqlite)?.execute()?
+                assert str_field(rows.view_of(), "number") == ["T2-INV-1", "T2-INV-2", "T2-INV-3"]
+                let .Some(cust) = rows[0].value.get_view("customer") else { assert false }
+                assert cust.get_view("name") is .Some(nm) && nm.as_str() == .Some("Beta")
+                let .Some(summary) = cust.get_view("invoice_summary") else { assert false }
+                assert summary.get_view("invoice_count") is .Some(cnt) && cnt.as_i64() == .Some(3i64)
+                assert summary.get_view("total_amount") is .Some(tot) && tot.as_str() == .Some("744.00")
+                let .Some(line_rows) = rows[0].value.get_view("rows") else { assert false }
+                assert line_rows.len() == 3u64
+                assert line_rows.at_view(0u64) is .Some(r0) && r0.get_view("description") is .Some(d0) && d0.as_str() == .Some("T2-Big")
+            }
+
+            let cust_q = graph.parse<Customer.Column>(r#"{
+                "select":["name"],
+                "include":{
+                    "invoices":{
+                        "select":["number"],
+                        "order_by":["created_at asc"],
+                        "include":{
+                            "rows":{"select":["description"],"order_by":["total_amount asc"]}
+                        }
+                    }
+                }
+            }"#)?
+            provide { TestAuthorizer(tenant_scope(T2), all_read_perms()) } {
+                let rows = graph.authorize(cust_q, .Sqlite)?.execute()?
+                assert str_field(rows.view_of(), "name") == ["Beta"]
+                let .Some(invs) = rows[0].value.get_view("invoices") else { assert false }
+                assert invs.len() == 3u64
+                assert invs.at_view(0u64) is .Some(i0) && i0.get_view("number") is .Some(n0) && n0.as_str() == .Some("T2-INV-1")
+                assert invs.at_view(0u64) is .Some(i0b) && i0b.get_view("rows") is .Some(rs0) && rs0.len() == 3u64
+            }
+        }
+    }
+}
+
+test "authorize defeats hostile OR and nested cross-tenant filters" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            let graph = invoice_query_graph()
+
+            provide { TestAuthorizer(tenant_scope(T1), all_read_perms()) } {
+                let hostile_or = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{
+                            "or":[
+                                {"tenant_id":"${T2}"},
+                                {"tenant_id":"${T1}"}
+                            ]
+                        },
+                        "order_by":["created_at asc"]
+                    }
+                """)?
+                let rows = graph.authorize(hostile_or, .Sqlite)?.execute()?
+                assert str_field(rows.view_of(), "number") == ["T1-INV-1", "T1-INV-2", "T1-INV-DEL", "T1-INV-UNASSIGNED"]
+
+                let direct_other = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{"tenant_id":"${T2}"}
+                    }
+                """)?
+                assert graph.authorize(direct_other, .Sqlite)?.execute()?.is_empty()
+
+                let other_only_or = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{
+                            "or":[
+                                {"tenant_id":"${T2}"},
+                                {"customer_id":"${C2}"}
+                            ]
+                        }
+                    }
+                """)?
+                assert graph.authorize(other_only_or, .Sqlite)?.execute()?.is_empty()
+
+                let nested_bool = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{
+                            "or":[
+                                {"tenant_id":"${T2}"},
+                                {"and":[
+                                    {"tenant_id":"${T1}"},
+                                    {"customer_id":"${C1}"},
+                                    {"deleted_at":null}
+                                ]}
+                            ]
+                        },
+                        "order_by":["created_at asc"]
+                    }
+                """)?
+                let nested_rows = graph.authorize(nested_bool, .Sqlite)?.execute()?
+                assert str_field(nested_rows.view_of(), "number") == ["T1-INV-1", "T1-INV-2"]
+
+                let any_tenants = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{"tenant_id__any":["${T1}","${T2}"]},
+                        "order_by":["created_at asc"]
+                    }
+                """)?
+                let any_rows = graph.authorize(any_tenants, .Sqlite)?.execute()?
+                assert str_field(any_rows.view_of(), "number") == ["T1-INV-1", "T1-INV-2", "T1-INV-DEL", "T1-INV-UNASSIGNED"]
+
+                let child_or = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{"id":"${T1_I1}"},
+                        "include":{
+                            "rows":{
+                                "select":["description"],
+                                "filters":{
+                                    "or":[
+                                        {"tenant_id":"${T2}"},
+                                        {"tenant_id":"${T1}"}
+                                    ]
+                                },
+                                "order_by":["total_amount asc"]
+                            }
+                        }
+                    }
+                """)?
+                let child_rows = graph.authorize(child_or, .Sqlite)?.execute()?
+                assert child_rows.len() == 1u64
+                let .Some(rs) = child_rows[0].value.get_view("rows") else { assert false }
+                assert rs.len() == 3u64
+                assert rs.at_view(0u64) is .Some(r0) && r0.get_view("description") is .Some(d0) && d0.as_str() == .Some("T1-Small")
+
+                let cust_child_or = graph.parse<Customer.Column>("""
+                    {
+                        "select":["name"],
+                        "include":{
+                            "invoices":{
+                                "select":["number"],
+                                "filters":{
+                                    "or":[
+                                        {"tenant_id":"${T2}"},
+                                        {"deleted_at":null}
+                                    ]
+                                },
+                                "order_by":["created_at asc"]
+                            }
+                        }
+                    }
+                """)?
+                let cust_rows = graph.authorize(cust_child_or, .Sqlite)?.execute()?
+                assert str_field(cust_rows.view_of(), "name") == ["Acme"]
+                let .Some(invs) = cust_rows[0].value.get_view("invoices") else { assert false }
+                assert invs.len() == 2u64
+                assert invs.at_view(0u64) is .Some(i0) && i0.get_view("number") is .Some(n0) && n0.as_str() == .Some("T1-INV-1")
+                assert invs.at_view(1u64) is .Some(i1) && i1.get_view("number") is .Some(n1) && n1.as_str() == .Some("T1-INV-2")
+
+                let summary_or = graph.parse<CustomerInvoiceSummary.Column>("""
+                    {
+                        "select":["invoice_count","total_amount"],
+                        "filters":{
+                            "or":[
+                                {"tenant_id":"${T2}"},
+                                {"invoice_count__gte":1}
+                            ]
+                        }
+                    }
+                """)?
+                let sum_rows = graph.authorize(summary_or, .Sqlite)?.execute()?
+                assert sum_rows.len() == 1u64
+                assert sum_rows[0].value.get_view("invoice_count") is .Some(c) && c.as_i64() == .Some(2i64)
+                assert sum_rows[0].value.get_view("total_amount") is .Some(t) && t.as_str() == .Some("37.20")
+            }
+        }
+    }
+}
+
+test "authorize scopes root and nested paging within the caller tenant" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            let graph = invoice_query_graph()
+
+            let page1 = graph.parse<Invoice.Column>(r#"{
+                "select":["number"],
+                "order_by":["created_at asc"],
+                "offset":0,
+                "limit":2,
+                "include":{
+                    "rows":{
+                        "select":["description"],
+                        "order_by":["total_amount desc"],
+                        "offset":1,
+                        "limit":1
+                    }
+                }
+            }"#)?
+            let page2 = graph.parse<Invoice.Column>(r#"{
+                "select":["number"],
+                "order_by":["created_at asc"],
+                "offset":2,
+                "limit":2
+            }"#)?
+            let t2_page = graph.parse<Invoice.Column>(r#"{
+                "select":["number"],
+                "order_by":["created_at asc"],
+                "offset":1,
+                "limit":2
+            }"#)?
+            let cust_page = graph.parse<Customer.Column>(r#"{
+                "select":["name"],
+                "include":{
+                    "invoices":{
+                        "select":["number"],
+                        "order_by":["created_at asc"],
+                        "offset":1,
+                        "limit":2
+                    }
+                }
+            }"#)?
+
+            provide { TestAuthorizer(tenant_scope(T1), all_read_perms()) } {
+                let p1 = graph.authorize(page1, .Sqlite)?.execute()?
+                assert str_field(p1.view_of(), "number") == ["T1-INV-1", "T1-INV-2"]
+                let .Some(r_page) = p1[0].value.get_view("rows") else { assert false }
+                assert r_page.len() == 1u64
+                assert r_page.at_view(0u64) is .Some(rm) && rm.get_view("description") is .Some(dm) && dm.as_str() == .Some("T1-Mid")
+
+                let p2 = graph.authorize(page2, .Sqlite)?.execute()?
+                assert str_field(p2.view_of(), "number") == ["T1-INV-DEL", "T1-INV-UNASSIGNED"]
+
+                let cp = graph.authorize(cust_page, .Sqlite)?.execute()?
+                assert cp.len() == 1u64
+                let .Some(invs) = cp[0].value.get_view("invoices") else { assert false }
+                assert invs.len() == 2u64
+                assert invs.at_view(0u64) is .Some(i0) && i0.get_view("number") is .Some(n0) && n0.as_str() == .Some("T1-INV-2")
+                assert invs.at_view(1u64) is .Some(i1) && i1.get_view("number") is .Some(n1) && n1.as_str() == .Some("T1-INV-DEL")
+            }
+
+            provide { TestAuthorizer(tenant_scope(T2), all_read_perms()) } {
+                let tp = graph.authorize(t2_page, .Sqlite)?.execute()?
+                assert str_field(tp.view_of(), "number") == ["T2-INV-2", "T2-INV-3"]
+            }
+        }
+    }
+}
+
+test "authorize global scope sees all tenants and respects explicit filters" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            let graph = invoice_query_graph()
+
+            provide { TestAuthorizer(.Global, all_read_perms()) } {
+                let all_q = graph.parse<Invoice.Column>(r#"{
+                    "select":["number"],
+                    "order_by":["created_at asc"],
+                    "offset":0,
+                    "limit":4
+                }"#)?
+                let all_rows = graph.authorize(all_q, .Sqlite)?.execute()?
+                assert str_field(all_rows.view_of(), "number") == ["T1-INV-1", "T2-INV-1", "T1-INV-2", "T2-INV-2"]
+
+                let t2_only = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{"tenant_id":"${T2}"},
+                        "order_by":["created_at asc"]
+                    }
+                """)?
+                let t2_rows = graph.authorize(t2_only, .Sqlite)?.execute()?
+                assert str_field(t2_rows.view_of(), "number") == ["T2-INV-1", "T2-INV-2", "T2-INV-3"]
+
+                let both_or = graph.parse<Invoice.Column>("""
+                    {
+                        "select":["number"],
+                        "filters":{
+                            "or":[
+                                {"id":"${T1_I1}"},
+                                {"id":"${T2_I1}"}
+                            ]
+                        },
+                        "order_by":["created_at asc"]
+                    }
+                """)?
+                let or_rows = graph.authorize(both_or, .Sqlite)?.execute()?
+                assert str_field(or_rows.view_of(), "number") == ["T1-INV-1", "T2-INV-1"]
+
+                let sum_q = graph.parse<CustomerInvoiceSummary.Column>(r#"{
+                    "select":["invoice_count","total_amount"],
+                    "order_by":["invoice_count asc"]
+                }"#)?
+                let sum_rows = graph.authorize(sum_q, .Sqlite)?.execute()?
+                assert sum_rows.len() == 2u64
+                assert sum_rows[0].value.get_view("invoice_count") is .Some(c0) && c0.as_i64() == .Some(2i64)
+                assert sum_rows[0].value.get_view("total_amount") is .Some(t0) && t0.as_str() == .Some("37.20")
+                assert sum_rows[1].value.get_view("invoice_count") is .Some(c1) && c1.as_i64() == .Some(3i64)
+                assert sum_rows[1].value.get_view("total_amount") is .Some(t1) && t1.as_str() == .Some("744.00")
+            }
+        }
+    }
+}
+
+test "authorize enforces summary permission overrides directly and through includes" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            seed_two_tenants()?
+            let graph = invoice_query_graph()
+
+            let sum_q = graph.parse<CustomerInvoiceSummary.Column>(r#"{"select":["invoice_count","total_amount"]}"#)?
+            let cust_with_sum = graph.parse<Customer.Column>(r#"{
+                "select":["name"],
+                "include":{"invoice_summary":{"select":["invoice_count","total_amount"]}}
+            }"#)?
+            let inv_with_sum = graph.parse<Invoice.Column>(r#"{
+                "select":["number"],
+                "include":{"customer":{"select":["name"],"include":{"invoice_summary":{"select":["invoice_count"]}}}}
+            }"#)?
+
+            provide { TestAuthorizer(tenant_scope(T1), ["customer_invoice_summary:read"]) } {
+                assert is_forbidden_for(graph, sum_q, "invoice:read")?
+            }
+
+            provide { TestAuthorizer(tenant_scope(T1), ["invoice:read"]) } {
+                assert is_forbidden_for(graph, sum_q, "customer:read")?
+                assert is_forbidden_for(graph, inv_with_sum, "customer:read")?
+            }
+
+            provide { TestAuthorizer(tenant_scope(T1), ["customer:read"]) } {
+                assert is_forbidden_for(graph, sum_q, "invoice:read")?
+                assert is_forbidden_for(graph, cust_with_sum, "invoice:read")?
+            }
+
+            provide { TestAuthorizer(tenant_scope(T1), ["invoice:read", "customer:read"]) } {
+                let direct = graph.authorize(sum_q, .Sqlite)?.execute()?
+                assert direct.len() == 1u64
+                assert direct[0].value.get_view("invoice_count") is .Some(c) && c.as_i64() == .Some(2i64)
+                assert direct[0].value.get_view("total_amount") is .Some(t) && t.as_str() == .Some("37.20")
+
+                let via_cust = graph.authorize(cust_with_sum, .Sqlite)?.execute()?
+                assert via_cust.len() == 1u64
+                let .Some(s) = via_cust[0].value.get_view("invoice_summary") else { assert false }
+                assert s.get_view("invoice_count") is .Some(sc) && sc.as_i64() == .Some(2i64)
+
+                let via_inv = graph.authorize(inv_with_sum, .Sqlite)?.execute()?
+                assert via_inv.len() == 4u64
+            }
+        }
+    }
+}

@@ -71,15 +71,22 @@ pub struct PlannedInclude {
     priv decode: fn(DbRowSet, u64, QueryProjection) -> Result<std.json.Value, DbError>,
 }
 
+/// Trusted, unscoped access. Use QueryGraph.authorize for user requests.
 /// Plans all SELECTs before execution. The root gets the route default page size when omitted.
 pub fn QueryGraph.plan<C: Queryable>(
     graph: QueryGraph, query: TypedQuery<C>, dialect: Dialect, limits: QueryLimits = QueryLimits {},
 ) -> QueryPlan fails { QueryError } {
+    plan_scoped(graph, query, dialect, limits, .Global)?
+}
+
+priv fn plan_scoped<C: Queryable>(
+    graph: QueryGraph, query: TypedQuery<C>, dialect: Dialect, limits: QueryLimits, scope: QueryScope,
+) -> QueryPlan fails { QueryError } {
     let source = source_index(graph, Queryable.model_name<C>(), "q")?
     let root: view QuerySource = graph.sources[source]
-    let includes = plan_includes(graph, root.meta, query.node, "q", 0, dialect, limits)?
+    let includes = plan_includes(graph, root.meta, query.node, "q", 0, dialect, limits, scope)?
     let projection = query_projection(root.meta, query.node, "q.select")?
-    let rendered = render_root(root, query.node, projection, dialect, limits, true)?
+    let rendered = render_root(root, query.node, projection, dialect, limits, true, scope)?
     QueryPlan {
         root: move rendered,
         projection,
@@ -92,7 +99,7 @@ pub fn QueryGraph.plan<C: Queryable>(
 
 priv fn plan_includes(
     graph: QueryGraph, model: ModelMeta, node: QueryNode, path: str, depth: u64,
-    dialect: Dialect, limits: QueryLimits,
+    dialect: Dialect, limits: QueryLimits, scope: QueryScope,
 ) -> Vec<PlannedInclude> fails { QueryError } {
     let plans: Vec<PlannedInclude> = []
     for child in node.includes {
@@ -102,7 +109,7 @@ priv fn plan_includes(
         let (resolved, index) = resolve_edge(graph, model, edge.name, here)?
         if resolved != edge || child.model != edge.target { fail query_error(here, "relation does not match graph") }
         let target: view QuerySource = graph.sources[index]
-        let includes = plan_includes(graph, target.meta, child, here, depth + 1, dialect, limits)?
+        let includes = plan_includes(graph, target.meta, child, here, depth + 1, dialect, limits, scope)?
         let projection = query_projection(target.meta, child, "${here}.select")?
         let types: Vec<str> = []
         for i in 0u64..edge.target_keys.len() {
@@ -115,7 +122,7 @@ priv fn plan_includes(
             types.push(move ty)
         }
         let w = SqlWriter { dialect, reserved: types.len() }
-        let (sql, end) = render_child(mut w, target, child, edge, projection, types.view_of(), here, limits)?
+        let (sql, end) = render_child(mut w, target, child, edge, projection, types.view_of(), here, limits, scope)?
         plans.push(PlannedInclude {
             path: move here,
             relation: move resolved,
@@ -136,7 +143,7 @@ priv fn plan_includes(
 
 priv fn render_child(
     mut w: SqlWriter, source: QuerySource, node: QueryNode, edge: RelationMeta,
-    projection: QueryProjection, types: [str], path: str, limits: QueryLimits,
+    projection: QueryProjection, types: [str], path: str, limits: QueryLimits, scope: QueryScope,
 ) -> (str, u64) fails { QueryError } {
     let columns = select_sql(projection)
     let from_sql = query_source(source.meta, w.dialect, path)?
@@ -158,6 +165,7 @@ priv fn render_child(
     sql.push(" FROM ${from_sql} WHERE ${predicate}")
     // Insert additional SQLite tuples just before the closing parenthesis of IN (...).
     let end = sql.len() - 1
+    render_tenant(mut sql, mut w, source, scope, " AND ", path)?
     if !node.filters.is_empty() {
         sql.push(" AND ")
         render_filters(mut sql, mut w, source, node.filters.view_of(), false, 0, limits, "${path}.filters")?

@@ -9,6 +9,7 @@ priv struct FakeDbState {
     priv commits: u64 = 0u64,
     priv rollbacks: u64 = 0u64,
     priv queries: Vec<str> = [],
+    priv checks: Vec<str> = [],
 }
 
 priv linear struct FakeDb {
@@ -299,5 +300,88 @@ test "with_transaction rolls back on failure" {
     assert res is .Err(DbError.Driver { .. })
     std.sync.Shared.with_mutex(db.state) { mut s =>
         assert s.begins == 1u64 && s.commits == 0u64 && s.rollbacks == 1u64
+    }
+}
+
+priv layer RecordingAuthorizer(db: FakeDb, denied: str): QueryAuthorizer {
+    fn scope() -> QueryScope { .Global }
+
+    fn allows(scope: QueryScope, permission: str) -> bool {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.checks.push(permission.clone()) }
+        scope == .Global && permission != denied
+    }
+}
+
+test "root and include denials precede all database work" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let query = graph.parse<ExecParent.Column>(r#"{"include":{"opt_child":{"select":["label"]}}}"#)?
+    for denied in ["exec_parent:read", "exec_child:read"] {
+        let db = new_fake_db(.Sqlite, [])
+        defer close_fake_db(move db)
+        let rejected = provide { RecordingAuthorizer(db, denied), FakeSession(db) } {
+            try {
+                let plan = graph.authorize(query, .Sqlite)?
+                let _ = plan.execute()?
+                false
+            } catch {
+                AuthorizationError.Forbidden { permission } => permission == denied,
+                _ => ?,
+            }
+        }
+        assert rejected
+        assert std.sync.Shared.with_mutex(db.state) { mut s => s.queries.is_empty() && s.begins == 0 }
+    }
+}
+
+test "two branches to the same resource require one read grant" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let query = graph.parse<ExecParent.Column>(r#"{"include":{
+        "opt_child":{"select":["label"]},"children":{"select":["id"]}
+    }}"#)?
+    let db = new_fake_db(.Sqlite, [])
+    defer close_fake_db(move db)
+    provide { RecordingAuthorizer(db, "") } {
+        let _ = graph.authorize(query, .Sqlite)?
+    }
+    let checks = std.sync.Shared.with_mutex(db.state) { mut s => s.checks.clone() }
+    assert checks == ["exec_parent:read", "exec_child:read"]
+}
+
+@derive(Eq, Show, std.Json, Table)
+@Model(
+    table: "scoped_node",
+    spec: """
+        primary_key: id
+        write_guards: account
+        relations: {
+            children: Vec<ScopedNode> on id = parent_id,
+            unscoped: ExecChild on id = id,
+        }
+    """,
+)
+pub struct ScopedNode {
+    pub id: i64,
+    pub parent_id: i64,
+    pub account: i64,
+}
+
+test "tenant binds precede paging and follow reserved parent keys even without a tenant join" {
+    let graph = QueryGraph.new().add<ScopedNode.Column>().add<ExecChild.Column>()
+    let query = graph.parse<ScopedNode.Column>(r#"{
+        "select":["id"],"include":{"children":{"select":["id"],"limit":2}}
+    }"#)?
+    let id = std.json.Value.from_i64(42)
+    let scope = QueryScope.Tenant { id: id.clone() }
+    let plan = plan_scoped(graph, query, .Postgres, QueryLimits {}, scope)?
+    assert plan.root.sql.contains(r#"WHERE "account" = $1 ORDER BY "id" ASC LIMIT $2"#)
+    assert plan.root.params[0].value == id
+    let child = plan.includes[0]
+    assert child.sql.contains(r#"WHERE "parent_id" = ANY($1) AND "account" = $2"#)
+    assert child.sql.contains(r#""__appframe_rn" > $3 AND "__appframe_rn" <= $4"#)
+    assert child.params[0].value == id
+    let unsafe_query = graph.parse<ScopedNode.Column>(r#"{"include":{"unscoped":{"select":["id"]}}}"#)?
+    assert (try plan_scoped(graph, unsafe_query, .Sqlite, QueryLimits {}, scope)).is_err()
+    for bad in [std.json.Value.Null, std.json.Value.Str("wrong type")] {
+        assert (try plan_scoped(graph, query, .Sqlite, QueryLimits {}, .Tenant { id: bad.clone() })).is_err()
     }
 }

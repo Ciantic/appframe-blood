@@ -1,0 +1,99 @@
+namespace appframe
+
+/// Supplied by authenticated application state, never decoded from query filters.
+/// Global access requires global grants for every requested resource.
+@derive(Eq, Show)
+pub enum QueryScope {
+    Global,
+    Tenant { id: std.json.Value },
+}
+
+/// Implement this layer from authenticated request state. A global check must
+/// require a global grant. Never promote a tenant grant to global access.
+pub service QueryAuthorizer {
+    fn scope() -> QueryScope
+    fn allows(scope: QueryScope, permission: str) -> bool
+}
+
+@derive(Eq, Show)
+pub enum AuthorizationError {
+    Forbidden { permission: str },
+}
+
+/// Request-local capability. Keep the checked statements private so callers
+/// cannot replace SQL or add includes after the permission checks.
+pub struct AuthorizedQueryPlan {
+    priv plan: QueryPlan,
+}
+
+pub fn AuthorizedQueryPlan.execute(p: AuthorizedQueryPlan) -> Vec<ProjectedRow> needs { DbSession } fails { DbError } {
+    p.plan.execute()?
+}
+
+pub fn AuthorizedQueryPlan.execute_typed<S: FromSelectRow>(
+    p: AuthorizedQueryPlan,
+) -> Vec<Projected<S>> needs { DbSession } fails { DbError } {
+    p.plan.execute_typed<S>()?
+}
+
+/// Validate and scope the entire graph before granting access to execution.
+/// No database session is required, even for nested permission checks.
+/// Each table or view defaults to <source>:read and each subquery to
+/// <model>:read. Explicit permissions replace the default and all are required.
+/// Tenant scope requires one tenant column on every source. Views and subqueries
+/// must preserve tenant boundaries internally, including in joins and aggregates.
+/// Use the result only for this request. Direct plan, render and fetch APIs bypass
+/// authorization and are intended for trusted database access.
+pub fn QueryGraph.authorize<C: Queryable>(
+    graph: QueryGraph, query: TypedQuery<C>, dialect: Dialect, limits: QueryLimits = QueryLimits {},
+) -> AuthorizedQueryPlan needs { QueryAuthorizer } fails { QueryError, AuthorizationError } {
+    let scope = QueryAuthorizer.scope()
+    let plan = plan_scoped(graph, query, dialect, limits, scope)?
+    let required: Vec<str> = []
+    collect_permissions(mut required, plan.meta, plan.includes.view_of())
+    for permission in required {
+        if !QueryAuthorizer.allows(scope, permission) {
+            fail AuthorizationError.Forbidden { permission: permission.clone() }
+        }
+    }
+    AuthorizedQueryPlan { plan: move plan }
+}
+
+priv fn collect_permissions(mut required: Vec<str>, model: ModelMeta, includes: [PlannedInclude]) {
+    if model.permissions.is_empty() {
+        let resource = match model.kind {
+            .Table { name } | .View { name, .. } => name.clone(),
+            _ => model.model_name.clone(),
+        }
+        let permission = "${resource}:read"
+        if !required.contains(permission) { required.push(move permission) }
+    } else {
+        for permission in model.permissions {
+            if !required.contains(permission) { required.push(permission.clone()) }
+        }
+    }
+    for child in includes {
+        collect_permissions(mut required, child.meta, child.includes.view_of())
+    }
+}
+
+/// A trusted predicate is independent of the public filter allowlist and budget.
+/// Reject unscoped or composite guards instead of silently widening a tenant read.
+priv fn render_tenant(
+    mut sql: str, mut w: SqlWriter, source: QuerySource, scope: QueryScope, prefix: str, path: str,
+) fails { QueryError } {
+    let .Tenant { id } = scope else { return }
+    let count = 0u64
+    for col in source.meta.columns {
+        if !col.tenant { continue }
+        count = count + 1
+        let validate = source.validate
+        if id.is_null() || col.pg_type.ends_with("[]") || !validate(col.name, id.encode(), false) {
+            fail query_error(path, "invalid tenant identifier")
+        }
+        let name = ddl_quote_ident(col.name)
+        let param = bind_param(mut w, query_type(col, w.dialect), id.clone())
+        sql.push("${prefix}${name} = ${param}")
+    }
+    if count != 1 { fail query_error(path, "tenant access requires exactly one tenant column") }
+}
