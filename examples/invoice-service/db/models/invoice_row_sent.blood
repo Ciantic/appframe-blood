@@ -8,22 +8,14 @@ pub struct InvoiceRowSentId { pub value: appframe.UuidV7 }
 @derive(Eq, Show, std.Json, appframe.Table)
 @appframe.Model(
     table: "invoice_row_sent",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-            invoice_sent_id -> invoice_sent(id) [scope = tenant_id, on_delete = cascade],
-        }
-        indexes: [
-            invoice_row_sent_invoice_sent_id_idx: (invoice_sent_id),
-        ]
-    """,
+    indexes: "invoice_row_sent_invoice_sent_id_idx: invoice_sent_id",
 )
 pub struct InvoiceRowSent {
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(primary_key: true, inherit_default: true)
     pub id: InvoiceRowSentId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id")
     pub tenant_id: TenantId,
+    @appframe.Model(fk_table: "invoice_sent", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: .Cascade)
     pub invoice_sent_id: InvoiceSentId,
     pub description: str,
     pub quantity: Quantity,

@@ -8,31 +8,19 @@ pub struct InvoiceSentId { pub value: appframe.UuidV7 }
 @derive(Eq, Show, std.Json, appframe.Table)
 @appframe.Model(
     table: "invoice_sent",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-            invoice_id -> invoice(id) [scope = tenant_id],
-            customer_id -> customer(id) [scope = tenant_id],
-            seller_id -> seller(id) [scope = tenant_id],
-        }
-        unique: [(tenant_id, id)]
-        relations: {
-            invoice: Invoice on (tenant_id, invoice_id) = (tenant_id, id),
-            customer: Option<Customer> on (tenant_id, customer_id) = (tenant_id, id),
-            seller: Option<Seller> on (tenant_id, seller_id) = (tenant_id, id),
-            rows: Vec<InvoiceRowSent> on (tenant_id, id) = (tenant_id, invoice_sent_id),
-        }
-    """,
+    uniques: "tenant_id, id",
+    relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id; customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRowSent | Many | tenant_id, id -> tenant_id, invoice_sent_id",
 )
 pub struct InvoiceSent {
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(primary_key: true, inherit_default: true)
     pub id: InvoiceSentId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id")
     pub tenant_id: TenantId,
+    @appframe.Model(fk_table: "invoice", fk_column: "id", fk_scope: "tenant_id")
     pub invoice_id: InvoiceId,
     pub sent_at: Timestamp,
     pub number: str,
+    @appframe.Model(fk_table: "customer", fk_column: "id", fk_scope: "tenant_id")
     pub customer_id: Option<CustomerId> = .None,
     pub customer_name: str,
     pub customer_email: str,
@@ -40,6 +28,7 @@ pub struct InvoiceSent {
     pub customer_business_id: str,
     pub customer_e_invoice_address: Option<str> = .None,
     pub customer_e_invoice_operator: Option<str> = .None,
+    @appframe.Model(fk_table: "seller", fk_column: "id", fk_scope: "tenant_id")
     pub seller_id: Option<SellerId> = .None,
     pub seller_name: str,
     pub seller_business_id: str,

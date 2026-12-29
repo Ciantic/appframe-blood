@@ -14,16 +14,13 @@ test "write plans preserve native arrays on PostgreSQL and JSON text on SQLite" 
 }
 
 @derive(std.Json, Table)
-@Model(
-    table: "group",
-    spec: """
-        primary_key: (account, item)
-        write_guards: (account, zone)
-    """,
-)
+@Model(table: "group")
 pub struct GuardedItem {
+    @Model(primary_key: true, tenant: true)
     pub account: i64,
+    @Model(primary_key: true)
     pub item: i64,
+    @Model(tenant: true)
     pub zone: str,
     pub label: str,
 }

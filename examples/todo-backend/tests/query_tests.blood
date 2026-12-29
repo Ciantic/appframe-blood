@@ -23,28 +23,23 @@ test "rendered SQLite todo query runs with separate positional parameters" {
 @derive(Copy, std.Json, appframe.Table)
 @appframe.Model(
     table: "test_list",
-    spec: """
-        primary_key: (tenant_id, id)
-        relations: { tasks: Vec<QueryTask> on (tenant_id, id) = (tenant_id, list_id) }
-    """,
+    relations: "tasks: QueryTask | Many | tenant_id, id -> tenant_id, list_id",
 )
 pub struct QueryList {
+    @appframe.Model(primary_key: true)
     pub tenant_id: i64,
+    @appframe.Model(primary_key: true)
     pub id: i64,
 }
 
 @derive(Copy, std.Json, appframe.Table)
-@appframe.Model(
-    table: "test_task",
-    spec: """
-        primary_key: id
-        order: [priority]
-    """,
-)
+@appframe.Model(table: "test_task")
 pub struct QueryTask {
+    @appframe.Model(primary_key: true)
     pub id: i64,
     pub tenant_id: i64,
     pub list_id: i64,
+    @appframe.Model(orderable: true)
     pub priority: i64,
 }
 

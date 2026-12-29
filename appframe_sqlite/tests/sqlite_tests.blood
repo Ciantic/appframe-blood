@@ -11,19 +11,15 @@ pub struct SampleStamp { pub value: str }
 pub struct SamplePrice { pub value: str }
 
 @derive(Eq, Show, std.Json, appframe.Table)
-@appframe.Model(
-    table: "sample_item",
-    spec: """
-        primary_key: id
-        filters: { id: [eq, any], flag: [eq] }
-        order: [big]
-    """,
-)
+@appframe.Model(table: "sample_item")
 pub struct SampleItem {
+    @appframe.Model(primary_key: true, query_ops: "eq, any")
     pub id: appframe.UuidV7,
+    @appframe.Model(query_ops: "eq")
     pub flag: bool,
     pub small: i16,
     pub mid: i32,
+    @appframe.Model(orderable: true)
     pub big: i64,
     pub ratio: f64,
     pub label: str,

@@ -42,12 +42,9 @@ test "render checks the typed builder even when no JSON parser ran" {
     view: "search_view",
     view_pg: "SELECT label FROM labels",
     view_sqlite: "SELECT label FROM labels",
-    spec: """
-        filters: { label: [eq, contains, not_contains, starts_with, not_ends_with, like, ilike, not_ilike] }
-        order: [label]
-    """,
 )
 pub struct SearchView {
+    @Model(orderable: true, query_ops: "eq, contains, not_contains, starts_with, not_ends_with, like, ilike, not_ilike")
     pub label: Option<str> = .None,
 }
 
@@ -90,17 +87,13 @@ test "array predicates render as PostgreSQL arrays or SQLite JSON" {
 @derive(std.Json, Table)
 @Model(
     table: "price",
-    spec: """
-        primary_key: id
-        filters: { amount: [gt, lte, any] }
-        relations: { children: Vec<RenderPrice> on id = parent_id }
-        order: [amount]
-    """,
+    relations: "children: RenderPrice | Many | id -> parent_id",
 )
 pub struct RenderPrice {
+    @Model(primary_key: true)
     pub id: i64,
     pub parent_id: Option<i64> = .None,
-    @Model(pg_type: "numeric(16,2)", sqlite_type: "text")
+    @Model(pg_type: "numeric(16,2)", sqlite_type: "text", orderable: true, query_ops: "gt, lte, any")
     pub amount: str,
 }
 

@@ -8,26 +8,13 @@ pub struct CustomerId { pub value: appframe.UuidV7 }
 @derive(Eq, Show, std.Json, appframe.Table)
 @appframe.Model(
     table: "customer",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-        }
-        unique: [(tenant_id, id)]
-        relations: {
-            invoices: Vec<Invoice> on (tenant_id, id) = (tenant_id, customer_id),
-            invoice_summary: Option<CustomerInvoiceSummary> on (tenant_id, id) = (tenant_id, customer_id),
-        }
-        filters: {
-            id: [eq, any],
-            tenant_id: [eq, any],
-        }
-    """,
+    uniques: "tenant_id, id",
+    relations: "invoices: Invoice | Many | tenant_id, id -> tenant_id, customer_id; invoice_summary: CustomerInvoiceSummary | OptionalOne | tenant_id, id -> tenant_id, customer_id",
 )
 pub struct Customer {
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
     pub id: CustomerId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", query_ops: "eq, any")
     pub tenant_id: TenantId,
     pub name: str,
     pub email: str,

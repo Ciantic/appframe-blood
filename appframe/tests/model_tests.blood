@@ -27,32 +27,25 @@ pub struct TestVersion { pub value: i64 }
 @derive(Eq, Show, std.Json, Model)
 @Model(fragment: true)
 pub struct TestAudit {
-    @Model(inherit_default: true)
+    @Model(inherit_default: true, orderable: true)
     pub created_at: TestTimestamp,
-    @Model(inherit_default: true)
+    @Model(inherit_default: true, orderable: true)
     pub updated_at: TestTimestamp,
     @Model(inherit_default: true)
     pub version: TestVersion,
 }
 
-// ── Full Table model using DbType, flatten, spec, virtual, readonly, typed enum attrs ──────
+// ── Full Table model using DbType, flatten, virtual, readonly, typed enum attrs ────────────
 
 @derive(Eq, Show, std.Json, Table)
 @Model(
     table: "test_category",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        unique: [(tenant_id, id)]
-        filters: {
-            id: [eq, any],
-            tenant_id: [eq, any],
-        }
-    """,
+    uniques: "tenant_id, id",
 )
 pub struct TestCategory {
-    @Model(inherit_default: true)
+    @Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
     pub id: TestItemId,
+    @Model(tenant: true, query_ops: "eq, any")
     pub tenant_id: TestItemId,
     pub name: str,
 }
@@ -60,42 +53,22 @@ pub struct TestCategory {
 @derive(Eq, Show, std.Json, Table)
 @Model(
     table: "test_order",
-    spec: """
-        // Comment inside spec block
-        primary_key: id
-        tenant: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-            category_id -> test_category(id) [scope = tenant_id, on_delete = set_null, on_update = cascade],
-        }
-        unique: [
-            (code),
-            (tenant_id, id),
-        ]
-        indexes: [
-            (category_id),
-            test_order_tenant_name_idx: (tenant_id, name),
-        ]
-        relations: {
-            category: Option<TestCategory> on (tenant_id, category_id) = (tenant_id, id),
-            category_hidden: Option<TestCategory> on (tenant_id, category_id) = (tenant_id, id) [includable = false],
-        }
-        filters: {
-            id: [eq, any],
-            net: [gte, lte],
-        }
-        order: [created_at, updated_at]
-    """,
+    uniques: "tenant_id, id",
+    indexes: "category_id; test_order_tenant_name_idx: tenant_id, name",
+    relations: "category: TestCategory | OptionalOne | tenant_id, category_id -> tenant_id, id; category_hidden: TestCategory | OptionalOne | tenant_id, category_id -> tenant_id, id [includable = false]",
 )
 pub struct TestOrder {
-    @Model(inherit_default: true)
+    @Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
     pub id: TestItemId,
+    @Model(tenant: true, fk_table: "tenant", fk_column: "id")
     pub tenant_id: TestItemId,
+    @Model(fk_table: "test_category", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: .SetNull, fk_on_update: .Cascade)
     pub category_id: Option<TestItemId> = .None,
+    @Model(unique: true)
     pub code: Option<str> = .None,
     pub name: str,
     pub active: bool = true,
-    @Model(readonly: true, inherit_default: true)
+    @Model(readonly: true, inherit_default: true, query_ops: "gte, lte")
     pub net: TestAmount,
     @Model(inherit_default: true)
     pub tax: TestAmount,
@@ -108,33 +81,24 @@ pub struct TestOrder {
 // ── Role override, opt-out, and typed enum attr models ──────────────────────────────────────
 
 @derive(Eq, Show, std.Json, Table)
-@Model(
-    table: "test_translation",
-    spec: """
-        primary_key: (lang, key)
-        version: rev
-    """,
-)
+@Model(table: "test_translation")
 pub struct TestTranslation {
+    @Model(primary_key: true)
     pub lang: str,
+    @Model(primary_key: true)
     pub key: str,
     pub value: str,
-    @Model(inherit_default: true)
+    @Model(version: true, inherit_default: true)
     pub rev: TestVersion,
     pub version: str,
 }
 
 @derive(Eq, Show, std.Json, Table)
-@Model(
-    table: "test_opt_out",
-    spec: """
-        primary_key: id
-        version: none
-    """,
-)
+@Model(table: "test_opt_out")
 pub struct TestOptOut {
-    @Model(auto_increment: .ByDefault)
+    @Model(primary_key: true, auto_increment: .ByDefault)
     pub id: i64,
+    @Model(version: false)
     pub version: str,
     @Model(fk_table: "test_category", fk_column: "id", fk_on_delete: .Cascade)
     pub category_id: Option<TestItemId> = .None,
@@ -143,15 +107,9 @@ pub struct TestOptOut {
 // ── Granular derives: append-only table & read-only subquery ────────────────────────────────
 
 @derive(Eq, Show, std.Json, Model, Query, Insert)
-@Model(
-    table: "test_event",
-    spec: """
-        primary_key: id
-        filters: { id: [eq, any] }
-    """,
-)
+@Model(table: "test_event")
 pub struct TestEvent {
-    @Model(auto_increment: .Always)
+    @Model(primary_key: true, auto_increment: .Always, query_ops: "eq, any")
     pub id: i64,
     pub payload: str,
 }
@@ -160,19 +118,14 @@ pub struct TestEvent {
 @Model(
     subquery_pg: "SELECT tenant_id, COUNT(*) AS order_count FROM test_order GROUP BY tenant_id",
     subquery_sqlite: "SELECT tenant_id, COUNT(*) AS order_count FROM test_order GROUP BY tenant_id",
-    spec: """
-        write_guards: tenant_id
-        tiebreaker: (tenant_id)
-        permissions: ["order:read", "tenant:read"]
-        relations: {
-            category: TestCategory on tenant_id = tenant_id,
-        }
-        filters: { order_count: [gte] }
-        order: [order_count]
-    """,
+    tiebreaker: "tenant_id",
+    permissions: "order:read, tenant:read",
+    relations: "category: TestCategory | One | tenant_id -> tenant_id",
 )
 pub struct TestOrderSummary {
+    @Model(tenant: true)
     pub tenant_id: TestItemId,
+    @Model(orderable: true, query_ops: "gte")
     pub order_count: i64,
 }
 

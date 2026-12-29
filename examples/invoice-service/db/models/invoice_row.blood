@@ -8,33 +8,17 @@ pub struct InvoiceRowId { pub value: appframe.UuidV7 }
 @derive(Eq, Show, std.Json, appframe.Table)
 @appframe.Model(
     table: "invoice_row",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-            invoice_id -> invoice(id) [scope = tenant_id, on_delete = cascade],
-        }
-        indexes: [
-            invoice_row_invoice_id_idx: (invoice_id),
-        ]
-        relations: {
-            invoice: Invoice on (tenant_id, invoice_id) = (tenant_id, id),
-        }
-        filters: {
-            id: [eq, any],
-            tenant_id: [eq, any],
-            invoice_id: [eq, any],
-        }
-        order: [total_amount]
-    """,
+    indexes: "invoice_row_invoice_id_idx: invoice_id",
+    relations: "invoice: Invoice | One | tenant_id, invoice_id -> tenant_id, id",
     pg_triggers: "CREATE TRIGGER \"invoice_row_totals\" AFTER INSERT OR UPDATE OR DELETE ON \"invoice_row\" FOR EACH ROW EXECUTE FUNCTION invoice_row_totals();",
     sqlite_triggers: "CREATE TRIGGER \"invoice_row_totals_delete\" AFTER DELETE ON \"invoice_row\" BEGIN UPDATE \"invoice\" SET \"updated_at\" = CURRENT_TIMESTAMP, \"version\" = \"version\" + 1 WHERE \"id\" = OLD.\"invoice_id\" AND \"tenant_id\" = OLD.\"tenant_id\"; END;",
 )
 pub struct InvoiceRow {
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
     pub id: InvoiceRowId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", query_ops: "eq, any")
     pub tenant_id: TenantId,
+    @appframe.Model(fk_table: "invoice", fk_column: "id", fk_scope: "tenant_id", fk_on_delete: .Cascade, query_ops: "eq, any")
     pub invoice_id: InvoiceId,
     pub description: Option<str> = .None,
     pub quantity: Option<Quantity> = .None,
@@ -45,7 +29,7 @@ pub struct InvoiceRow {
     pub net_amount: Money,
     @appframe.Model(readonly: true, inherit_default: true)
     pub tax_amount: Money,
-    @appframe.Model(readonly: true, inherit_default: true)
+    @appframe.Model(readonly: true, inherit_default: true, orderable: true)
     pub total_amount: Money,
     @appframe.Model(flatten: true)
     pub audit: AuditFields,

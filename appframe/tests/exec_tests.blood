@@ -90,14 +90,9 @@ pub struct ExecAudit {
 }
 
 @derive(Eq, Show, std.Json, Table)
-@Model(
-    table: "exec_child",
-    spec: """
-        primary_key: id
-        order: [id]
-    """,
-)
+@Model(table: "exec_child")
 pub struct ExecChild {
+    @Model(primary_key: true, orderable: true)
     pub id: i64,
     pub parent_id: i64,
     pub label: str,
@@ -106,16 +101,10 @@ pub struct ExecChild {
 @derive(Eq, Show, std.Json, Table)
 @Model(
     table: "exec_parent",
-    spec: """
-        primary_key: id
-        relations: {
-            req_child: ExecChild on child_id = id,
-            opt_child: Option<ExecChild> on child_id = id,
-            children: Vec<ExecChild> on id = parent_id,
-        }
-    """,
+    relations: "req_child: ExecChild | One | child_id -> id; opt_child: ExecChild | OptionalOne | child_id -> id; children: ExecChild | Many | id -> parent_id",
 )
 pub struct ExecParent {
+    @Model(primary_key: true)
     pub id: i64,
     pub child_id: Option<i64> = .None,
     pub note: Option<str> = .None,
@@ -350,18 +339,13 @@ test "two branches to the same resource require one read grant" {
 @derive(Eq, Show, std.Json, Table)
 @Model(
     table: "scoped_node",
-    spec: """
-        primary_key: id
-        write_guards: account
-        relations: {
-            children: Vec<ScopedNode> on id = parent_id,
-            unscoped: ExecChild on id = id,
-        }
-    """,
+    relations: "children: ScopedNode | Many | id -> parent_id; unscoped: ExecChild | One | id -> id",
 )
 pub struct ScopedNode {
+    @Model(primary_key: true)
     pub id: i64,
     pub parent_id: i64,
+    @Model(tenant: true)
     pub account: i64,
 }
 

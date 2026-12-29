@@ -8,45 +8,23 @@ pub struct InvoiceId { pub value: appframe.UuidV7 }
 @derive(Eq, Show, std.Json, appframe.Table)
 @appframe.Model(
     table: "invoice",
-    spec: """
-        primary_key: id
-        write_guards: tenant_id
-        foreign_keys: {
-            tenant_id -> tenant(id),
-            customer_id -> customer(id) [scope = tenant_id],
-            seller_id -> seller(id) [scope = tenant_id],
-        }
-        unique: [
-            (number),
-            (tenant_id, id),
-        ]
-        indexes: [
-            invoice_customer_id_idx: (customer_id),
-        ]
-        relations: {
-            customer: Option<Customer> on (tenant_id, customer_id) = (tenant_id, id),
-            seller: Option<Seller> on (tenant_id, seller_id) = (tenant_id, id),
-            rows: Vec<InvoiceRow> on (tenant_id, id) = (tenant_id, invoice_id),
-        }
-        filters: {
-            id: [eq, any],
-            tenant_id: [eq, any],
-            customer_id: [eq, any],
-            seller_id: [eq, any],
-            issue_date: [gte, lte],
-            deleted_at: [eq, neq],
-        }
-        order: [created_at, updated_at]
-    """,
+    uniques: "tenant_id, id",
+    indexes: "invoice_customer_id_idx: customer_id",
+    relations: "customer: Customer | OptionalOne | tenant_id, customer_id -> tenant_id, id; seller: Seller | OptionalOne | tenant_id, seller_id -> tenant_id, id; rows: InvoiceRow | Many | tenant_id, id -> tenant_id, invoice_id",
 )
 pub struct Invoice {
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(primary_key: true, inherit_default: true, query_ops: "eq, any")
     pub id: InvoiceId,
+    @appframe.Model(tenant: true, fk_table: "tenant", fk_column: "id", query_ops: "eq, any")
     pub tenant_id: TenantId,
+    @appframe.Model(unique: true)
     pub number: Option<str> = .None,
+    @appframe.Model(fk_table: "customer", fk_column: "id", fk_scope: "tenant_id", query_ops: "eq, any")
     pub customer_id: Option<CustomerId> = .None,
+    @appframe.Model(fk_table: "seller", fk_column: "id", fk_scope: "tenant_id", query_ops: "eq, any")
     pub seller_id: Option<SellerId> = .None,
     pub language: Option<str> = .None,
+    @appframe.Model(query_ops: "gte, lte")
     pub issue_date: Option<Date> = .None,
     pub due_date: Option<Date> = .None,
     @appframe.Model(readonly: true, inherit_default: true)
@@ -59,10 +37,11 @@ pub struct Invoice {
     )
     pub total_amount: Money,
     pub notes: Option<str> = .None,
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(inherit_default: true, orderable: true)
     pub created_at: Timestamp,
-    @appframe.Model(inherit_default: true)
+    @appframe.Model(inherit_default: true, orderable: true)
     pub updated_at: Timestamp,
+    @appframe.Model(query_ops: "eq, neq")
     pub deleted_at: Option<Timestamp> = .None,
     @appframe.Model(inherit_default: true)
     pub version: RowVersion,

@@ -31,29 +31,21 @@ SELECT "tenant_id", "customer_id", "invoice_count",
        printf('%s%d.%02d', iif(total < 0, '-', ''), abs(total) / 100, abs(total) % 100) AS "total_amount"
 FROM totals
 "#,
-    spec: """
-        write_guards: tenant_id
-        tiebreaker: (tenant_id, customer_id)
-        permissions: ["invoice:read", "customer:read"]
-        relations: {
-            customer: Customer on (tenant_id, customer_id) = (tenant_id, id),
-        }
-        filters: {
-            tenant_id: [eq, any],
-            customer_id: [eq, any],
-            invoice_count: [eq, gt, gte, lt, lte],
-            net_amount: [eq, gt, gte, lt, lte, between],
-            tax_amount: [eq, gt, gte, lt, lte, between],
-            total_amount: [eq, gt, gte, lt, lte, between],
-        }
-        order: [invoice_count, total_amount]
-    """,
+    tiebreaker: "tenant_id, customer_id",
+    permissions: "invoice:read, customer:read",
+    relations: "customer: Customer | One | tenant_id, customer_id -> tenant_id, id",
 )
 pub struct CustomerInvoiceSummary {
+    @appframe.Model(tenant: true, query_ops: "eq, any")
     pub tenant_id: TenantId,
+    @appframe.Model(query_ops: "eq, any")
     pub customer_id: CustomerId,
+    @appframe.Model(orderable: true, query_ops: "eq, gt, gte, lt, lte")
     pub invoice_count: i64,
+    @appframe.Model(query_ops: "eq, gt, gte, lt, lte, between")
     pub net_amount: Money,
+    @appframe.Model(query_ops: "eq, gt, gte, lt, lte, between")
     pub tax_amount: Money,
+    @appframe.Model(orderable: true, query_ops: "eq, gt, gte, lt, lte, between")
     pub total_amount: Money,
 }

@@ -112,7 +112,8 @@ priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedMod
     let view_pg: str = ""
     let view_sq: str = ""
     let is_fragment: bool = false
-    let spec_raw: str = ""
+    let tiebreaker_raw: str = ""
+    let permissions_raw: str = ""
     let uniques_raw: str = ""
     let indexes_raw: str = ""
     let relations_raw: str = ""
@@ -128,7 +129,8 @@ priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedMod
         else if arg.key == "view_pg" { view_pg = dm_expect_str("", arg)? }
         else if arg.key == "view_sqlite" { view_sq = dm_expect_str("", arg)? }
         else if arg.key == "fragment" { is_fragment = dm_expect_bool("", arg)? }
-        else if arg.key == "spec" { spec_raw = dm_expect_str("", arg)? }
+        else if arg.key == "tiebreaker" { tiebreaker_raw = dm_expect_str("", arg)? }
+        else if arg.key == "permissions" { permissions_raw = dm_expect_str("", arg)? }
         else if arg.key == "uniques" { uniques_raw = dm_expect_str("", arg)? }
         else if arg.key == "indexes" { indexes_raw = dm_expect_str("", arg)? }
         else if arg.key == "relations" { relations_raw = dm_expect_str("", arg)? }
@@ -178,111 +180,19 @@ priv fn dm_plan_model(mut b: std.meta.Builder, s: std.meta.Schema) -> PlannedMod
     let field_tree: Vec<FieldInitNode> = []
     dm_collect_fields(mut b, s, fields, mut seen_defs, mut cols, mut fks, mut field_tree)?
 
-    // Parse optional spec block and merge into columns / model metadata
+    // Validate struct-level tiebreaker and permissions
     let tiebreaker: Vec<str> = []
-    let permissions: Vec<str> = []
-    let spec_set_created_at: bool = false
-    let spec_set_updated_at: bool = false
-    let spec_set_version: bool = false
-
-    if !spec_raw.is_empty() {
-        let sp = dm_parse_spec(spec_raw)?
-        if sp.has_primary_key {
-            for col_name in sp.primary_key {
-                let idx = dm_require_col(cols.view_of(), col_name, "`primary_key`")?
-                cols[idx].primary_key = true
-            }
-        }
-        if sp.has_write_guards {
-            for col_name in sp.write_guards {
-                let idx = dm_require_col(cols.view_of(), col_name, "`write_guards`")?
-                cols[idx].tenant = true
-            }
-        }
-        match sp.created_at {
-            SpecRole.Unset => (),
-            SpecRole.None => {
-                spec_set_created_at = true
-                for col in mut cols { col.created_at = false }
-            },
-            SpecRole.Column { name } => {
-                spec_set_created_at = true
-                let idx = dm_require_col(cols.view_of(), name, "`created_at`")?
-                for col in mut cols { col.created_at = false }
-                cols[idx].created_at = true
-            },
-        }
-        match sp.updated_at {
-            SpecRole.Unset => (),
-            SpecRole.None => {
-                spec_set_updated_at = true
-                for col in mut cols { col.updated_at = false }
-            },
-            SpecRole.Column { name } => {
-                spec_set_updated_at = true
-                let idx = dm_require_col(cols.view_of(), name, "`updated_at`")?
-                for col in mut cols { col.updated_at = false }
-                cols[idx].updated_at = true
-            },
-        }
-        match sp.version {
-            SpecRole.Unset => (),
-            SpecRole.None => {
-                spec_set_version = true
-                for col in mut cols { col.version = false }
-            },
-            SpecRole.Column { name } => {
-                spec_set_version = true
-                let idx = dm_require_col(cols.view_of(), name, "`version`")?
-                for col in mut cols { col.version = false }
-                cols[idx].version = true
-            },
-        }
-        if sp.has_tiebreaker {
-            for col_name in sp.tiebreaker {
-                let _ = dm_require_col(cols.view_of(), col_name, "`tiebreaker`")?
-                tiebreaker.push(col_name.clone())
-            }
-        }
-        if sp.has_permissions {
-            for perm in sp.permissions {
-                permissions.push(perm.clone())
-            }
-        }
-        for fk in move sp.foreign_keys {
-            fks.push(move fk)
-        }
-        for group in sp.uniques {
-            if group.len() == 1u64 {
-                let idx = dm_require_col(cols.view_of(), group[0], "`unique`")?
-                cols[idx].unique = true
-            } else {
-                uniques.push(sc_join_csv(group))
-            }
-        }
-        for idx in move sp.indexes {
-            indexes.push(move idx)
-        }
-        for rel in move sp.relations {
-            rels.push(move rel)
-        }
-        for flt in sp.filters {
-            let idx = dm_require_col(cols.view_of(), flt.column, "`filters`")?
-            for op in flt.ops {
-                dm_push_unique_op(mut cols[idx].query_ops, op)
-            }
-        }
-        for ord_col in sp.order {
-            let idx = dm_require_col(cols.view_of(), ord_col, "`order`")?
-            cols[idx].orderable = true
-        }
+    for col_name in dm_split_sep(tiebreaker_raw, ',') {
+        let _ = dm_require_col(cols.view_of(), col_name, "`tiebreaker`")?
+        tiebreaker.push(col_name.clone())
     }
+    let permissions: Vec<str> = dm_split_sep(permissions_raw, ',')
 
     // Auto-infer created_at / updated_at / version roles on tables unless explicitly set or disabled
     if is_table {
-        let has_explicit_created: bool = spec_set_created_at
-        let has_explicit_updated: bool = spec_set_updated_at
-        let has_explicit_version: bool = spec_set_version
+        let has_explicit_created: bool = false
+        let has_explicit_updated: bool = false
+        let has_explicit_version: bool = false
         for c in cols {
             if c.explicit_created_at { has_explicit_created = true }
             if c.explicit_updated_at { has_explicit_updated = true }

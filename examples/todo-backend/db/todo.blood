@@ -1,23 +1,26 @@
 namespace example_web_server
 
 @derive(std.Json, Eq, Show, appframe.Table)
-@appframe.Model(
-    table: "todos",
-    spec: """
-        primary_key: id
-        order: [id, title, done]
-        filters: {
-            id: [eq, any],
-            title: [eq, neq, like],
-            done: [eq],
-        }
-    """,
-)
+@appframe.Model(table: "todos")
 pub struct Todo {
-    @appframe.Model(auto_increment: .ByDefault)
+    @appframe.Model(
+        primary_key: true,
+        auto_increment: .ByDefault,
+        orderable: true,
+        query_ops: "eq, any",
+    )
     pub id: i64,
+    @appframe.Model(
+        orderable: true,
+        query_ops: "eq, neq, like",
+    )
     pub title: str,
-    @appframe.Model(pg_default: "false", sqlite_default: "0")
+    @appframe.Model(
+        pg_default: "false",
+        sqlite_default: "0",
+        orderable: true,
+        query_ops: "eq",
+    )
     pub done: bool,
 }
 

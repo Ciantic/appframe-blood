@@ -28,22 +28,13 @@ test "typed query builds the wire tree" {
 }
 
 @derive(Eq, Show, std.Json, Table)
-@Model(
-    table: "test_search",
-    spec: """
-        primary_key: id
-        filters: {
-            id: [eq, any, not_any, between, not_between],
-            title: [eq, neq, like],
-            tags: [contains, not_contains, contains_all, not_contains_all, overlaps, not_overlaps],
-        }
-        order: [id]
-    """,
-)
+@Model(table: "test_search")
 pub struct TestSearch {
+    @Model(primary_key: true, orderable: true, query_ops: "eq, any, not_any, between, not_between")
     pub id: i32,
+    @Model(query_ops: "eq, neq, like")
     pub title: Option<str> = .None,
-    @Model(pg_type: "text[]", sqlite_type: "text")
+    @Model(pg_type: "text[]", sqlite_type: "text", query_ops: "contains, not_contains, contains_all, not_contains_all, overlaps, not_overlaps")
     pub tags: Vec<str>,
 }
 
