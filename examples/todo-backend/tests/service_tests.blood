@@ -1,21 +1,18 @@
 namespace example_web_server
 
-priv fn test_store() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db: bsqlite.Database = open_todo_db()?
-    std.sync.Shared.new_mutex(move db)
+priv fn test_store() -> appframe.sqlite.SqliteDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    appframe.sqlite.SqliteDb.from_database(open_todo_db()?)
 }
 
-priv fn close_test_store(move store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>) needs { std.sys.Fs } {
-    std.sync.Shared.release_mutex_with(move store) { move db =>
-        bsqlite.Database.close(move db)
-    }
+priv fn close_test_store(move store: appframe.sqlite.SqliteDb) needs { std.sys.Fs } {
+    appframe.sqlite.SqliteDb.close(move store)
 }
 
 test "root greeting" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
+        let res: http.Response = provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
             http.call(http.Method.Get, "/")
         }
         assert res.status == 200u16
@@ -27,7 +24,7 @@ test "get echo" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        let res: http.Response = provide { TodoServiceLive(store), TodoService.Http.App } {
+        let res: http.Response = provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
             http.call(http.Method.Get, "/echo/hello")
         }
         assert res.status == 200u16
@@ -39,7 +36,7 @@ test "todos crud lifecycle via generated http.App" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        provide { TodoServiceLive(store), TodoService.Http.App } {
+        provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
             let empty_res = http.call(http.Method.Get, "/todos")
             assert empty_res.status == 200u16
             assert std.bytes.to_str(empty_res.body.as_bytes())? == "[]"
@@ -86,7 +83,7 @@ test "todos crud via direct service call (no http)" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        provide { TodoServiceLive(store) } {
+        provide { TodoReadAccess, TodoServiceLive(store) } {
             let c = TodoService.create_todo(CreateTodo { title: "Transport agnostic" })?
             assert c.id == 1i64 && !c.done
             let u = TodoService.update_todo(c.id, UpdateTodo { done: .Some(true) })?
@@ -136,5 +133,46 @@ test "sqlite live schema introspection verifies todo schema and detects drift" {
         assert found_drifts.len() == 2u64
         assert found_drifts[0] is appframe.SchemaDrift.TypeMismatch { column: "title", .. }
         assert found_drifts[1] is appframe.SchemaDrift.MissingColumn { column: "done", .. }
+    }
+}
+
+priv layer NoTodoReads: appframe.QueryAuthorizer {
+    fn scope() -> appframe.QueryScope { .Global }
+    fn allows(_scope: appframe.QueryScope, _permission: str) -> bool { false }
+}
+
+test "all Todo read routes enforce the supplied policy" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { NoTodoReads, TodoServiceLive(store), TodoService.Http.App } {
+            for path in ["/todos", "/todos/1", "/todos/query"] {
+                assert http.call(http.Method.Get, path).status == 403u16
+            }
+            let response = handle_ws_text(r#"{"jsonrpc":"2.0","id":9,"method":"query_todos","params":{"q":"{}"}}"#) ?? ""
+            let doc = std.json.decode<std.json.Value>(response)?
+            assert doc.get_view("result").is_none()
+            assert response.contains("Forbidden")
+        }
+    }
+}
+
+test "list keeps all todos while query applies the default page size" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
+            for i in 1u64..53u64 {
+                let _ = TodoService.create_todo(CreateTodo { title: "Task ${i}" })?
+            }
+            let list = TodoService.list_todos()?
+            assert list.len() == 52u64
+            assert list[51].title == "Task 52"
+            let res = http.call(http.Method.Get, "/todos/query")
+            assert res.status == 200u16
+            let page = std.json.decode<Vec<Todo>>(std.bytes.to_str(res.body.as_bytes())?)?
+            assert page.len() == 50u64
+            assert page[49] == list[49]
+        }
     }
 }

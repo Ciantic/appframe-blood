@@ -15,6 +15,8 @@ pub struct UpdateTodo {
 pub enum TodoError {
     NotFound,
     InvalidTitle,
+    InvalidQuery,
+    Forbidden,
     Db { message: str },
 }
 
@@ -22,7 +24,8 @@ impl http.Status for TodoError {
     fn status(e: Self) -> u16 {
         match e {
             TodoError.NotFound => 404u16,
-            TodoError.InvalidTitle => 400u16,
+            TodoError.Forbidden => 403u16,
+            TodoError.InvalidTitle | TodoError.InvalidQuery => 400u16,
             TodoError.Db { .. } => 500u16,
         }
     }
@@ -47,6 +50,11 @@ pub service TodoService {
     @ws_api.ws_op
     fn list_todos() -> Vec<Todo> fails { TodoError }
 
+    @http.get(path: "/todos/query")
+    @http.query_params(q)
+    @ws_api.ws_op
+    fn query_todos(q: Option<str>) -> Vec<appframe.ProjectedRow> fails { TodoError }
+
     @http.post(path: "/todos", status: 201)
     @ws_api.ws_op
     fn create_todo(body: CreateTodo) -> Todo fails { TodoError }
@@ -64,7 +72,15 @@ pub service TodoService {
     fn delete_todo(id: i64) -> () fails { TodoError }
 }
 
-pub layer TodoServiceLive(store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>): TodoService needs { std.sys.Fs } {
+/// This single-list demo is public. Production applications supply request grants here.
+pub layer TodoReadAccess: appframe.QueryAuthorizer {
+    fn scope() -> appframe.QueryScope { .Global }
+    fn allows(scope: appframe.QueryScope, permission: str) -> bool {
+        scope == .Global && permission == "todos:read"
+    }
+}
+
+pub layer TodoServiceLive(store: appframe.sqlite.SqliteDb): TodoService needs { std.sys.Fs, appframe.QueryAuthorizer } {
     fn root() -> str {
         "hello from example_web_server\n"
     }
@@ -74,32 +90,43 @@ pub layer TodoServiceLive(store: std.sync.Shared<std.sync.Mutex<bsqlite.Database
     }
 
     fn list_todos() -> Vec<Todo> fails { TodoError } {
-        std.sync.Shared.with_mutex(store) { mut db =>
-            db_list_todos(mut db)?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            db_list_todos()?
+        }
+    }
+
+    fn query_todos(q: Option<str>) -> Vec<appframe.ProjectedRow> fails { TodoError } {
+        let graph = appframe.QueryGraph.new().add<Todo.Column>()
+        let query = try { graph.parse_param<Todo.Column>(q)? } catch {
+            _ => fail TodoError.InvalidQuery,
+        }
+        let plan = authorize_todos(graph, query, appframe.QueryLimits {})?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            try { plan.execute()? } catch { e => fail db_error(e) }
         }
     }
 
     fn create_todo(body: CreateTodo) -> Todo fails { TodoError } {
-        std.sync.Shared.with_mutex(store) { mut db =>
-            db_create_todo(mut db, body)?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            db_create_todo(body)?
         }
     }
 
     fn get_todo(id: i64) -> Todo fails { TodoError } {
-        std.sync.Shared.with_mutex(store) { mut db =>
-            db_get_todo(mut db, id)?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            db_get_todo(id)?
         }
     }
 
     fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError } {
-        std.sync.Shared.with_mutex(store) { mut db =>
-            db_update_todo(mut db, id, body)?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            db_update_todo(id, body)?
         }
     }
 
     fn delete_todo(id: i64) -> () fails { TodoError } {
-        std.sync.Shared.with_mutex(store) { mut db =>
-            db_delete_todo(mut db, id)?
+        provide { appframe.sqlite.SqliteSession(store) } {
+            db_delete_todo(id)?
         }
     }
 }

@@ -385,3 +385,18 @@ test "tenant binds precede paging and follow reserved parent keys even without a
         assert (try plan_scoped(graph, query, .Sqlite, QueryLimits {}, .Tenant { id: bad.clone() })).is_err()
     }
 }
+
+test "authorized full-row reads reject partial projections and includes before SQL" {
+    let graph = QueryGraph.new().add<ExecParent.Column>().add<ExecChild.Column>()
+    let db = new_fake_db(.Sqlite, [])
+    defer close_fake_db(move db)
+    provide { RecordingAuthorizer(db, ""), FakeSession(db) } {
+        for json in [r#"{"select":["note"]}"#, r#"{"include":{"children":{"select":["id"]}}}"#] {
+            let query = graph.parse<ExecParent.Column>(json)?
+            let plan = graph.authorize(query, .Sqlite)?
+            let result = try plan.fetch_all<ExecParent>()
+            assert result is .Err(DbError.Query { .. })
+        }
+    }
+    assert std.sync.Shared.with_mutex(db.state) { mut s => s.queries.is_empty() }
+}

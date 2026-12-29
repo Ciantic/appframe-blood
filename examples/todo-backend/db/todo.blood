@@ -5,6 +5,7 @@ namespace example_web_server
     table: "todos",
     spec: """
         primary_key: id
+        order: [id, title, done]
         filters: {
             id: [eq, any],
             title: [eq, neq, like],

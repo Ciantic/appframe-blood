@@ -2,15 +2,10 @@ namespace example_web_server
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, bsqlite.Error } {
     let port: u16 = 8080u16
-    let db: bsqlite.Database = open_todo_db()?
-    let store: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = std.sync.Shared.new_mutex(move db)
-    defer {
-        std.sync.Shared.release_mutex_with(move store) { move db2 =>
-            bsqlite.Database.close(move db2)
-        }
-    }
+    let store = appframe.sqlite.SqliteDb.from_database(open_todo_db()?)
+    defer appframe.sqlite.SqliteDb.close(move store)
     std.sys.Stdio.write_out("listening on http://127.0.0.1:${port} (ws://127.0.0.1:${port}/ws)\n")?
-    provide { TodoServiceLive(store), TodoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { TodoReadAccess, TodoServiceLive(store), TodoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         http.serve_exchange(port)?
     }
 }

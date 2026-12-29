@@ -231,7 +231,15 @@ priv fn wa_build_op_body(
         let pty_arg = wa_clone_ty(mut b, s, p.ty)
         let params_p = std.meta.param(mut b, 1u32)
         let field_lit = wa_str(mut b, p.name)
-        let dec = wa_call(mut b, u_decode_param, [pty_arg], [wa_read(params_p), wa_read(field_lit)])
+        let optional = match s.types[p.ty.id] {
+            std.meta.TyNode.Named { def, args } => {
+                let info = std.meta.def_info(s, def)
+                args.len() == 1 && (info.path == "std.Option" || info.name == "std.Option" || (info.name == "Option" && info.path.is_empty()))
+            },
+            _ => false,
+        }
+        let flag = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value: optional } })
+        let dec = wa_call(mut b, u_decode_param, [pty_arg], [wa_read(params_p), wa_read(field_lit), wa_read(flag)])
         let dec_prop = wa_prop(mut b, dec)
         body_with_params = std.meta.push_expr(mut b, std.meta.ExprNode.Let {
             ty: pty,

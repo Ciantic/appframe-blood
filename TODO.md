@@ -47,7 +47,7 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [x] Check `One` and `OptionalOne` cardinalities, preserve collection order and return empty collections for missing children
 - [x] Check root and nested permissions before executing user queries with `QueryGraph.authorize` and an application-provided `QueryAuthorizer`
 - [x] Bind the authenticated tenant on every scoped SELECT before pagination and test nested includes, hostile filters and explicit global access against two SQLite tenants
-- [ ] Replace handwritten Todo list and lookup SQL, then expose validated queries through HTTP and WebSocket operations
+- [x] Replace handwritten Todo list and lookup SQL with authorized plans and expose [validated Todo queries](examples/todo-backend/README.md) through HTTP and WebSocket operations
 - [ ] Generate SDK query schemas and projection types from the same model and relation declarations
 
 ## Mutations and transactions

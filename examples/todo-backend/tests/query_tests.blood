@@ -1,41 +1,5 @@
 namespace example_web_server
 
-@derive(http.Api)
-pub service QueryTestApi {
-    @http.get(path: "/todos")
-    @http.query_params(q)
-    fn search(q: Option<str>) -> str fails { QueryTestError }
-}
-
-@derive(Copy, Show)
-pub enum QueryTestError { Invalid }
-
-impl http.Status for QueryTestError {
-    fn status(_e: Self) -> u16 { 400u16 }
-}
-
-pub layer QueryTestLive: QueryTestApi {
-    fn search(q: Option<str>) -> str fails { QueryTestError } {
-        let graph = appframe.QueryGraph.new().add<Todo.Column>()
-        try {
-            graph.parse_param<Todo.Column>(q)?.to_json()?
-        } catch {
-            _ => fail QueryTestError.Invalid,
-        }
-    }
-}
-
-test "generated GET route percent decodes q once and rejects invalid filters" {
-    provide { QueryTestLive, QueryTestApi.Http.App } {
-        let response = http.call(http.Method.Get, "/todos?q=%7B%22filters%22%3A%7B%22title__like%22%3A%22a%2Bb%25%22%7D%7D")
-        assert response.status == 200u16
-        assert std.bytes.to_str(response.body.as_bytes())? == r#"{"filters":{"title__like":"a+b%"},"limit":50}"#
-        assert http.call(http.Method.Get, "/todos?q=%7B%22filters%22%3A%7B%22done%22%3A1%7D%7D").status == 400u16
-        assert http.call(http.Method.Get, "/todos?q=%7B%7D&q=%7B%7D").status == 400u16
-        assert http.call(http.Method.Get, "/todos").status == 200u16
-    }
-}
-
 test "rendered SQLite todo query runs with separate positional parameters" {
     provide { std.sys.MemFs } {
         let db = open_todo_db()?
@@ -135,4 +99,13 @@ test "Todo executes through appframe.sqlite SqliteSession without manual binding
             assert rows[0].to_json() == r#"{"title":"reader"}"#
         }
     }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rows.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    0i64
 }

@@ -36,6 +36,18 @@ pub fn AuthorizedQueryPlan.execute_typed<S: FromSelectRow>(
     p.plan.execute_typed<S>()?
 }
 
+/// Decode a complete root model without passing through JSON. Reject projections
+/// and includes that cannot be represented by the requested row type.
+pub fn AuthorizedQueryPlan.fetch_all<M: FromRow>(
+    p: AuthorizedQueryPlan,
+) -> Vec<M> needs { DbSession } fails { DbError } {
+    if !p.plan.includes.is_empty() || p.plan.projection.columns.len() != p.plan.meta.columns.len() {
+        fail map_query_err(query_error("q", "fetch_all requires complete rows without includes"))
+    }
+    let (rows, _) = run_plan_raw(p.plan)?
+    rows.decode_all<M>()?
+}
+
 /// Validate and scope the entire graph before granting access to execution.
 /// No database session is required, even for nested permission checks.
 /// Each table or view defaults to <source>:read and each subquery to

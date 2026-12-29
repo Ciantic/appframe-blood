@@ -4,7 +4,7 @@ test "websocket json-rpc 2.0 lifecycle via @ws_op" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        provide { TodoServiceLive(store) } {
+        provide { TodoReadAccess, TodoServiceLive(store) } {
             // @ws_op derives method names from the service fn names by default
             let root_res = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"root\"}")
             assert root_res == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"hello from example_web_server\\n\"}")
@@ -50,7 +50,7 @@ test "websocket json-rpc 2.0 error codes and frame round-trip" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
-        provide { TodoServiceLive(store) } {
+        provide { TodoReadAccess, TodoServiceLive(store) } {
             let parse_err = std.json.decode<std.json.Value>(handle_ws_text("{bad json") ?? "")?
             let parse_code = (parse_err.get_view("error") ?? fail std.Malformed { at: 0u64 }).get_view("code") ?? fail std.Malformed { at: 0u64 }
             assert std.json.encode<std.json.Value>(parse_code) == "-32700"
