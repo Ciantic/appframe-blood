@@ -1,0 +1,477 @@
+namespace appframe.ws
+
+@derive(std.Json, Eq, Show)
+priv struct EchoPayload {
+    message: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct EchoResult {
+    id: str,
+    message: str,
+    q: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct EventMsg {
+    seq: u64,
+    text: str,
+}
+
+priv fn make_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    let r = appframe.ApiRouter.new()
+
+    r = r.add_http(
+        1u32,
+        .Post,
+        "/items/{id}",
+        appframe.RouteMeta.default().with_operation_id("create_item"),
+    )?
+
+    r = r.add_http(
+        2u32,
+        .Get,
+        "/http-only",
+        appframe.RouteMeta.default().with_operation_id("http_only").without_ws_rpc(),
+    )?
+
+    r = r.add_http(
+        3u32,
+        .Get,
+        "/validate",
+        appframe.RouteMeta.default().with_operation_id("validate_fail"),
+    )?
+
+    r = r.add_http(
+        4u32,
+        .Get,
+        "/boom",
+        appframe.RouteMeta.default().with_operation_id("boom"),
+    )?
+
+    r = r.add_http(
+        5u32,
+        .Get,
+        "/secret",
+        appframe.RouteMeta.default().with_operation_id("secret").with_require_auth(),
+    )?
+
+    let push_meta = appframe.RouteMeta {
+        operation_id: .Some("push_events"),
+        stream: .Some(appframe.StreamSpec {
+            kind: .ServerPush,
+            event_schema: .Unknown,
+        }),
+    }
+    r = r.add_stream(10u32, "/streams/push", move push_meta)?
+
+    let bidi_meta = appframe.RouteMeta {
+        operation_id: .Some("chat"),
+        require_auth: true,
+        stream: .Some(appframe.StreamSpec {
+            kind: .Bidirectional,
+            event_schema: .Unknown,
+            client_message_schema: .Some(.Unknown),
+        }),
+    }
+    r = r.add_stream(11u32, "/streams/chat", move bidi_meta)?
+
+    r
+}
+
+priv layer MockDispatch: appframe.ApiDispatch {
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == 1u32 {
+            let id = req.param("id") ?? "missing"
+            let payload = req.json<EchoPayload>()?
+            let q = req.query_param("mode") ?? ""
+            return appframe.ApiResponse.ok_json(EchoResult { id, message: payload.message, q })
+        }
+        if route_id == 3u32 {
+            let errs = appframe.ValidationErrors.new()
+            errs.push(appframe.ValidationError {
+                field: .Some("email"),
+                code: "invalid",
+                message: "bad email",
+            })
+            fail appframe.ApiError.validation(move errs)
+        }
+        if route_id == 4u32 {
+            fail appframe.ApiError.internal("super-secret-db-password")
+        }
+        if route_id == 5u32 {
+            return appframe.ApiResponse.ok_json(EchoPayload { message: "granted" })
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
+
+priv layer MockStreamDispatch: appframe.ApiStreamDispatch {
+    fn handle_stream(
+        route_id: u32,
+        req: appframe.ApiRequest,
+        incoming: Vec<std.json.Value>,
+    ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
+        if route_id == 10u32 {
+            let topic = req.param("topic") ?? "all"
+            return [
+                appframe.StreamEvent.json(EventMsg { seq: 1u64, text: "first:${topic}" }),
+                appframe.StreamEvent.json(EventMsg { seq: 2u64, text: "second:${topic}" }),
+            ]
+        }
+        if route_id == 11u32 {
+            if incoming.is_empty() {
+                let room = req.param("room") ?? "lobby"
+                return [appframe.StreamEvent.json(EventMsg { seq: 0u64, text: "joined:${room}" })]
+            }
+            let out: Vec<appframe.StreamEvent> = []
+            let i: u64 = 1u64
+            for msg in incoming {
+                let txt = match msg.get_view("text") {
+                    .Some(.Str { value }) => value.clone(),
+                    _ => msg.encode(),
+                }
+                out.push(appframe.StreamEvent.json(EventMsg { seq: i, text: "echo:${txt}" }))
+                i = i + 1u64
+            }
+            return out
+        }
+        fail appframe.ApiError.NotFound
+    }
+}
+
+priv layer MockAuth: appframe.ApiAuthenticator {
+    fn authenticate(req: appframe.ApiRequest, _meta: appframe.RouteMeta) fails { appframe.ApiError } {
+        match req.header("authorization") {
+            .Some(v) => {
+                if v == "Bearer ok-token" {
+                    return ()
+                }
+                fail appframe.ApiError.Unauthorized
+            },
+            .None => fail appframe.ApiError.Unauthorized,
+        }
+    }
+}
+
+test "parse_client_frame parses every ClientFrame variant and rejects malformed input" {
+    // Request
+    match parse_client_frame("{\"kind\":\"request\",\"id\":\"r1\",\"operationId\":\"create_item\",\"params\":{\"id\":\"42\"},\"query\":\"mode=fast\",\"body\":{\"message\":\"hi\"}}") {
+        .Ok(.Request { id, operation_id, params, query, body }) => {
+            assert id == "r1"
+            assert operation_id == "create_item"
+            assert params.lookup("id") == .Some("42")
+            assert query == "mode=fast"
+            assert body is .Some(_)
+        },
+        other => std.test.fail_msg("expected Request, got: ${std.text.show(other)}"),
+    }
+
+    // Subscribe with optional defaults omitted
+    match parse_client_frame("{\"kind\":\"subscribe\",\"id\":\"s1\",\"operationId\":\"push_events\"}") {
+        .Ok(.Subscribe { id, operation_id, params, query, body }) => {
+            assert id == "s1"
+            assert operation_id == "push_events"
+            assert params.len() == 0u64
+            assert query == ""
+            assert body is .None
+        },
+        other => std.test.fail_msg("expected Subscribe, got: ${std.text.show(other)}"),
+    }
+
+    // Unsubscribe
+    match parse_client_frame("{\"kind\":\"unsubscribe\",\"id\":\"s1\"}") {
+        .Ok(.Unsubscribe { id }) => assert id == "s1",
+        other => std.test.fail_msg("expected Unsubscribe, got: ${std.text.show(other)}"),
+    }
+
+    // StreamMessage
+    match parse_client_frame("{\"kind\":\"stream_message\",\"id\":\"s2\",\"body\":{\"text\":\"hello\"}}") {
+        .Ok(.StreamMessage { id, body }) => {
+            assert id == "s2"
+            assert body.get_view("text") is .Some(_)
+        },
+        other => std.test.fail_msg("expected StreamMessage, got: ${std.text.show(other)}"),
+    }
+
+    // Ping with and without id
+    match parse_client_frame("{\"kind\":\"ping\",\"id\":\"p1\"}") {
+        .Ok(.Ping { id }) => assert id == .Some("p1"),
+        other => std.test.fail_msg("expected Ping(Some), got: ${std.text.show(other)}"),
+    }
+    match parse_client_frame("{\"kind\":\"ping\"}") {
+        .Ok(.Ping { id }) => assert id == .None,
+        other => std.test.fail_msg("expected Ping(None), got: ${std.text.show(other)}"),
+    }
+
+    // Malformed JSON / missing fields / unknown kind
+    match parse_client_frame("{not json") {
+        .Err(.Error { status, body }) => {
+            assert status == 400u16
+            assert body.encode().contains("Bad Request")
+        },
+        other => std.test.fail_msg("expected 400 Error, got: ${std.text.show(other)}"),
+    }
+    match parse_client_frame("{\"kind\":\"unknown\"}") {
+        .Err(.Error { status, body: _ }) => assert status == 400u16,
+        other => std.test.fail_msg("expected 400 Error for unknown kind, got: ${std.text.show(other)}"),
+    }
+    match parse_client_frame("{\"kind\":\"request\",\"id\":\"r1\"}") {
+        .Err(.Error { status, body: _ }) => assert status == 400u16,
+        other => std.test.fail_msg("expected 400 Error for missing operationId, got: ${std.text.show(other)}"),
+    }
+    match parse_client_frame("{\"kind\":\"stream_message\",\"id\":\"s1\"}") {
+        .Err(.Error { status, body: _ }) => assert status == 400u16,
+        other => std.test.fail_msg("expected 400 Error for missing body, got: ${std.text.show(other)}"),
+    }
+}
+
+test "encode_server_frame encodes every ServerFrame variant and omits None fields" {
+    let val = std.json.Value.parse("{\"ok\":true}")?
+    let r_some = encode_server_frame(.Response { id: "1", status: 200u16, body: .Some(val) })
+    assert r_some == "{\"kind\":\"response\",\"id\":\"1\",\"status\":200,\"body\":{\"ok\":true}}"
+
+    let r_none = encode_server_frame(.Response { id: "2", status: 204u16, body: .None })
+    assert r_none == "{\"kind\":\"response\",\"id\":\"2\",\"status\":204}"
+
+    assert encode_server_frame(.Subscribed { id: "s1" }) == "{\"kind\":\"subscribed\",\"id\":\"s1\"}"
+
+    let ev_val = std.json.Value.parse("{\"seq\":1}")?
+    assert encode_server_frame(.Event { id: "s1", data: ev_val }) == "{\"kind\":\"event\",\"id\":\"s1\",\"data\":{\"seq\":1}}"
+
+    assert encode_server_frame(.StreamEnd { id: "s1" }) == "{\"kind\":\"stream_end\",\"id\":\"s1\"}"
+
+    let se_none = encode_server_frame(.StreamError { id: "s1", status: 404u16, body: .None })
+    assert se_none == "{\"kind\":\"stream_error\",\"id\":\"s1\",\"status\":404}"
+
+    let err_val = std.json.Value.parse("{\"title\":\"Not Found\",\"status\":404}")?
+    let se_some = encode_server_frame(.StreamError { id: "s1", status: 404u16, body: .Some(err_val) })
+    assert se_some == "{\"kind\":\"stream_error\",\"id\":\"s1\",\"status\":404,\"body\":{\"title\":\"Not Found\",\"status\":404}}"
+
+    assert encode_server_frame(.Pong { id: .Some("p1") }) == "{\"kind\":\"pong\",\"id\":\"p1\"}"
+    assert encode_server_frame(.Pong { id: .None }) == "{\"kind\":\"pong\"}"
+
+    let e_val = std.json.Value.parse("{\"title\":\"Bad Request\",\"status\":400}")?
+    assert encode_server_frame(.Error { status: 400u16, body: e_val }) == "{\"kind\":\"error\",\"status\":400,\"body\":{\"title\":\"Bad Request\",\"status\":400}}"
+}
+
+test "RPC dispatch handles 200, 404, 403 ws_rpc=false, streams_only, 422, and 500 without leaking" {
+    let router = make_test_router()?
+    let state = WsSessionState.new()
+    provide { MockDispatch, MockStreamDispatch } {
+        // 200 JSON RPC
+        let ok_frames = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r1\",\"operationId\":\"create_item\",\"params\":{\"id\":\"7\"},\"query\":\"mode=sync\",\"body\":{\"message\":\"hello\"}}",
+        )
+        assert ok_frames.len() == 1u64
+        assert ok_frames[0] == "{\"kind\":\"response\",\"id\":\"r1\",\"status\":200,\"body\":{\"id\":\"7\",\"message\":\"hello\",\"q\":\"sync\"}}"
+
+        // 404 unknown operation
+        let nf_frames = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r2\",\"operationId\":\"no_such\"}",
+        )
+        assert nf_frames.len() == 1u64
+        assert nf_frames[0].contains("\"status\":404")
+
+        // 403 when ws_rpc == false
+        let dis_frames = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r3\",\"operationId\":\"http_only\"}",
+        )
+        assert dis_frames.len() == 1u64
+        assert dis_frames[0].contains("\"status\":403")
+
+        // 403 when WsConfig.streams_only()
+        let so_frames = handle_ws_text(
+            router,
+            WsConfig.streams_only(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r4\",\"operationId\":\"create_item\",\"params\":{\"id\":\"1\"},\"body\":{\"message\":\"x\"}}",
+        )
+        assert so_frames.len() == 1u64
+        assert so_frames[0].contains("\"status\":403")
+
+        // 422 validation error
+        let val_frames = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r5\",\"operationId\":\"validate_fail\"}",
+        )
+        assert val_frames.len() == 1u64
+        assert val_frames[0].contains("\"status\":422")
+        assert val_frames[0].contains("email")
+
+        // 500 internal error never leaks message
+        let int_frames = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r6\",\"operationId\":\"boom\"}",
+        )
+        assert int_frames.len() == 1u64
+        assert int_frames[0].contains("\"status\":500")
+        assert !int_frames[0].contains("super-secret-db-password")
+
+        // 400 when invoking request on a stream route
+        let st_req = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"request\",\"id\":\"r7\",\"operationId\":\"push_events\"}",
+        )
+        assert st_req.len() == 1u64
+        assert st_req[0].contains("\"status\":400")
+
+        // Ping -> Pong with and without id
+        let p1 = handle_ws_text(router, WsConfig.default(), mut state, "{\"kind\":\"ping\",\"id\":\"p9\"}")
+        assert p1.len() == 1u64 && p1[0] == "{\"kind\":\"pong\",\"id\":\"p9\"}"
+        let p2 = handle_ws_text(router, WsConfig.default(), mut state, "{\"kind\":\"ping\"}")
+        assert p2.len() == 1u64 && p2[0] == "{\"kind\":\"pong\"}"
+    }
+}
+
+test "Subscribe handles ServerPush and Bidirectional lifecycle plus duplicate 409" {
+    let router = make_test_router()?
+    let state = WsSessionState.new()
+    provide { MockDispatch, MockStreamDispatch } {
+        // ServerPush: Subscribed -> Events -> StreamEnd
+        let push = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"subscribe\",\"id\":\"sub1\",\"operationId\":\"push_events\",\"params\":{\"topic\":\"news\"}}",
+        )
+        assert push.len() == 4u64
+        assert push[0] == "{\"kind\":\"subscribed\",\"id\":\"sub1\"}"
+        assert push[1] == "{\"kind\":\"event\",\"id\":\"sub1\",\"data\":{\"seq\":1,\"text\":\"first:news\"}}"
+        assert push[2] == "{\"kind\":\"event\",\"id\":\"sub1\",\"data\":{\"seq\":2,\"text\":\"second:news\"}}"
+        assert push[3] == "{\"kind\":\"stream_end\",\"id\":\"sub1\"}"
+        assert !state.subscriptions.contains("sub1")
+
+        // Bidirectional: Subscribed -> initial Event (stays open)
+        let bidi = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"subscribe\",\"id\":\"chat1\",\"operationId\":\"chat\",\"params\":{\"room\":\"dev\"}}",
+        )
+        assert bidi.len() == 2u64
+        assert bidi[0] == "{\"kind\":\"subscribed\",\"id\":\"chat1\"}"
+        assert bidi[1] == "{\"kind\":\"event\",\"id\":\"chat1\",\"data\":{\"seq\":0,\"text\":\"joined:dev\"}}"
+        assert state.subscriptions.contains("chat1")
+
+        // Duplicate subscription id -> 409 StreamError
+        let dup = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"subscribe\",\"id\":\"chat1\",\"operationId\":\"chat\"}",
+        )
+        assert dup.len() == 1u64
+        assert dup[0].contains("\"kind\":\"stream_error\"")
+        assert dup[0].contains("\"status\":409")
+
+        // StreamMessage on active subscription -> Event
+        let msg = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"stream_message\",\"id\":\"chat1\",\"body\":{\"text\":\"yo\"}}",
+        )
+        assert msg.len() == 1u64
+        assert msg[0] == "{\"kind\":\"event\",\"id\":\"chat1\",\"data\":{\"seq\":1,\"text\":\"echo:yo\"}}"
+
+        // Unsubscribe -> StreamEnd and clears state
+        let unsub = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"unsubscribe\",\"id\":\"chat1\"}",
+        )
+        assert unsub.len() == 1u64
+        assert unsub[0] == "{\"kind\":\"stream_end\",\"id\":\"chat1\"}"
+        assert !state.subscriptions.contains("chat1")
+
+        // Unsubscribe again -> empty
+        let unsub2 = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"unsubscribe\",\"id\":\"chat1\"}",
+        )
+        assert unsub2.len() == 0u64
+
+        // StreamMessage on closed subscription -> 404 StreamError
+        let closed_msg = handle_ws_text(
+            router,
+            WsConfig.default(),
+            mut state,
+            "{\"kind\":\"stream_message\",\"id\":\"chat1\",\"body\":{\"text\":\"late\"}}",
+        )
+        assert closed_msg.len() == 1u64
+        assert closed_msg[0].contains("\"kind\":\"stream_error\"")
+        assert closed_msg[0].contains("\"status\":404")
+    }
+}
+
+test "handle_client_frame_with_auth enforces require_auth using connection headers" {
+    let router = make_test_router()?
+    let unauth_state = WsSessionState.new()
+    let auth_state = WsSessionState.new([
+        appframe.ApiHeader { name: "Authorization", value: "Bearer ok-token" },
+    ])
+    provide { MockDispatch, MockStreamDispatch, MockAuth } {
+        // Unauthorized RPC request
+        let r_unauth = handle_ws_text_with_auth(
+            router,
+            WsConfig.default(),
+            mut unauth_state,
+            "{\"kind\":\"request\",\"id\":\"a1\",\"operationId\":\"secret\"}",
+        )
+        assert r_unauth.len() == 1u64
+        assert r_unauth[0].contains("\"status\":401")
+
+        // Authorized RPC request
+        let r_ok = handle_ws_text_with_auth(
+            router,
+            WsConfig.default(),
+            mut auth_state,
+            "{\"kind\":\"request\",\"id\":\"a2\",\"operationId\":\"secret\"}",
+        )
+        assert r_ok.len() == 1u64
+        assert r_ok[0] == "{\"kind\":\"response\",\"id\":\"a2\",\"status\":200,\"body\":{\"message\":\"granted\"}}"
+
+        // Unauthorized stream subscribe
+        let s_unauth = handle_ws_text_with_auth(
+            router,
+            WsConfig.default(),
+            mut unauth_state,
+            "{\"kind\":\"subscribe\",\"id\":\"sa1\",\"operationId\":\"chat\"}",
+        )
+        assert s_unauth.len() == 1u64
+        assert s_unauth[0].contains("\"kind\":\"stream_error\"")
+        assert s_unauth[0].contains("\"status\":401")
+        assert !unauth_state.subscriptions.contains("sa1")
+
+        // Authorized stream subscribe
+        let s_ok = handle_ws_text_with_auth(
+            router,
+            WsConfig.default(),
+            mut auth_state,
+            "{\"kind\":\"subscribe\",\"id\":\"sa2\",\"operationId\":\"chat\",\"params\":{\"room\":\"ops\"}}",
+        )
+        assert s_ok.len() == 2u64
+        assert s_ok[0] == "{\"kind\":\"subscribed\",\"id\":\"sa2\"}"
+        assert s_ok[1] == "{\"kind\":\"event\",\"id\":\"sa2\",\"data\":{\"seq\":0,\"text\":\"joined:ops\"}}"
+        assert auth_state.subscriptions.contains("sa2")
+    }
+}

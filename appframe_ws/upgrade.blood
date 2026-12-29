@@ -1,0 +1,148 @@
+namespace appframe.ws
+
+priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let (nd, flow) = http.Duplex.write(move d, data[off..data.len()])
+        d = move nd
+        match flow {
+            http.DuplexFlow.Moved { n } => {
+                if n == 0u64 { return (move d, false) }
+                off = off + n
+            },
+            http.DuplexFlow.Blocked => (),
+            http.DuplexFlow.Ended => return (move d, false),
+            http.DuplexFlow.Failed { error: _ } => return (move d, false),
+        }
+    }
+    (move d, true)
+}
+
+/// Runs the multiplexed WebSocket frame loop over an upgraded `http.DetachedConn`.
+pub fn run_ws_connection(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    move headers: Vec<appframe.ApiHeader>,
+    move detached: http.DetachedConn,
+) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
+    let state = WsSessionState.new(move headers)
+    let d: http.Duplex = http.Duplex.from_detached(move detached)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buffered = d.buffered_view()
+    if buffered.len() > 0u64 {
+        rx.push_bytes(buffered)
+    }
+    let open: bool = true
+    let need_read: bool = rx.is_empty()
+    while open {
+        if need_read {
+            let (nd, flow) = http.Duplex.read(move d, mut rx, 4096u64)
+            d = move nd
+            match flow {
+                http.DuplexFlow.Moved { n } => {
+                    if n == 0u64 {
+                        open = false
+                    }
+                },
+                http.DuplexFlow.Blocked => (),
+                http.DuplexFlow.Ended => { open = false },
+                http.DuplexFlow.Failed { error: _ } => { open = false },
+            }
+        }
+        need_read = true
+        while open {
+            match http.ws_decode_frame(rx.view_of(), config.max_payload) {
+                http.WsDecoded.Incomplete => break,
+                http.WsDecoded.TooLarge { len: _, max: _ } => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Malformed => {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8], .None)
+                    let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                    d = move nd2
+                    open = false
+                },
+                http.WsDecoded.Frame { frame, consumed } => {
+                    let rem = rx.len() - consumed
+                    let next_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+                    if rem > 0u64 {
+                        next_rx.push_bytes(rx.view_of()[consumed..rx.len()])
+                    }
+                    rx = move next_rx
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8], .None)
+                        let (nd2, _) = duplex_write_all(move d, reply.view_of())
+                        d = move nd2
+                        open = false
+                    } else if frame.opcode == http.WS_OPCODE_PING {
+                        let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        let (nd2, ok) = duplex_write_all(move d, pong.view_of())
+                        d = move nd2
+                        if !ok { open = false }
+                    } else if frame.opcode == http.WS_OPCODE_TEXT {
+                        let text: str = try {
+                            std.bytes.to_str(frame.payload.view_of())?
+                        } catch {
+                            _ => {
+                                let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xefu8], .None)
+                                let (nd2, _) = duplex_write_all(move d, close_frame.view_of())
+                                d = move nd2
+                                open = false
+                                continue
+                            },
+                        }
+                        let replies = handle_ws_text(router, config, mut state, text)
+                        for resp_json in replies {
+                            let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(resp_json).view_of(), .None)
+                            let (nd2, ok) = duplex_write_all(move d, out.view_of())
+                            d = move nd2
+                            if !ok {
+                                open = false
+                                break
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+    http.Duplex.close(move d)
+}
+
+/// Combined `http.Exchange` adapter serving `appframe.ApiRouter` HTTP routes via `appframe.http`
+/// and upgrading `ws_path` to the multiplexed WebSocket RPC + stream loop.
+pub layer ApiHttpWsExchange(
+    router: appframe.ApiRouter,
+    ws_path: str,
+    ws_route_id: u32,
+    config: WsConfig,
+): http.Exchange needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        appframe.http.register_api_routes(router, mut b)?
+        b.add(http.Method.Get, ws_path, ws_route_id, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ws_route_id {
+            return appframe.http.websocket_upgrade_outcome(req, ws_route_id)
+        }
+        let body_bytes: [u8] = match body {
+            .Empty => b"",
+            .Buffered => req.body_bytes(),
+            .Spooled { .. } => {
+                return http.Outcome.Reply(
+                    appframe.http.error_to_http_response(appframe.ApiError.bad_request("spooled request bodies are not supported")),
+                )
+            },
+        }
+        http.Outcome.Reply(appframe.http.handle_http_request(router, req, body_bytes))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        run_ws_connection(router, config, [], move detached)
+        .None
+    }
+}

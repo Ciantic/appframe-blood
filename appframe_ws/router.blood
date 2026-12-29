@@ -1,0 +1,349 @@
+namespace appframe.ws
+
+/// Configuration for WebSocket RPC and stream routing.
+@derive(Eq, Show)
+pub struct WsConfig {
+    pub allow_rpc: bool = true,
+    pub max_payload: u64 = 1_048_576u64,
+}
+
+pub fn WsConfig.default() -> WsConfig {
+    WsConfig {}
+}
+
+/// Creates a config that disables RPC requests and allows only stream subscriptions.
+pub fn WsConfig.streams_only() -> WsConfig {
+    WsConfig { allow_rpc: false, max_payload: 1_048_576u64 }
+}
+
+/// Per-connection session state tracking active stream subscriptions and HTTP upgrade headers.
+pub struct WsSessionState {
+    pub subscriptions: Map<str, u32>,
+    pub requests: Map<str, appframe.ApiRequest>,
+    pub headers: Vec<appframe.ApiHeader>,
+}
+
+pub fn WsSessionState.new(move headers: Vec<appframe.ApiHeader> = []) -> WsSessionState {
+    WsSessionState {
+        subscriptions: Map.new(),
+        requests: Map.new(),
+        headers,
+    }
+}
+
+priv fn has_content_type(headers: [appframe.ApiHeader]) -> bool {
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("content-type") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_api_request(
+    method: appframe.ApiMethod,
+    path: str,
+    move params: Map<str, str>,
+    query: str,
+    base_headers: [appframe.ApiHeader],
+    body: Option<std.json.Value>,
+) -> appframe.ApiRequest {
+    let headers: Vec<appframe.ApiHeader> = Vec.with_capacity(base_headers.len() + 1u64)
+    for h in base_headers {
+        headers.push(appframe.ApiHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let body_bytes: Vec<u8> = match body {
+        .Some(v) => {
+            if !has_content_type(headers.view_of()) {
+                headers.push(appframe.ApiHeader { name: "content-type", value: "application/json" })
+            }
+            std.bytes.of_str(v.encode())
+        },
+        .None => [],
+    }
+    appframe.ApiRequest {
+        method,
+        path: path.clone(),
+        params,
+        query: query.clone(),
+        headers,
+        body: body_bytes,
+    }
+}
+
+priv fn stream_event_to_json(ev: appframe.StreamEvent) -> std.json.Value {
+    if ev.data.is_empty() {
+        return .Null
+    }
+    match try std.json.Value.parse_bytes(ev.data.view_of()) {
+        .Ok(v) => move v,
+        .Err(_) => .Str { value: std.text.from_utf8_lossy(ev.data.view_of()) },
+    }
+}
+
+priv fn is_bidirectional_stream(meta: appframe.RouteMeta) -> bool {
+    match meta.stream {
+        .Some(s) => s.kind == .Bidirectional,
+        .None => false,
+    }
+}
+
+priv fn clone_api_request(r: appframe.ApiRequest) -> appframe.ApiRequest {
+    let params: Map<str, str> = Map.new()
+    for k in r.params.keys_view() {
+        if r.params.lookup(k) is .Some(v) {
+            params.insert(k.clone(), move v)
+        }
+    }
+    let headers: Vec<appframe.ApiHeader> = Vec.with_capacity(r.headers.len())
+    for h in r.headers {
+        headers.push(appframe.ApiHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let body: Vec<u8> = Vec.with_capacity(r.body.len())
+    if r.body.len() > 0u64 {
+        body.push_bytes(r.body.view_of())
+    }
+    appframe.ApiRequest {
+        method: r.method,
+        path: r.path.clone(),
+        params,
+        query: r.query.clone(),
+        headers,
+        body,
+    }
+}
+
+priv fn emit_subscribe_frames(
+    mut state: WsSessionState,
+    move id: str,
+    route_id: u32,
+    is_bidi: bool,
+    move stored_req: appframe.ApiRequest,
+    move events: Vec<appframe.StreamEvent>,
+) -> Vec<ServerFrame> {
+    let out: Vec<ServerFrame> = Vec.with_capacity(events.len() + 2u64)
+    out.push(.Subscribed { id: id.clone() })
+    for ev in move events {
+        out.push(.Event { id: id.clone(), data: stream_event_to_json(ev) })
+    }
+    if is_bidi {
+        state.subscriptions.insert(id.clone(), route_id)
+        state.requests.insert(move id, move stored_req)
+    } else {
+        out.push(.StreamEnd { id })
+    }
+    out
+}
+
+priv fn handle_stream_message(
+    mut state: WsSessionState,
+    id: str,
+    move body: std.json.Value,
+) -> Vec<ServerFrame> needs { appframe.ApiStreamDispatch } {
+    let .Some(route_id) = state.subscriptions.lookup(id) else {
+        return [api_error_to_ws_frame(.Some(id.clone()), true, .NotFound)]
+    }
+    let stored_req: appframe.ApiRequest = match state.requests.get_view(id) {
+        .Some(r) => clone_api_request(r),
+        .None => appframe.ApiRequest.new(.Get, ""),
+    }
+    let incoming: Vec<std.json.Value> = [body]
+    match try appframe.ApiStreamDispatch.handle_stream(route_id, stored_req, incoming) {
+        .Ok(events) => {
+            let out: Vec<ServerFrame> = Vec.with_capacity(events.len())
+            for ev in move events {
+                out.push(.Event { id: id.clone(), data: stream_event_to_json(ev) })
+            }
+            out
+        },
+        .Err(err) => [api_error_to_ws_frame(.Some(id.clone()), true, err)],
+    }
+}
+
+priv fn handle_unsubscribe(mut state: WsSessionState, move id: str) -> Vec<ServerFrame> {
+    match state.subscriptions.remove(id) {
+        .Some(_) => {
+            let _ = state.requests.remove(id)
+            [.StreamEnd { id }]
+        },
+        .None => [],
+    }
+}
+
+/// Dispatches a decoded `ClientFrame` against `router` without running `ApiAuthenticator`.
+pub fn handle_client_frame(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    mut state: WsSessionState,
+    move frame: ClientFrame,
+) -> Vec<ServerFrame> needs { appframe.ApiDispatch, appframe.ApiStreamDispatch } {
+    match move frame {
+        .Ping { id } => [.Pong { id }],
+        .Request { id, operation_id, params, query, body } => {
+            if !config.allow_rpc {
+                return [api_error_to_ws_frame(.Some(id), false, .Forbidden)]
+            }
+            let .Some(entry) = router.find_operation(operation_id) else {
+                return [api_error_to_ws_frame(.Some(id), false, .NotFound)]
+            }
+            let method = match entry.kind {
+                .Http { method } => method,
+                .Stream => return [api_error_to_ws_frame(
+                    .Some(id),
+                    false,
+                    appframe.ApiError.bad_request("operation '${operation_id}' is a stream route; use subscribe"),
+                )],
+            }
+            if !entry.meta.ws_rpc {
+                return [api_error_to_ws_frame(.Some(id), false, .Forbidden)]
+            }
+            let req = build_api_request(method, entry.path, move params, query, state.headers.view_of(), body)
+            match try appframe.ApiDispatch.handle(entry.id, req) {
+                .Ok(res) => [.Response { id, status: res.status, body: response_body_to_json(res) }],
+                .Err(err) => [api_error_to_ws_frame(.Some(id), false, err)],
+            }
+        },
+        .Subscribe { id, operation_id, params, query, body } => {
+            if state.subscriptions.contains(id) {
+                return [api_error_to_ws_frame(
+                    .Some(id.clone()),
+                    true,
+                    appframe.ApiError.conflict("subscription '${id}' already active"),
+                )]
+            }
+            let .Some(entry) = router.find_operation(operation_id) else {
+                return [api_error_to_ws_frame(.Some(id), true, .NotFound)]
+            }
+            if !(entry.kind is .Stream) {
+                return [api_error_to_ws_frame(
+                    .Some(id),
+                    true,
+                    appframe.ApiError.bad_request("operation '${operation_id}' is not a stream route; use request"),
+                )]
+            }
+            let is_bidi = is_bidirectional_stream(entry.meta)
+            let req = build_api_request(.Get, entry.path, move params, query, state.headers.view_of(), body)
+            let stored_req = clone_api_request(req)
+            match try appframe.ApiStreamDispatch.handle_stream(entry.id, req, []) {
+                .Ok(events) => emit_subscribe_frames(mut state, move id, entry.id, is_bidi, move stored_req, move events),
+                .Err(err) => [api_error_to_ws_frame(.Some(id.clone()), true, err)],
+            }
+        },
+        .StreamMessage { id, body } => handle_stream_message(mut state, id, move body),
+        .Unsubscribe { id } => handle_unsubscribe(mut state, move id),
+    }
+}
+
+/// Dispatches a decoded `ClientFrame` against `router`, running `ApiAuthenticator.authenticate`
+/// for routes where `meta.require_auth` is true.
+pub fn handle_client_frame_with_auth(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    mut state: WsSessionState,
+    move frame: ClientFrame,
+) -> Vec<ServerFrame> needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, appframe.ApiAuthenticator } {
+    match move frame {
+        .Ping { id } => [.Pong { id }],
+        .Request { id, operation_id, params, query, body } => {
+            if !config.allow_rpc {
+                return [api_error_to_ws_frame(.Some(id), false, .Forbidden)]
+            }
+            let .Some(entry) = router.find_operation(operation_id) else {
+                return [api_error_to_ws_frame(.Some(id), false, .NotFound)]
+            }
+            let method = match entry.kind {
+                .Http { method } => method,
+                .Stream => return [api_error_to_ws_frame(
+                    .Some(id),
+                    false,
+                    appframe.ApiError.bad_request("operation '${operation_id}' is a stream route; use subscribe"),
+                )],
+            }
+            if !entry.meta.ws_rpc {
+                return [api_error_to_ws_frame(.Some(id), false, .Forbidden)]
+            }
+            let req = build_api_request(method, entry.path, move params, query, state.headers.view_of(), body)
+            let result = try {
+                if entry.meta.require_auth {
+                    appframe.ApiAuthenticator.authenticate(req, entry.meta)?
+                }
+                appframe.ApiDispatch.handle(entry.id, req)?
+            }
+            match result {
+                .Ok(res) => [.Response { id, status: res.status, body: response_body_to_json(res) }],
+                .Err(err) => [api_error_to_ws_frame(.Some(id), false, err)],
+            }
+        },
+        .Subscribe { id, operation_id, params, query, body } => {
+            if state.subscriptions.contains(id) {
+                return [api_error_to_ws_frame(
+                    .Some(id.clone()),
+                    true,
+                    appframe.ApiError.conflict("subscription '${id}' already active"),
+                )]
+            }
+            let .Some(entry) = router.find_operation(operation_id) else {
+                return [api_error_to_ws_frame(.Some(id), true, .NotFound)]
+            }
+            if !(entry.kind is .Stream) {
+                return [api_error_to_ws_frame(
+                    .Some(id),
+                    true,
+                    appframe.ApiError.bad_request("operation '${operation_id}' is not a stream route; use request"),
+                )]
+            }
+            let is_bidi = is_bidirectional_stream(entry.meta)
+            let req = build_api_request(.Get, entry.path, move params, query, state.headers.view_of(), body)
+            let stored_req = clone_api_request(req)
+            let result = try {
+                if entry.meta.require_auth {
+                    appframe.ApiAuthenticator.authenticate(req, entry.meta)?
+                }
+                appframe.ApiStreamDispatch.handle_stream(entry.id, req, [])?
+            }
+            match result {
+                .Ok(events) => emit_subscribe_frames(mut state, move id, entry.id, is_bidi, move stored_req, move events),
+                .Err(err) => [api_error_to_ws_frame(.Some(id.clone()), true, err)],
+            }
+        },
+        .StreamMessage { id, body } => handle_stream_message(mut state, id, move body),
+        .Unsubscribe { id } => handle_unsubscribe(mut state, move id),
+    }
+}
+
+priv fn encode_frames(move frames: Vec<ServerFrame>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(frames.len())
+    for f in move frames {
+        out.push(encode_server_frame(f))
+    }
+    out
+}
+
+/// Parses a raw JSON WebSocket text frame, dispatches it, and returns encoded JSON response frames.
+pub fn handle_ws_text(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    mut state: WsSessionState,
+    raw: str,
+) -> Vec<str> needs { appframe.ApiDispatch, appframe.ApiStreamDispatch } {
+    let frame = match parse_client_frame(raw) {
+        .Ok(f) => move f,
+        .Err(err_frame) => return [encode_server_frame(err_frame)],
+    }
+    encode_frames(handle_client_frame(router, config, mut state, move frame))
+}
+
+/// Parses a raw JSON WebSocket text frame, authenticates when required, dispatches it,
+/// and returns encoded JSON response frames.
+pub fn handle_ws_text_with_auth(
+    router: appframe.ApiRouter,
+    config: WsConfig,
+    mut state: WsSessionState,
+    raw: str,
+) -> Vec<str> needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, appframe.ApiAuthenticator } {
+    let frame = match parse_client_frame(raw) {
+        .Ok(f) => move f,
+        .Err(err_frame) => return [encode_server_frame(err_frame)],
+    }
+    encode_frames(handle_client_frame_with_auth(router, config, mut state, move frame))
+}

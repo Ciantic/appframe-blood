@@ -1,0 +1,418 @@
+namespace appframe
+
+/// One variant of a typed error payload for SDK/OpenAPI metadata.
+@derive(Eq, Show)
+pub struct ErrorVariant {
+    pub code: str,
+    pub status: u16,
+}
+
+/// Typed error schema and variants attached to a route's metadata.
+@derive(Eq, Show)
+pub struct ErrorSpec {
+    pub schema: SchemaExpr,
+    pub variants: Vec<ErrorVariant>,
+}
+
+/// Kind of route registered on an `ApiRouter`.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    Http { method: ApiMethod },
+    Stream,
+}
+
+/// Route-level metadata inspected or updated by routers, auth, and codegen.
+@derive(Eq, Show)
+pub struct RouteMeta {
+    pub operation_id: Option<str> = .None,
+    pub batchable: bool = true,
+    pub transactional: bool = false,
+    pub database_slots: Vec<str> = [],
+    pub ws_rpc: bool = true,
+    pub permissions: Vec<str> = [],
+    pub scoped_permissions: Vec<str> = [],
+    pub require_auth: bool = false,
+    pub query_route: Option<QueryRouteSpec> = .None,
+    pub query_schema: Option<SchemaExpr> = .None,
+    pub body_schema: Option<SchemaExpr> = .None,
+    pub output_schema: Option<SchemaExpr> = .None,
+    pub stream: Option<StreamSpec> = .None,
+    pub extra_schemas: Vec<SchemaExpr> = [],
+    pub errors: Vec<ErrorSpec> = [],
+}
+
+pub fn RouteMeta.default() -> RouteMeta {
+    RouteMeta {}
+}
+
+pub fn RouteMeta.add_permission(move m: RouteMeta, perm: str) -> RouteMeta {
+    let permissions = move m.permissions
+    if !permissions.contains(perm) {
+        permissions.push(perm.clone())
+    }
+    RouteMeta {
+        operation_id: move m.operation_id,
+        batchable: m.batchable,
+        transactional: m.transactional,
+        database_slots: move m.database_slots,
+        ws_rpc: m.ws_rpc,
+        permissions,
+        scoped_permissions: move m.scoped_permissions,
+        require_auth: m.require_auth,
+        query_route: move m.query_route,
+        query_schema: move m.query_schema,
+        body_schema: move m.body_schema,
+        output_schema: move m.output_schema,
+        stream: move m.stream,
+        extra_schemas: move m.extra_schemas,
+        errors: move m.errors,
+    }
+}
+
+pub fn RouteMeta.add_scoped_permission(move m: RouteMeta, perm: str) -> RouteMeta {
+    let scoped_permissions = move m.scoped_permissions
+    if !scoped_permissions.contains(perm) {
+        scoped_permissions.push(perm.clone())
+    }
+    RouteMeta {
+        operation_id: move m.operation_id,
+        batchable: m.batchable,
+        transactional: m.transactional,
+        database_slots: move m.database_slots,
+        ws_rpc: m.ws_rpc,
+        permissions: move m.permissions,
+        scoped_permissions,
+        require_auth: m.require_auth,
+        query_route: move m.query_route,
+        query_schema: move m.query_schema,
+        body_schema: move m.body_schema,
+        output_schema: move m.output_schema,
+        stream: move m.stream,
+        extra_schemas: move m.extra_schemas,
+        errors: move m.errors,
+    }
+}
+
+pub fn RouteMeta.with_operation_id(move m: RouteMeta, operation_id: str) -> RouteMeta {
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        batchable: m.batchable,
+        transactional: m.transactional,
+        database_slots: move m.database_slots,
+        ws_rpc: m.ws_rpc,
+        permissions: move m.permissions,
+        scoped_permissions: move m.scoped_permissions,
+        require_auth: m.require_auth,
+        query_route: move m.query_route,
+        query_schema: move m.query_schema,
+        body_schema: move m.body_schema,
+        output_schema: move m.output_schema,
+        stream: move m.stream,
+        extra_schemas: move m.extra_schemas,
+        errors: move m.errors,
+    }
+}
+
+pub fn RouteMeta.with_require_auth(move m: RouteMeta) -> RouteMeta {
+    RouteMeta {
+        operation_id: move m.operation_id,
+        batchable: m.batchable,
+        transactional: m.transactional,
+        database_slots: move m.database_slots,
+        ws_rpc: m.ws_rpc,
+        permissions: move m.permissions,
+        scoped_permissions: move m.scoped_permissions,
+        require_auth: true,
+        query_route: move m.query_route,
+        query_schema: move m.query_schema,
+        body_schema: move m.body_schema,
+        output_schema: move m.output_schema,
+        stream: move m.stream,
+        extra_schemas: move m.extra_schemas,
+        errors: move m.errors,
+    }
+}
+
+pub fn RouteMeta.without_ws_rpc(move m: RouteMeta) -> RouteMeta {
+    RouteMeta {
+        operation_id: move m.operation_id,
+        batchable: m.batchable,
+        transactional: m.transactional,
+        database_slots: move m.database_slots,
+        ws_rpc: false,
+        permissions: move m.permissions,
+        scoped_permissions: move m.scoped_permissions,
+        require_auth: m.require_auth,
+        query_route: move m.query_route,
+        query_schema: move m.query_schema,
+        body_schema: move m.body_schema,
+        output_schema: move m.output_schema,
+        stream: move m.stream,
+        extra_schemas: move m.extra_schemas,
+        errors: move m.errors,
+    }
+}
+
+/// Registered route entry stored in an `ApiRouter`.
+@derive(Eq, Show)
+pub struct RouteEntry {
+    pub id: u32,
+    pub kind: RouteKind,
+    pub path: str,
+    pub meta: RouteMeta,
+}
+
+/// Result of matching a request path and method against an `ApiRouter`.
+pub struct MatchedRoute {
+    pub id: u32,
+    pub params: Map<str, str>,
+    pub meta: RouteMeta,
+}
+
+priv fn strip_query(path: str) -> str {
+    match try path.find("?") {
+        .Ok(idx) => path[0..idx].clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let clean = strip_query(path)
+    let out: Vec<str> = []
+    for seg in clean.split("/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+priv fn normalize_path(path: str) -> str {
+    let segs = path_segments(path)
+    if segs.is_empty() {
+        return "/"
+    }
+    "/${std.text.join(segs, "/")}"
+}
+
+priv fn join_paths(prefix: str, path: str) -> str {
+    let p_segs = path_segments(prefix)
+    let c_segs = path_segments(path)
+    for seg in move c_segs {
+        p_segs.push(move seg)
+    }
+    if p_segs.is_empty() {
+        return "/"
+    }
+    "/${std.text.join(p_segs, "/")}"
+}
+
+priv fn param_name(pattern_seg: str) -> Option<str> {
+    if pattern_seg.len() > 2u64 && pattern_seg.starts_with("{") && pattern_seg.ends_with("}") {
+        return .Some(pattern_seg[1..(pattern_seg.len() - 1u64)].clone())
+    }
+    if pattern_seg.len() > 1u64 && pattern_seg.starts_with(":") {
+        return .Some(pattern_seg[1..pattern_seg.len()].clone())
+    }
+    .None
+}
+
+priv fn match_segments(
+    pat_segs: [str],
+    req_segs: [str],
+) -> Option<(Vec<bool>, Map<str, str>)> {
+    if pat_segs.len() != req_segs.len() {
+        return .None
+    }
+    let is_static: Vec<bool> = []
+    let params: Map<str, str> = Map.new()
+    let i: u64 = 0u64
+    while i < pat_segs.len() {
+        match param_name(pat_segs[i]) {
+            .Some(name) => {
+                is_static.push(false)
+                params.insert(move name, req_segs[i].clone())
+            },
+            .None => {
+                if pat_segs[i] != req_segs[i] {
+                    return .None
+                }
+                is_static.push(true)
+            },
+        }
+        i = i + 1u64
+    }
+    .Some((is_static, params))
+}
+
+priv fn count_static(flags: [bool]) -> u64 {
+    let n: u64 = 0u64
+    for f in flags {
+        if f { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn is_better_match(candidate: [bool], best: [bool]) -> bool {
+    let cand_static = count_static(candidate)
+    let best_static = count_static(best)
+    if cand_static != best_static {
+        return cand_static > best_static
+    }
+    let i: u64 = 0u64
+    while i < candidate.len() && i < best.len() {
+        if candidate[i] != best[i] {
+            return candidate[i]
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Transport-agnostic route table supporting static and parameterized HTTP/stream routes.
+pub struct ApiRouter {
+    pub routes: Vec<RouteEntry>,
+}
+
+pub fn ApiRouter.new() -> ApiRouter {
+    ApiRouter { routes: [] }
+}
+
+priv fn check_unique_route(
+    routes: [RouteEntry],
+    id: u32,
+    kind: RouteKind,
+    norm_path: str,
+    meta: RouteMeta,
+) fails { ApiError } {
+    for entry in routes {
+        if entry.id == id {
+            fail ApiError.conflict("duplicate route id ${id}")
+        }
+        if meta.operation_id is .Some(op_id) {
+            if entry.meta.operation_id is .Some(existing_op) {
+                if existing_op == op_id {
+                    fail ApiError.conflict("duplicate operation_id \"${op_id}\"")
+                }
+            }
+        }
+        if entry.kind == kind && entry.path == norm_path {
+            match kind {
+                .Http { method } => fail ApiError.conflict("duplicate route ${method.as_str()} ${norm_path}"),
+                .Stream => fail ApiError.conflict("duplicate stream route ${norm_path}"),
+            }
+        }
+    }
+}
+
+pub fn ApiRouter.add_http(
+    move r: ApiRouter,
+    id: u32,
+    method: ApiMethod,
+    path: str,
+    move meta: RouteMeta,
+) -> ApiRouter fails { ApiError } {
+    let norm = normalize_path(path)
+    let kind = RouteKind.Http { method }
+    check_unique_route(r.routes.view_of(), id, kind, norm, meta)?
+    let routes = move r.routes
+    routes.push(RouteEntry { id, kind, path: norm, meta })
+    ApiRouter { routes }
+}
+
+pub fn ApiRouter.add_stream(
+    move r: ApiRouter,
+    id: u32,
+    path: str,
+    move meta: RouteMeta,
+) -> ApiRouter fails { ApiError } {
+    let norm = normalize_path(path)
+    let stream_meta = meta.without_ws_rpc()
+    check_unique_route(r.routes.view_of(), id, .Stream, norm, stream_meta)?
+    let routes = move r.routes
+    routes.push(RouteEntry { id, kind: .Stream, path: norm, meta: stream_meta })
+    ApiRouter { routes }
+}
+
+pub fn ApiRouter.nest(
+    move r: ApiRouter,
+    prefix: str,
+    move child: ApiRouter,
+) -> ApiRouter fails { ApiError } {
+    let acc = r
+    for entry in move child.routes {
+        let joined = join_paths(prefix, entry.path)
+        acc = match entry.kind {
+            .Http { method } => ApiRouter.add_http(move acc, entry.id, method, joined, move entry.meta)?,
+            .Stream => ApiRouter.add_stream(move acc, entry.id, joined, move entry.meta)?,
+        }
+    }
+    acc
+}
+
+pub fn ApiRouter.with_require_auth(move r: ApiRouter) -> ApiRouter {
+    let out: Vec<RouteEntry> = []
+    for entry in move r.routes {
+        out.push(RouteEntry {
+            id: entry.id,
+            kind: entry.kind,
+            path: move entry.path,
+            meta: entry.meta.with_require_auth(),
+        })
+    }
+    ApiRouter { routes: out }
+}
+
+/// Matches an HTTP method and path (ignoring trailing `?query`), preferring static matches over params.
+pub fn ApiRouter.match_http(r: ApiRouter, method: ApiMethod, path: str) -> Option<MatchedRoute> {
+    let req_segs = path_segments(path)
+    let best_flags: Option<Vec<bool>> = .None
+    let best_match: Option<MatchedRoute> = .None
+    for entry in r.routes {
+        if entry.kind is .Http { method: entry_method } {
+            if entry_method != method {
+                continue
+            }
+            let pat_segs = path_segments(entry.path)
+            if match_segments(pat_segs.view_of(), req_segs.view_of()) is .Some((flags, params)) {
+                let take = match best_flags {
+                    .None => true,
+                    .Some(prev) => is_better_match(flags.view_of(), prev.view_of()),
+                }
+                if take {
+                    best_flags = .Some(flags)
+                    best_match = .Some(MatchedRoute {
+                        id: entry.id,
+                        params,
+                        meta: entry.meta.clone(),
+                    })
+                }
+            }
+        }
+    }
+    best_match
+}
+
+pub fn ApiRouter.find_by_id(r: ApiRouter, id: u32) -> Option<view RouteEntry> from { r } {
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        if r.routes[i].id == id {
+            return .Some(r.routes[i])
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn ApiRouter.find_operation(r: ApiRouter, operation_id: str) -> Option<view RouteEntry> from { r } {
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        if r.routes[i].meta.operation_id is .Some(op_id) {
+            if op_id == operation_id {
+                return .Some(r.routes[i])
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}

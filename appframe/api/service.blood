@@ -1,0 +1,67 @@
+namespace appframe
+
+/// Effectful dispatch handler for matched HTTP routes.
+pub service ApiDispatch {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError }
+}
+
+/// Effectful authenticator invoked for routes with `meta.require_auth == true`.
+pub service ApiAuthenticator {
+    fn authenticate(req: ApiRequest, meta: RouteMeta) fails { ApiError }
+}
+
+/// Effectful dispatch handler for stream routes.
+pub service ApiStreamDispatch {
+    fn handle_stream(
+        route_id: u32,
+        req: ApiRequest,
+        incoming: Vec<std.json.Value>,
+    ) -> Vec<StreamEvent> fails { ApiError }
+}
+
+/// Matches `req` against `router`, populates `req.params`, and dispatches via `ApiDispatch`.
+pub fn dispatch_http(router: ApiRouter, move req: ApiRequest) -> ApiResponse needs { ApiDispatch } {
+    let .Some(matched) = router.match_http(req.method, req.path) else {
+        return ApiResponse.problem(.NotFound)
+    }
+    let routed = ApiRequest {
+        method: req.method,
+        path: move req.path,
+        params: move matched.params,
+        query: move req.query,
+        headers: move req.headers,
+        body: move req.body,
+    }
+    try {
+        ApiDispatch.handle(matched.id, routed)?
+    } catch {
+        err => ApiResponse.problem(err),
+    }
+}
+
+/// Matches `req` against `router`, runs `ApiAuthenticator` when `require_auth` is set,
+/// and dispatches via `ApiDispatch`.
+pub fn dispatch_http_with_auth(
+    router: ApiRouter,
+    move req: ApiRequest,
+) -> ApiResponse needs { ApiDispatch, ApiAuthenticator } {
+    let .Some(matched) = router.match_http(req.method, req.path) else {
+        return ApiResponse.problem(.NotFound)
+    }
+    let routed = ApiRequest {
+        method: req.method,
+        path: move req.path,
+        params: move matched.params,
+        query: move req.query,
+        headers: move req.headers,
+        body: move req.body,
+    }
+    try {
+        if matched.meta.require_auth {
+            ApiAuthenticator.authenticate(routed, matched.meta)?
+        }
+        ApiDispatch.handle(matched.id, routed)?
+    } catch {
+        err => ApiResponse.problem(err),
+    }
+}

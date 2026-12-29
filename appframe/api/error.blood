@@ -1,0 +1,118 @@
+namespace appframe
+
+/// Transport-agnostic API error returned by handlers, extractors, and authenticators.
+@derive(Eq, Show)
+pub enum ApiError {
+    BadRequest { detail: str },
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict { detail: str },
+    Unprocessable { detail: str },
+    Validation { errors: ValidationErrors },
+    Internal { message: str },
+}
+
+pub fn ApiError.bad_request(detail: str) -> ApiError {
+    .BadRequest { detail: detail.clone() }
+}
+
+pub fn ApiError.conflict(detail: str) -> ApiError {
+    .Conflict { detail: detail.clone() }
+}
+
+pub fn ApiError.unprocessable(detail: str) -> ApiError {
+    .Unprocessable { detail: detail.clone() }
+}
+
+pub fn ApiError.validation(move errors: ValidationErrors) -> ApiError {
+    .Validation { errors }
+}
+
+pub fn ApiError.internal(message: str) -> ApiError {
+    .Internal { message: message.clone() }
+}
+
+/// HTTP status code corresponding to this error variant.
+pub fn ApiError.status_code(err: ApiError) -> u16 {
+    match err {
+        .BadRequest { .. } => 400u16,
+        .Unauthorized => 401u16,
+        .Forbidden => 403u16,
+        .NotFound => 404u16,
+        .Conflict { .. } => 409u16,
+        .Unprocessable { .. } => 422u16,
+        .Validation { .. } => 422u16,
+        .Internal { .. } => 500u16,
+    }
+}
+
+/// Human-readable RFC 9457 title for this error variant.
+pub fn ApiError.title(err: ApiError) -> str {
+    match err {
+        .BadRequest { .. } => "Bad Request",
+        .Unauthorized => "Unauthorized",
+        .Forbidden => "Forbidden",
+        .NotFound => "Not Found",
+        .Conflict { .. } => "Conflict",
+        .Unprocessable { .. } => "Unprocessable Entity",
+        .Validation { .. } => "Unprocessable Entity",
+        .Internal { .. } => "Internal Server Error",
+    }
+}
+
+priv fn format_validation_errors(errors: ValidationErrors) -> str {
+    if errors.is_empty() {
+        return "validation failed"
+    }
+    let parts: Vec<str> = []
+    for e in errors.errors {
+        match e.field {
+            .Some(f) => parts.push("${f}: ${e.message}"),
+            .None => parts.push(e.message.clone()),
+        }
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Optional public detail text; returns `.None` for `Unauthorized`, `Forbidden`, `NotFound`, and `Internal`.
+pub fn ApiError.detail_text(err: ApiError) -> Option<str> {
+    match err {
+        .BadRequest { detail } => .Some(detail.clone()),
+        .Conflict { detail } => .Some(detail.clone()),
+        .Unprocessable { detail } => .Some(detail.clone()),
+        .Validation { errors } => .Some(format_validation_errors(errors)),
+        .Unauthorized => .None,
+        .Forbidden => .None,
+        .NotFound => .None,
+        .Internal { .. } => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct ProblemDetails {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub title: str,
+    pub status: u16,
+    @std.Json(omit_empty)
+    pub detail: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub errors: Option<Vec<ValidationError>> = .None,
+}
+
+/// Renders an RFC 9457 `application/problem+json` object. Never leaks `Internal.message`.
+pub fn ApiError.problem_json(err: ApiError) -> str {
+    let validation_list: Option<Vec<ValidationError>> = match err {
+        .Validation { errors } => .Some(errors.errors.clone()),
+        _ => .None,
+    }
+    let problem = ProblemDetails {
+        kind: "about:blank",
+        title: err.title(),
+        status: err.status_code(),
+        detail: err.detail_text(),
+        errors: validation_list,
+    }
+    std.json.encode(problem)
+}

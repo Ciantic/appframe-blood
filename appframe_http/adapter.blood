@@ -1,0 +1,276 @@
+namespace appframe.http
+
+/// Converts an `appframe.ApiMethod` into Blood's `http.Method`.
+pub fn to_http_method(m: appframe.ApiMethod) -> http.Method {
+    match m {
+        .Get => .Get,
+        .Post => .Post,
+        .Put => .Put,
+        .Patch => .Patch,
+        .Delete => .Delete,
+        .Head => .Head,
+        .Options => .Options,
+    }
+}
+
+/// Converts a Blood `http.Method` into `appframe.ApiMethod`, returning `.None`
+/// for methods unsupported by `appframe` (`CONNECT`, `TRACE`, `QUERY`).
+pub fn from_http_method(m: http.Method) -> Option<appframe.ApiMethod> {
+    match m {
+        .Get => .Some(.Get),
+        .Post => .Some(.Post),
+        .Put => .Some(.Put),
+        .Patch => .Some(.Patch),
+        .Delete => .Some(.Delete),
+        .Head => .Some(.Head),
+        .Options => .Some(.Options),
+        .Connect => .None,
+        .Trace => .None,
+        .Query => .None,
+    }
+}
+
+priv fn trim_ows_slice(raw: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && http.is_ows(raw[lo]) {
+        lo = lo + 1u64
+    }
+    while hi > lo && http.is_ows(raw[hi - 1u64]) {
+        hi = hi - 1u64
+    }
+    raw[lo..hi]
+}
+
+priv fn extract_headers(req: http.Request) -> Vec<appframe.ApiHeader> {
+    let rx: [u8] = req.rx.view_of()
+    let headers: Vec<appframe.ApiHeader> = []
+    let has_host: bool = false
+    let start: u64 = req.head.headers.off.to_u64()
+    let hlen: u64 = req.head.headers.len.to_u64()
+    if start <= rx.len() && hlen <= rx.len() - start {
+        let end: u64 = start + hlen
+        let pos: u64 = start
+        while pos < end {
+            let line_end: u64 = pos
+            while line_end < end && rx[line_end] != 13u8 && rx[line_end] != 10u8 {
+                line_end = line_end + 1u64
+            }
+            if line_end > pos {
+                let colon: u64 = pos
+                while colon < line_end && rx[colon] != 58u8 {
+                    colon = colon + 1u64
+                }
+                if colon < line_end {
+                    let name = std.text.from_utf8_lossy(rx[pos..colon])
+                    let val_raw = trim_ows_slice(rx[(colon + 1u64)..line_end])
+                    let value = std.text.from_utf8_lossy(val_raw)
+                    if name.eq_ignore_ascii_case("host") {
+                        has_host = true
+                    }
+                    headers.push(appframe.ApiHeader { name, value })
+                }
+            }
+            pos = line_end
+            if pos < end && rx[pos] == 13u8 {
+                pos = pos + 1u64
+            }
+            if pos < end && rx[pos] == 10u8 {
+                pos = pos + 1u64
+            }
+        }
+    }
+    if !has_host && req.head.authority.len != 0u32 {
+        let a_off: u64 = req.head.authority.off.to_u64()
+        let a_len: u64 = req.head.authority.len.to_u64()
+        if a_off <= rx.len() && a_len <= rx.len() - a_off {
+            headers.push(appframe.ApiHeader {
+                name: "host",
+                value: std.text.from_utf8_lossy(rx[a_off..(a_off + a_len)]),
+            })
+        }
+    }
+    headers
+}
+
+/// Converts a Blood `http.Request` and completed body bytes into an `appframe.ApiRequest`.
+/// Fails with `ApiError.BadRequest` when the HTTP method is unsupported by `appframe`.
+pub fn to_api_request(req: http.Request, body: [u8]) -> appframe.ApiRequest fails { appframe.ApiError } {
+    let .Some(method) = from_http_method(req.method()) else {
+        fail appframe.ApiError.bad_request("unsupported HTTP method: ${http.method_name(req.method())}")
+    }
+    let path = std.text.from_utf8_lossy(req.path())
+    let query = std.text.from_utf8_lossy(req.query())
+    let headers = extract_headers(req)
+    let body_vec: Vec<u8> = Vec.with_capacity(body.len())
+    if body.len() > 0u64 {
+        body_vec.push_bytes(body)
+    }
+    appframe.ApiRequest {
+        method,
+        path,
+        params: Map.new(),
+        query,
+        headers,
+        body: body_vec,
+    }
+}
+
+/// Converts an `appframe.ApiResponse` into a Blood `http.Response`, preserving status,
+/// headers (including `Content-Type` and multi-value headers), and raw body bytes.
+pub fn to_http_response(move res: appframe.ApiResponse) -> http.Response {
+    let out: http.Response = if res.body.is_empty() {
+        http.Response.empty(res.status)
+    } else {
+        http.Response.bytes(res.status, move res.body)
+    }
+    for h in res.headers {
+        out = http.Response.with_added_header(move out, h.name, h.value)
+    }
+    out
+}
+
+/// Renders an `appframe.ApiError` as an RFC 9457 `application/problem+json` `http.Response`.
+pub fn error_to_http_response(err: appframe.ApiError) -> http.Response {
+    to_http_response(appframe.ApiResponse.problem(err))
+}
+
+priv fn strip_query(path: str) -> str {
+    match try path.find("?") {
+        .Ok(idx) => path[0..idx].clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+/// Normalizes an `appframe` route pattern (`:param` or `{param}`) into Blood `http.RouterBuilder`
+/// `{param}` syntax.
+priv fn normalize_route_pattern(path: str) -> str {
+    let clean = strip_query(path)
+    let segs: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        if seg.len() > 1u64 && seg.starts_with(":") {
+            segs.push("{${seg[1..seg.len()]}}")
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    if segs.is_empty() {
+        return "/"
+    }
+    "/${std.text.join(segs, "/")}"
+}
+
+/// Registers every `RouteKind.Http` route from `router` into `b` using `route.id` and
+/// normalizing `:param` segments into `{param}` syntax.
+pub fn register_api_routes(router: appframe.ApiRouter, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for entry in router.routes {
+        if entry.kind is .Http { method } {
+            let pattern = normalize_route_pattern(entry.path)
+            b.add(to_http_method(method), pattern, entry.id)?
+        }
+    }
+}
+
+/// Adapts a Blood `http.Request` + body bytes through `appframe.dispatch_http`.
+pub fn handle_http_request(
+    router: appframe.ApiRouter,
+    req: http.Request,
+    body: [u8],
+) -> http.Response needs { appframe.ApiDispatch } {
+    let api_req = match try to_api_request(req, body) {
+        .Ok(r) => move r,
+        .Err(err) => return error_to_http_response(err),
+    }
+    to_http_response(appframe.dispatch_http(router, move api_req))
+}
+
+/// Adapts a Blood `http.Request` + body bytes through `appframe.dispatch_http_with_auth`.
+pub fn handle_http_request_with_auth(
+    router: appframe.ApiRouter,
+    req: http.Request,
+    body: [u8],
+) -> http.Response needs { appframe.ApiDispatch, appframe.ApiAuthenticator } {
+    let api_req = match try to_api_request(req, body) {
+        .Ok(r) => move r,
+        .Err(err) => return error_to_http_response(err),
+    }
+    to_http_response(appframe.dispatch_http_with_auth(router, move api_req))
+}
+
+/// Validates `Sec-WebSocket-Key` on `req` and returns either a `101 Switching Protocols`
+/// `http.Outcome.Upgrade` or an RFC 9457 `400 Bad Request` reply.
+pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outcome {
+    let key: str = match req.header("Sec-WebSocket-Key") {
+        .Some(k) => k,
+        .None => return http.Outcome.Reply(
+            error_to_http_response(appframe.ApiError.bad_request("missing Sec-WebSocket-Key")),
+        ),
+    }
+    let accept: str = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return http.Outcome.Reply(
+            error_to_http_response(appframe.ApiError.bad_request("invalid Sec-WebSocket-Key")),
+        )
+    }
+    let h: http.ResponseHead = http.ResponseHead.new(101u16)
+    let _ = try h.headers.set("Upgrade", "websocket")
+    let _ = try h.headers.set("Connection", "Upgrade")
+    let _ = try h.headers.set("Sec-WebSocket-Accept", accept)
+    http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(route_id.to_u64()) }
+}
+
+/// `http.Exchange` adapter backed by `appframe.ApiRouter` and `appframe.ApiDispatch`.
+/// Declines protocol upgrades via `.Some(move detached)` so the reactor closes them cleanly
+/// without requiring `std.sys.Net` on this layer.
+pub layer ApiHttpExchange(router: appframe.ApiRouter): http.Exchange needs { appframe.ApiDispatch } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_api_routes(router, mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let body_bytes: [u8] = match body {
+            .Empty => b"",
+            .Buffered => req.body_bytes(),
+            .Spooled { .. } => {
+                return http.Outcome.Reply(
+                    error_to_http_response(appframe.ApiError.bad_request("spooled request bodies are not supported")),
+                )
+            },
+        }
+        http.Outcome.Reply(handle_http_request(router, req, body_bytes))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        .Some(move detached)
+    }
+}
+
+/// Authenticated `http.Exchange` adapter backed by `appframe.ApiRouter`, `appframe.ApiDispatch`,
+/// and `appframe.ApiAuthenticator`.
+/// Declines protocol upgrades via `.Some(move detached)` so the reactor closes them cleanly
+/// without requiring `std.sys.Net` on this layer.
+pub layer AuthApiHttpExchange(router: appframe.ApiRouter): http.Exchange needs { appframe.ApiDispatch, appframe.ApiAuthenticator } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_api_routes(router, mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let body_bytes: [u8] = match body {
+            .Empty => b"",
+            .Buffered => req.body_bytes(),
+            .Spooled { .. } => {
+                return http.Outcome.Reply(
+                    error_to_http_response(appframe.ApiError.bad_request("spooled request bodies are not supported")),
+                )
+            },
+        }
+        http.Outcome.Reply(handle_http_request_with_auth(router, req, body_bytes))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        .Some(move detached)
+    }
+}

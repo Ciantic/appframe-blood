@@ -54,13 +54,13 @@ Finish the remaining `db` parity items from [TODO.md](TODO.md).
 
 ---
 
-## Phase 3: Transport-Agnostic API, HTTP & WebSocket Layers
+## Phase 3: Transport-Agnostic API, HTTP & WebSocket Layers *(Done)*
 
 Separate routing, middleware, authentication, and error envelopes from transport specifics.
 
-- [ ] **`appframe/api/`**: Transport-agnostic `Router`, `Route`, `RouteMeta`, `Middleware`, `Authenticator` (leveraging Blood `service`/`layer` effects instead of Rust’s `state` HList), `ApiError` / `ApiResult`, `Validated<T>`, and `StreamSpec` / `EventStream`
-- [ ] **`appframe_http`**: Adapter compiling `api.Router` onto Blood’s `http` package, RFC 9457 Problem Details `error_to_response`, and WebSocket upgrade handoff
-- [ ] **`appframe_ws`**: Unified WebSocket adapter supporting multiplexed JSON-RPC 2.0 + pure event streams (`StreamHandler`), auth hooks, and `WsConfig` (superseding standalone `ws_api`)
+- [x] **`appframe/api/`**: Transport-agnostic `ApiRouter`, `RouteEntry`, `RouteMeta`, `ApiRequest`/`ApiResponse`, `ApiError` (RFC 9457 `problem_json`), `StreamEvent`/`StreamSpec`, and `ApiDispatch`/`ApiAuthenticator`/`ApiStreamDispatch` services (`caps: []`, zero `db/` coupling)
+- [x] **`appframe_http`**: Adapter compiling `ApiRouter` onto Blood’s `http` package (`register_api_routes`, `ApiHttpExchange`, `AuthApiHttpExchange`), RFC 9457 `error_to_http_response`, and `websocket_upgrade_outcome`
+- [x] **`appframe_ws`**: Unified WebSocket adapter supporting multiplexed JSON RPC + `ServerPush`/`Bidirectional` streams (`ClientFrame`/`ServerFrame`, `WsConfig`, `WsSessionState`, `run_ws_connection`, `ApiHttpWsExchange`, auth hooks)
 
 ---
 

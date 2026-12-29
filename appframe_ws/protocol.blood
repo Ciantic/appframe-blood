@@ -1,0 +1,323 @@
+namespace appframe.ws
+
+/// Incoming multiplexed WebSocket frame sent by a client.
+/// Wire format matches Rust `appframe::ws::ClientFrame` (`kind` tag, snake_case, `operationId`).
+@derive(Eq, Show)
+pub enum ClientFrame {
+    Request {
+        id: str,
+        operation_id: str,
+        params: Map<str, str>,
+        query: str,
+        body: Option<std.json.Value>,
+    },
+    Subscribe {
+        id: str,
+        operation_id: str,
+        params: Map<str, str>,
+        query: str,
+        body: Option<std.json.Value>,
+    },
+    Unsubscribe {
+        id: str,
+    },
+    StreamMessage {
+        id: str,
+        body: std.json.Value,
+    },
+    Ping {
+        id: Option<str>,
+    },
+}
+
+/// Outgoing multiplexed WebSocket frame sent by the server.
+/// Wire format matches Rust `appframe::ws::ServerFrame` (`kind` tag, snake_case, optional `None` fields omitted).
+@derive(Eq, Show)
+pub enum ServerFrame {
+    Response {
+        id: str,
+        status: u16,
+        body: Option<std.json.Value>,
+    },
+    Subscribed {
+        id: str,
+    },
+    Event {
+        id: str,
+        data: std.json.Value,
+    },
+    StreamEnd {
+        id: str,
+    },
+    StreamError {
+        id: str,
+        status: u16,
+        body: Option<std.json.Value>,
+    },
+    Pong {
+        id: Option<str>,
+    },
+    Error {
+        status: u16,
+        body: std.json.Value,
+    },
+}
+
+@derive(std.Json)
+priv struct WsProblemBody {
+    pub title: str,
+    pub status: u16,
+    @std.Json(omit_empty)
+    pub detail: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub errors: Option<Vec<appframe.ValidationError>> = .None,
+}
+
+/// Maps an `appframe.ApiError` to `(status, json_body)` matching Rust `api_error_parts`.
+/// Never leaks `ApiError.Internal.message`.
+pub fn api_error_to_ws_parts(err: appframe.ApiError) -> (u16, std.json.Value) {
+    let status = err.status_code()
+    let validation_list: Option<Vec<appframe.ValidationError>> = match err {
+        .Validation { errors } => .Some(errors.errors.clone()),
+        _ => .None,
+    }
+    let problem = WsProblemBody {
+        title: err.title(),
+        status,
+        detail: err.detail_text(),
+        errors: validation_list,
+    }
+    let encoded = std.json.encode(problem)
+    let value: std.json.Value = match try std.json.Value.parse(encoded) {
+        .Ok(v) => move v,
+        .Err(_) => .Null,
+    }
+    (status, value)
+}
+
+/// Converts an `appframe.ApiError` into the appropriate `ServerFrame` (`StreamError`, `Response`, or `Error`).
+pub fn api_error_to_ws_frame(id: Option<str>, is_stream: bool, err: appframe.ApiError) -> ServerFrame {
+    let (status, body) = api_error_to_ws_parts(err)
+    match id {
+        .Some(req_id) => {
+            if is_stream {
+                .StreamError { id: req_id.clone(), status, body: .Some(body) }
+            } else {
+                .Response { id: req_id.clone(), status, body: .Some(body) }
+            }
+        },
+        .None => .Error { status, body },
+    }
+}
+
+priv fn bad_frame(detail: str) -> ServerFrame {
+    api_error_to_ws_frame(.None, false, appframe.ApiError.bad_request(detail))
+}
+
+/// Decodes a response body into an optional JSON value matching Rust `response_body_json`.
+/// Returns `.None` for empty bodies, parsed JSON for valid JSON, or a JSON string fallback.
+pub fn response_body_to_json(res: appframe.ApiResponse) -> Option<std.json.Value> {
+    if res.body.is_empty() {
+        return .None
+    }
+    match try std.json.Value.parse_bytes(res.body.view_of()) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .Some(.Str { value: std.text.from_utf8_lossy(res.body.view_of()) }),
+    }
+}
+
+priv fn clone_json_value(v: view std.json.Value) -> std.json.Value {
+    match try std.json.Value.parse(v.encode()) {
+        .Ok(cloned) => move cloned,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn required_str_field(doc: std.json.Value, key: str) -> Result<str, ServerFrame> {
+    let .Some(v) = doc.get_view(key) else {
+        return .Err(bad_frame("missing required field '${key}'"))
+    }
+    match v {
+        .Str { value } => .Ok(value.clone()),
+        _ => .Err(bad_frame("field '${key}' must be a string")),
+    }
+}
+
+priv fn optional_str_field(doc: std.json.Value, key: str) -> Result<Option<str>, ServerFrame> {
+    let .Some(v) = doc.get_view(key) else {
+        return .Ok(.None)
+    }
+    match v {
+        .Null => .Ok(.None),
+        .Str { value } => .Ok(.Some(value.clone())),
+        _ => .Err(bad_frame("field '${key}' must be a string")),
+    }
+}
+
+priv fn optional_query_field(doc: std.json.Value) -> Result<str, ServerFrame> {
+    let .Some(v) = doc.get_view("query") else {
+        return .Ok("")
+    }
+    match v {
+        .Str { value } => .Ok(value.clone()),
+        _ => .Err(bad_frame("field 'query' must be a string")),
+    }
+}
+
+priv fn optional_params_field(doc: std.json.Value) -> Result<Map<str, str>, ServerFrame> {
+    let out: Map<str, str> = Map.new()
+    let .Some(v) = doc.get_view("params") else {
+        return .Ok(out)
+    }
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                match values[i] {
+                    .Str { value } => {
+                        out.insert(keys[i].clone(), value.clone())
+                    },
+                    _ => return .Err(bad_frame("field 'params.${keys[i]}' must be a string")),
+                }
+                i = i + 1u64
+            }
+            .Ok(out)
+        },
+        _ => .Err(bad_frame("field 'params' must be an object")),
+    }
+}
+
+priv fn optional_body_field(doc: std.json.Value) -> Option<std.json.Value> {
+    let .Some(v) = doc.get_view("body") else {
+        return .None
+    }
+    match v {
+        .Null => .None,
+        other => .Some(clone_json_value(other)),
+    }
+}
+
+/// Parses a Rust-compatible JSON `ClientFrame`.
+/// Returns `.Err(ServerFrame.Error { status: 400u16, .. })` on invalid JSON or missing/unknown fields.
+pub fn parse_client_frame(raw: str) -> Result<ClientFrame, ServerFrame> {
+    let doc: std.json.Value = match try std.json.Value.parse(raw) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(bad_frame("invalid JSON frame: ${e.format()}")),
+    }
+    if !(doc is .Object { .. }) {
+        return .Err(bad_frame("client frame must be a JSON object"))
+    }
+    let kind: str = match required_str_field(doc, "kind") {
+        .Ok(k) => move k,
+        .Err(e) => return .Err(e),
+    }
+    if kind == "request" {
+        let id = match required_str_field(doc, "id") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let operation_id = match required_str_field(doc, "operationId") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let params = match optional_params_field(doc) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let query = match optional_query_field(doc) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let body = optional_body_field(doc)
+        return .Ok(.Request { id, operation_id, params, query, body })
+    }
+    if kind == "subscribe" {
+        let id = match required_str_field(doc, "id") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let operation_id = match required_str_field(doc, "operationId") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let params = match optional_params_field(doc) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let query = match optional_query_field(doc) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let body = optional_body_field(doc)
+        return .Ok(.Subscribe { id, operation_id, params, query, body })
+    }
+    if kind == "unsubscribe" {
+        let id = match required_str_field(doc, "id") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Unsubscribe { id })
+    }
+    if kind == "stream_message" {
+        let id = match required_str_field(doc, "id") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        let .Some(body_view) = doc.get_view("body") else {
+            return .Err(bad_frame("missing required field 'body'"))
+        }
+        return .Ok(.StreamMessage { id, body: clone_json_value(body_view) })
+    }
+    if kind == "ping" {
+        let id = match optional_str_field(doc, "id") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Ping { id })
+    }
+    .Err(bad_frame("unknown client frame kind '${kind}'"))
+}
+
+/// Encodes a `ServerFrame` into Rust-compatible JSON, omitting optional `None` fields.
+pub fn encode_server_frame(frame: ServerFrame) -> str {
+    match frame {
+        .Response { id, status, body } => {
+            let id_json = std.json.encode<str>(id)
+            match body {
+                .Some(b) => "{\"kind\":\"response\",\"id\":${id_json},\"status\":${status},\"body\":${b.encode()}}",
+                .None => "{\"kind\":\"response\",\"id\":${id_json},\"status\":${status}}",
+            }
+        },
+        .Subscribed { id } => {
+            let id_json = std.json.encode<str>(id)
+            "{\"kind\":\"subscribed\",\"id\":${id_json}}"
+        },
+        .Event { id, data } => {
+            let id_json = std.json.encode<str>(id)
+            "{\"kind\":\"event\",\"id\":${id_json},\"data\":${data.encode()}}"
+        },
+        .StreamEnd { id } => {
+            let id_json = std.json.encode<str>(id)
+            "{\"kind\":\"stream_end\",\"id\":${id_json}}"
+        },
+        .StreamError { id, status, body } => {
+            let id_json = std.json.encode<str>(id)
+            match body {
+                .Some(b) => "{\"kind\":\"stream_error\",\"id\":${id_json},\"status\":${status},\"body\":${b.encode()}}",
+                .None => "{\"kind\":\"stream_error\",\"id\":${id_json},\"status\":${status}}",
+            }
+        },
+        .Pong { id } => {
+            match id {
+                .Some(i) => {
+                    let id_json = std.json.encode<str>(i)
+                    "{\"kind\":\"pong\",\"id\":${id_json}}"
+                },
+                .None => "{\"kind\":\"pong\"}",
+            }
+        },
+        .Error { status, body } => {
+            "{\"kind\":\"error\",\"status\":${status},\"body\":${body.encode()}}"
+        },
+    }
+}

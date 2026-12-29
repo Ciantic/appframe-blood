@@ -1,0 +1,352 @@
+namespace appframe
+
+/// HTTP method supported by transport-agnostic API routes and requests.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ApiMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+pub fn ApiMethod.as_str(m: ApiMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Parses an HTTP method name case-insensitively.
+pub fn ApiMethod.from_str(s: str) -> Option<ApiMethod> {
+    if ascii_eq_ignore_case(s, "GET") { return .Some(.Get) }
+    if ascii_eq_ignore_case(s, "POST") { return .Some(.Post) }
+    if ascii_eq_ignore_case(s, "PUT") { return .Some(.Put) }
+    if ascii_eq_ignore_case(s, "PATCH") { return .Some(.Patch) }
+    if ascii_eq_ignore_case(s, "DELETE") { return .Some(.Delete) }
+    if ascii_eq_ignore_case(s, "HEAD") { return .Some(.Head) }
+    if ascii_eq_ignore_case(s, "OPTIONS") { return .Some(.Options) }
+    .None
+}
+
+/// A single HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct ApiHeader {
+    pub name: str,
+    pub value: str,
+}
+
+priv fn find_header_ci(headers: [ApiHeader], name: str) -> Option<str> {
+    for h in headers {
+        if ascii_eq_ignore_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Decodes `application/x-www-form-urlencoded` text (`+` as space and `%XX` hex escapes).
+priv fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 43u8 {
+            // '+' -> ' '
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            // '%XX'
+            match (hex_value(s.byte(i + 1u64)), hex_value(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte(hi * 16u8 + lo)
+                    i = i + 3u64
+                },
+                _ => {
+                    out.push_byte(b)
+                    i = i + 1u64
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Transport-agnostic API request.
+@derive(Eq, Show)
+pub struct ApiRequest {
+    pub method: ApiMethod,
+    pub path: str,
+    pub params: Map<str, str>,
+    pub query: str,
+    pub headers: Vec<ApiHeader>,
+    pub body: Vec<u8>,
+}
+
+pub fn ApiRequest.new(method: ApiMethod, path: str) -> ApiRequest {
+    ApiRequest {
+        method,
+        path: path.clone(),
+        params: Map.new(),
+        query: "",
+        headers: [],
+        body: [],
+    }
+}
+
+pub fn ApiRequest.with_query(move r: ApiRequest, query: str) -> ApiRequest {
+    ApiRequest {
+        method: r.method,
+        path: move r.path,
+        params: move r.params,
+        query: query.clone(),
+        headers: move r.headers,
+        body: move r.body,
+    }
+}
+
+pub fn ApiRequest.with_body(move r: ApiRequest, move body: Vec<u8>) -> ApiRequest {
+    ApiRequest {
+        method: r.method,
+        path: move r.path,
+        params: move r.params,
+        query: move r.query,
+        headers: move r.headers,
+        body,
+    }
+}
+
+pub fn ApiRequest.with_header(move r: ApiRequest, name: str, value: str) -> ApiRequest {
+    let headers = move r.headers
+    headers.push(ApiHeader { name: name.clone(), value: value.clone() })
+    ApiRequest {
+        method: r.method,
+        path: move r.path,
+        params: move r.params,
+        query: move r.query,
+        headers,
+        body: move r.body,
+    }
+}
+
+pub fn ApiRequest.with_json_body<T: std.Json>(move r: ApiRequest, value: T) -> ApiRequest {
+    let encoded = std.json.encode(value)
+    let body = std.bytes.of_str(encoded)
+    let headers = move r.headers
+    if find_header_ci(headers.view_of(), "content-type") is .None {
+        headers.push(ApiHeader { name: "content-type", value: "application/json" })
+    }
+    ApiRequest {
+        method: r.method,
+        path: move r.path,
+        params: move r.params,
+        query: move r.query,
+        headers,
+        body,
+    }
+}
+
+/// ASCII case-insensitive header lookup.
+pub fn ApiRequest.header(r: ApiRequest, name: str) -> Option<str> {
+    find_header_ci(r.headers.view_of(), name)
+}
+
+/// Path parameter lookup populated by router matching.
+pub fn ApiRequest.param(r: ApiRequest, name: str) -> Option<str> {
+    r.params.lookup(name)
+}
+
+/// Looks up a query parameter in `r.query` (`a=1&b=2`), decoding `%XX` and `+`.
+pub fn ApiRequest.query_param(r: ApiRequest, name: str) -> Option<str> {
+    let raw: str = if r.query.starts_with("?") {
+        r.query[1..r.query.len()].clone()
+    } else {
+        r.query.clone()
+    }
+    if raw.is_empty() {
+        return .None
+    }
+    for pair in raw.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_pos = try pair.find("=")
+        match eq_pos {
+            .Ok(idx) => {
+                let key = url_decode(pair[0..idx].clone())
+                if key == name {
+                    let val = url_decode(pair[(idx + 1u64)..pair.len()].clone())
+                    return .Some(val)
+                }
+            },
+            .Err(_) => {
+                let key = url_decode(pair)
+                if key == name {
+                    return .Some("")
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Decodes `r.body` as UTF-8, failing with `ApiError.BadRequest` on invalid UTF-8.
+pub fn ApiRequest.body_text(r: ApiRequest) -> str fails { ApiError } {
+    try {
+        std.text.from_utf8_slice(r.body.view_of())?
+    } catch {
+        e => fail ApiError.bad_request("invalid UTF-8 request body: ${std.text.show(e)}"),
+    }
+}
+
+/// Decodes `r.body` as JSON, failing with `ApiError.BadRequest` on parse errors.
+pub fn ApiRequest.json<T: std.Json>(r: ApiRequest) -> T fails { ApiError } {
+    let text = r.body_text()?
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        e => fail ApiError.bad_request("invalid JSON body: ${e.format()}"),
+    }
+}
+
+/// Decodes `r.body` as JSON and runs `validate`, failing with `ApiError.Validation` on errors.
+pub fn ApiRequest.validated_json<T: std.Json + Validate>(r: ApiRequest) -> T fails { ApiError } {
+    let value = r.json<T>()?
+    match validate(value) {
+        .Ok(()) => value,
+        .Err(errors) => fail ApiError.validation(move errors),
+    }
+}
+
+/// Transport-agnostic API response.
+@derive(Eq, Show)
+pub struct ApiResponse {
+    pub status: u16,
+    pub headers: Vec<ApiHeader>,
+    pub body: Vec<u8>,
+}
+
+pub fn ApiResponse.new(status: u16, move body: Vec<u8>) -> ApiResponse {
+    ApiResponse { status, headers: [], body }
+}
+
+pub fn ApiResponse.text(status: u16, text: str) -> ApiResponse {
+    ApiResponse {
+        status,
+        headers: [ApiHeader { name: "content-type", value: "text/plain; charset=utf-8" }],
+        body: std.bytes.of_str(text),
+    }
+}
+
+pub fn ApiResponse.json<T: std.Json>(status: u16, value: T) -> ApiResponse {
+    ApiResponse {
+        status,
+        headers: [ApiHeader { name: "content-type", value: "application/json" }],
+        body: std.bytes.of_str(std.json.encode(value)),
+    }
+}
+
+pub fn ApiResponse.ok_json<T: std.Json>(value: T) -> ApiResponse {
+    ApiResponse.json(200u16, value)
+}
+
+pub fn ApiResponse.created_json<T: std.Json>(value: T) -> ApiResponse {
+    ApiResponse.json(201u16, value)
+}
+
+pub fn ApiResponse.no_content() -> ApiResponse {
+    ApiResponse { status: 204u16, headers: [], body: [] }
+}
+
+pub fn ApiResponse.problem(err: ApiError) -> ApiResponse {
+    ApiResponse {
+        status: err.status_code(),
+        headers: [ApiHeader { name: "content-type", value: "application/problem+json" }],
+        body: std.bytes.of_str(err.problem_json()),
+    }
+}
+
+pub fn ApiResponse.with_header(move res: ApiResponse, name: str, value: str) -> ApiResponse {
+    let headers = move res.headers
+    headers.push(ApiHeader { name: name.clone(), value: value.clone() })
+    ApiResponse {
+        status: res.status,
+        headers,
+        body: move res.body,
+    }
+}
+
+/// ASCII case-insensitive header lookup.
+pub fn ApiResponse.header(res: ApiResponse, name: str) -> Option<str> {
+    find_header_ci(res.headers.view_of(), name)
+}
+
+/// Decodes `res.body` as UTF-8.
+pub fn ApiResponse.body_text(res: ApiResponse) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(res.body.view_of())?
+}
+
+/// Encoded event payload emitted by stream handlers.
+@derive(Eq, Show)
+pub struct StreamEvent {
+    pub data: Vec<u8>,
+}
+
+pub fn StreamEvent.bytes(move data: Vec<u8>) -> StreamEvent {
+    StreamEvent { data }
+}
+
+pub fn StreamEvent.json<T: std.Json>(value: T) -> StreamEvent {
+    StreamEvent { data: std.bytes.of_str(std.json.encode(value)) }
+}
+
+/// Delivery mode of a stream route.
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    ServerPush,
+    Bidirectional,
+}
+
+/// Stream-specific metadata attached to `RouteMeta` for pure stream routes.
+@derive(Eq, Show)
+pub struct StreamSpec {
+    pub kind: StreamKind,
+    pub event_schema: SchemaExpr,
+    pub client_message_schema: Option<SchemaExpr> = .None,
+}

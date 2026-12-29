@@ -1,0 +1,301 @@
+namespace appframe
+
+@derive(Eq, Show, std.Json, appframe.Validate)
+priv struct ApiTestUserInput {
+    @appframe.Validate(trimmed_non_empty: true, min_len: 2)
+    pub name: str,
+    @appframe.Validate(email: true)
+    pub email: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApiTestUserOutput {
+    pub id: str,
+    pub name: str,
+}
+
+priv layer MockApiDispatch: ApiDispatch {
+    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        match route_id {
+            1u32 => {
+                let id = req.param("id") ?? "missing"
+                ApiResponse.ok_json(ApiTestUserOutput { id, name: "Alice" })
+            },
+            2u32 => {
+                let input = req.validated_json<ApiTestUserInput>()?
+                ApiResponse.created_json(ApiTestUserOutput { id: "new-1", name: input.name })
+            },
+            3u32 => fail ApiError.internal("postgres password leaked here"),
+            4u32 => ApiResponse.ok_json(ApiTestUserOutput { id: "me", name: "Self" }),
+            _ => fail .NotFound,
+        }
+    }
+}
+
+priv layer MockBearerAuth: ApiAuthenticator {
+    fn authenticate(req: ApiRequest, _meta: RouteMeta) fails { ApiError } {
+        let .Some(auth) = req.header("Authorization") else {
+            fail .Unauthorized
+        }
+        if auth != "Bearer secret" {
+            fail .Unauthorized
+        }
+    }
+}
+
+test "ApiError status codes, titles, details, and RFC 9457 problem_json" {
+    assert ApiError.bad_request("missing field").status_code() == 400u16
+    assert ApiError.Unauthorized.status_code() == 401u16
+    assert ApiError.Forbidden.status_code() == 403u16
+    assert ApiError.NotFound.status_code() == 404u16
+    assert ApiError.conflict("already exists").status_code() == 409u16
+    assert ApiError.unprocessable("cannot process").status_code() == 422u16
+    assert ApiError.internal("super secret db info").status_code() == 500u16
+
+    assert ApiError.bad_request("x").title() == "Bad Request"
+    assert ApiError.Unauthorized.title() == "Unauthorized"
+    assert ApiError.Forbidden.title() == "Forbidden"
+    assert ApiError.NotFound.title() == "Not Found"
+    assert ApiError.conflict("x").title() == "Conflict"
+    assert ApiError.unprocessable("x").title() == "Unprocessable Entity"
+    assert ApiError.internal("x").title() == "Internal Server Error"
+
+    assert ApiError.Unauthorized.detail_text().is_none()
+    assert ApiError.Forbidden.detail_text().is_none()
+    assert ApiError.NotFound.detail_text().is_none()
+    assert ApiError.internal("secret").detail_text().is_none()
+    assert ApiError.bad_request("bad input").detail_text() == .Some("bad input")
+
+    let not_found_json = ApiError.NotFound.problem_json()
+    assert not_found_json.contains("\"type\":\"about:blank\"")
+    assert not_found_json.contains("\"title\":\"Not Found\"")
+    assert not_found_json.contains("\"status\":404")
+    assert !not_found_json.contains("\"detail\"")
+    assert !not_found_json.contains("\"errors\"")
+
+    let internal_json = ApiError.internal("SECRET_STACK_TRACE").problem_json()
+    assert internal_json.contains("\"type\":\"about:blank\"")
+    assert internal_json.contains("\"title\":\"Internal Server Error\"")
+    assert internal_json.contains("\"status\":500")
+    assert !internal_json.contains("SECRET_STACK_TRACE")
+    assert !internal_json.contains("\"detail\"")
+
+    let errs = ValidationErrors.from_vec([
+        ValidationError.for_field("email", "invalid_email", "must be a valid email address"),
+        ValidationError.new("bad_root", "root failure"),
+    ])
+    let val_err = ApiError.validation(move errs)
+    assert val_err.status_code() == 422u16
+    assert val_err.title() == "Unprocessable Entity"
+    assert val_err.detail_text() == .Some("email: must be a valid email address; root failure")
+    let val_json = val_err.problem_json()
+    assert val_json.contains("\"status\":422")
+    assert val_json.contains("\"errors\":[")
+    assert val_json.contains("\"field\":\"email\"")
+    assert val_json.contains("\"code\":\"invalid_email\"")
+    assert val_json.contains("\"code\":\"bad_root\"")
+}
+
+test "ApiMethod parsing and formatting" {
+    assert ApiMethod.Get.as_str() == "GET"
+    assert ApiMethod.Post.as_str() == "POST"
+    assert ApiMethod.Put.as_str() == "PUT"
+    assert ApiMethod.Patch.as_str() == "PATCH"
+    assert ApiMethod.Delete.as_str() == "DELETE"
+    assert ApiMethod.Head.as_str() == "HEAD"
+    assert ApiMethod.Options.as_str() == "OPTIONS"
+
+    assert ApiMethod.from_str("get") == .Some(.Get)
+    assert ApiMethod.from_str("PoSt") == .Some(.Post)
+    assert ApiMethod.from_str("PUT") == .Some(.Put)
+    assert ApiMethod.from_str("patch") == .Some(.Patch)
+    assert ApiMethod.from_str("DeLeTe") == .Some(.Delete)
+    assert ApiMethod.from_str("head") == .Some(.Head)
+    assert ApiMethod.from_str("options") == .Some(.Options)
+    assert ApiMethod.from_str("TRACE").is_none()
+}
+
+test "ApiRequest headers, query decoding, JSON, and validated JSON" {
+    let req = ApiRequest.new(.Post, "/users")
+        .with_header("X-Request-Id", "req-42")
+        .with_query("q=hello+world&city=S%C3%A3o%20Paulo&empty=&flag")
+        .with_json_body(ApiTestUserInput { name: "Alice", email: "alice@example.com" })
+
+    assert req.header("x-request-id") == .Some("req-42")
+    assert req.header("X-REQUEST-ID") == .Some("req-42")
+    assert req.header("Content-Type") == .Some("application/json")
+    assert req.header("missing").is_none()
+
+    assert req.query_param("q") == .Some("hello world")
+    assert req.query_param("city") == .Some("São Paulo")
+    assert req.query_param("empty") == .Some("")
+    assert req.query_param("flag") == .Some("")
+    assert req.query_param("missing").is_none()
+
+    let decoded: ApiTestUserInput = req.json<ApiTestUserInput>()?
+    assert decoded.name == "Alice"
+    assert decoded.email == "alice@example.com"
+
+    let validated: ApiTestUserInput = req.validated_json<ApiTestUserInput>()?
+    assert validated == decoded
+
+    let bad_val_req = ApiRequest.new(.Post, "/users")
+        .with_json_body(ApiTestUserInput { name: " ", email: "not-an-email" })
+    match try bad_val_req.validated_json<ApiTestUserInput>() {
+        .Err(.Validation { errors }) => {
+            assert errors.len() == 3u64
+        },
+        _ => assert false,
+    }
+
+    let bad_json_req = ApiRequest.new(.Post, "/users").with_body(std.bytes.of_str("{not json"))
+    match try bad_json_req.json<ApiTestUserInput>() {
+        .Err(.BadRequest { .. }) => {},
+        _ => assert false,
+    }
+
+    let bad_utf8_req = ApiRequest.new(.Post, "/users").with_body([0xffu8, 0xfeu8])
+    match try bad_utf8_req.body_text() {
+        .Err(.BadRequest { .. }) => {},
+        _ => assert false,
+    }
+}
+
+test "ApiRouter matching, static preference, duplicates, nest, auth, and lookup" {
+    let users = ApiRouter.new()
+        .add_http(1u32, .Get, "/users/{id}", RouteMeta.default().with_operation_id("get_user"))?
+        .add_http(4u32, .Get, "/users/me", RouteMeta.default().with_operation_id("get_me"))?
+        .add_http(2u32, .Post, "/users/:id/note", RouteMeta.default().add_permission("users:write"))?
+        .add_stream(10u32, "/events", RouteMeta.default().with_operation_id("user_events"))?
+
+    let nested = ApiRouter.new()
+        .nest("/v1/", move users)?
+
+    let .Some(me_match) = nested.match_http(.Get, "/v1/users/me?expand=roles") else {
+        assert false
+        return
+    }
+    assert me_match.id == 4u32
+    assert me_match.params.len() == 0u64
+
+    let .Some(id_match) = nested.match_http(.Get, "/v1/users/123?tab=profile") else {
+        assert false
+        return
+    }
+    assert id_match.id == 1u32
+    assert id_match.params.lookup("id") == .Some("123")
+
+    let .Some(colon_match) = nested.match_http(.Post, "/v1/users/99/note") else {
+        assert false
+        return
+    }
+    assert colon_match.id == 2u32
+    assert colon_match.params.lookup("id") == .Some("99")
+    assert colon_match.meta.permissions == ["users:write"]
+
+    assert nested.match_http(.Delete, "/v1/users/123").is_none()
+
+    match nested.find_by_id(1u32) {
+        .Some(entry) => assert entry.path == "/v1/users/{id}",
+        .None => assert false,
+    }
+    match nested.find_operation("user_events") {
+        .Some(entry) => {
+            assert entry.id == 10u32
+            assert entry.kind == .Stream
+            assert !entry.meta.ws_rpc
+        },
+        .None => assert false,
+    }
+
+    // Duplicate id, operation_id, and normalized (method, path) rejected
+    let dup_base = ApiRouter.new()
+        .add_http(1u32, .Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
+    match try dup_base.add_http(1u32, .Get, "/b", RouteMeta.default()) {
+        .Err(.Conflict { .. }) => {},
+        _ => assert false,
+    }
+    let dup_base2 = ApiRouter.new()
+        .add_http(1u32, .Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
+    match try dup_base2.add_http(2u32, .Post, "/b", RouteMeta.default().with_operation_id("op_a")) {
+        .Err(.Conflict { .. }) => {},
+        _ => assert false,
+    }
+    let dup_base3 = ApiRouter.new()
+        .add_http(1u32, .Get, "/a", RouteMeta.default())?
+    match try dup_base3.add_http(2u32, .Get, "/a/", RouteMeta.default()) {
+        .Err(.Conflict { .. }) => {},
+        _ => assert false,
+    }
+
+    let authed = nested.with_require_auth()
+    for entry in authed.routes {
+        assert entry.meta.require_auth
+    }
+}
+
+test "dispatch_http and dispatch_http_with_auth" {
+    let router = ApiRouter.new()
+        .add_http(1u32, .Get, "/users/{id}", RouteMeta.default())?
+        .add_http(2u32, .Post, "/users", RouteMeta.default())?
+        .add_http(3u32, .Get, "/boom", RouteMeta.default())?
+        .add_http(4u32, .Get, "/users/me", RouteMeta.default().with_require_auth())?
+
+    provide { MockApiDispatch, MockBearerAuth } {
+        // 200 JSON with path param
+        let ok_res = dispatch_http(router, ApiRequest.new(.Get, "/users/42"))
+        assert ok_res.status == 200u16
+        assert ok_res.header("content-type") == .Some("application/json")
+        let out = std.json.decode<ApiTestUserOutput>(ok_res.body_text()?)?
+        assert out.id == "42"
+        assert out.name == "Alice"
+
+        // 404 NotFound
+        let nf_res = dispatch_http(router, ApiRequest.new(.Get, "/unknown"))
+        assert nf_res.status == 404u16
+        assert nf_res.header("content-type") == .Some("application/problem+json")
+        assert nf_res.body_text()?.contains("\"title\":\"Not Found\"")
+
+        // 422 Validation problem+json
+        let bad_req = ApiRequest.new(.Post, "/users")
+            .with_json_body(ApiTestUserInput { name: "x", email: "nope" })
+        let val_res = dispatch_http(router, move bad_req)
+        assert val_res.status == 422u16
+        assert val_res.header("content-type") == .Some("application/problem+json")
+        let val_body = val_res.body_text()?
+        assert val_body.contains("\"errors\":[")
+        assert val_body.contains("\"field\":\"name\"")
+        assert val_body.contains("\"field\":\"email\"")
+
+        // 500 Internal does not leak internal message
+        let err_res = dispatch_http(router, ApiRequest.new(.Get, "/boom"))
+        assert err_res.status == 500u16
+        assert err_res.header("content-type") == .Some("application/problem+json")
+        let err_body = err_res.body_text()?
+        assert err_body.contains("\"title\":\"Internal Server Error\"")
+        assert !err_body.contains("postgres password")
+
+        // 401 Unauthorized on protected route without token
+        let unauth_res = dispatch_http_with_auth(router, ApiRequest.new(.Get, "/users/me"))
+        assert unauth_res.status == 401u16
+        assert unauth_res.header("content-type") == .Some("application/problem+json")
+
+        // 200 OK on protected route with valid Bearer token
+        let auth_req = ApiRequest.new(.Get, "/users/me")
+            .with_header("authorization", "Bearer secret")
+        let auth_res = dispatch_http_with_auth(router, move auth_req)
+        assert auth_res.status == 200u16
+        let me = std.json.decode<ApiTestUserOutput>(auth_res.body_text()?)?
+        assert me.id == "me"
+
+        // Public route skips auth check
+        let pub_res = dispatch_http_with_auth(router, ApiRequest.new(.Get, "/users/7"))
+        assert pub_res.status == 200u16
+    }
+
+    // StreamEvent helpers
+    let ev = StreamEvent.json(ApiTestUserOutput { id: "e1", name: "Event" })
+    assert std.text.from_utf8_slice(ev.data.view_of())?.contains("\"id\":\"e1\"")
+    let raw_ev = StreamEvent.bytes(std.bytes.of_str("ping"))
+    assert raw_ev.data.len() == 4u64
+}
