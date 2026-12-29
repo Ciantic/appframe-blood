@@ -1,0 +1,59 @@
+namespace appframe
+
+priv fn run_write(step: MutationStep, index: u64) -> (MutationAction, DbRowSet) needs { DbSession } fails { DbError } {
+    let rows = DbSession.returning(step.statement.sql, step.statement.params.view_of())?
+    let action = step.action
+    if rows.is_empty() && step.fallback is .Some(insert) {
+        rows = DbSession.returning(insert.sql, insert.params.view_of())?
+        action = .Inserted
+    }
+    if rows.is_empty() {
+        fail DbError.Conflict { index, message: "no matching row or stale write" }
+    }
+    if rows.len() != 1 {
+        fail DbError.Cardinality { path: "entries[${index}]", message: "expected one changed row" }
+    }
+    (action, rows)
+}
+
+/// Return projected JSON and the actual action for each entry, in input order.
+/// Decoding runs before commit, so even a malformed returned row rolls back the batch.
+pub fn Mutation.execute<C: Queryable, M>(
+    m: Mutation<C, M>,
+) -> Vec<MutationResult> needs { DbSession } fails { DbError } {
+    if m.input_error is .Some(e) { fail e.clone() }
+    if m.entries.is_empty() { return [] }
+    let dialect = DbSession.dialect()
+    let meta = Queryable.query_meta<C>()
+    let projection = write_projection(m, meta)?
+    let steps = plan_write(m, meta, projection, dialect)?
+    with_transaction(dialect == .Sqlite) {
+        let out: Vec<MutationResult> = []
+        for i in 0u64..steps.len() {
+            let (action, rows) = run_write(steps[i], i)?
+            let row = Queryable.decode_projected_json<C>(rows, 0, projection)?
+            out.push(MutationResult { action, row })
+        }
+        out
+    }?
+}
+
+pub fn Mutation.execute_full<M: FromRow, C: Queryable>(
+    m: Mutation<C, M>,
+) -> Vec<M> needs { DbSession } fails { DbError } {
+    if m.input_error is .Some(e) { fail e.clone() }
+    if m.entries.is_empty() { return [] }
+    let dialect = DbSession.dialect()
+    let meta = Queryable.query_meta<C>()
+    let projection = write_projection(m, meta)?
+    if projection.columns.len() != meta.columns.len() { fail write_error(0, "execute_full requires all columns") }
+    let steps = plan_write(m, meta, projection, dialect)?
+    with_transaction(dialect == .Sqlite) {
+        let out: Vec<M> = []
+        for i in 0u64..steps.len() {
+            let (_, rows) = run_write(steps[i], i)?
+            out.push(FromRow.from_row<M>(rows, 0)?)
+        }
+        out
+    }?
+}

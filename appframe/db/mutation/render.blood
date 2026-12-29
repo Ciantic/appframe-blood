@@ -1,0 +1,140 @@
+namespace appframe
+
+priv fn write_projection<C: Queryable, M>(m: Mutation<C, M>, meta: ModelMeta) -> QueryProjection fails { DbError } {
+    if m.input_error is .Some(e) { fail e.clone() }
+    let node = QueryNode { model: meta.model_name.clone(), select: m.columns.clone() }
+    try { query_projection(meta, node, "returning")? } catch { e => fail map_query_err(e) }
+}
+
+priv fn write_param(mut w: SqlWriter, col: ColumnMeta, v: std.json.Value) -> str {
+    if w.dialect == .Sqlite && col.pg_type.ends_with("[]") && !v.is_null() {
+        return bind_param(mut w, "text", std.json.Value.Str(v.encode()))
+    }
+    bind_param(mut w, query_type(col, w.dialect), v.clone())
+}
+
+priv fn render_insert(
+    meta: ModelMeta, table: str, row: std.json.Value, dialect: Dialect, index: u64,
+    returning: str, merge: bool,
+) -> RenderedQuery fails { DbError } {
+    let w = SqlWriter { dialect }
+    let columns: Vec<str> = []
+    let args: Vec<str> = []
+    for c in meta.columns {
+        if !c.is_writable() { continue }
+        if row.get_view(c.name) is .Some(v) && !v.is_null() {
+            if c.auto_increment == .Always { fail write_error(index, "cannot supply identity ${c.name}") }
+            columns.push(c.name.clone())
+            args.push(write_param(mut w, c, v))
+        } else {
+            if !c.is_insert_optional(dialect) || c.tenant { fail write_error(index, "missing ${c.name}") }
+            if needs_generator(c, dialect) { fail write_error(index, "call with_defaults for ${c.name}") }
+        }
+    }
+    let sql = "INSERT INTO ${table}"
+    if columns.is_empty() {
+        sql.push(" DEFAULT VALUES")
+    } else {
+        let names = ddl_join_quoted(columns.view_of())
+        let values = std.text.join(args, ", ")
+        sql.push(" (${names}) VALUES (${values})")
+        if merge {
+            let pk = ddl_pk_columns(meta)
+            let keys = ddl_join_quoted(pk.view_of())
+            sql.push(" ON CONFLICT (${keys}) DO NOTHING")
+        }
+    }
+    sql.push(" RETURNING ${returning}")
+    RenderedQuery { sql, params: move w.params }
+}
+
+priv fn render_guarded(
+    meta: ModelMeta, table: str, row: std.json.Value, dialect: Dialect, index: u64,
+    returning: str, kind: WriteKind,
+) -> RenderedQuery fails { DbError } {
+    let w = SqlWriter { dialect }
+    let sql = if kind == .Delete { "DELETE FROM ${table}" } else { "UPDATE ${table} SET " }
+    if kind != .Delete {
+        let sets: Vec<str> = []
+        for c in meta.columns {
+            if !c.is_writable() || c.primary_key || c.tenant || c.version || c.created_at || c.updated_at { continue }
+            let .Some(v) = row.get_view(c.name) else { continue }
+            if v.is_null() {
+                if kind == .Merge { continue }
+                if !c.nullable { fail write_error(index, "cannot clear ${c.name}") }
+            }
+            let name = ddl_quote_ident(c.name)
+            let arg = write_param(mut w, c, v)
+            sets.push("${name} = ${arg}")
+        }
+        if sets.is_empty() { fail write_error(index, "no changes supplied") }
+        for c in meta.columns {
+            let name = ddl_quote_ident(c.name)
+            if c.version {
+                if !c.is_writable() || c.tenant || c.primary_key { fail write_error(index, "invalid version column") }
+                sets.push("${name} = ${name} + 1")
+            } else if c.updated_at && c.is_writable() && !c.primary_key && !c.tenant {
+                sets.push("${name} = CURRENT_TIMESTAMP")
+            }
+        }
+        sql.push(std.text.join(sets, ", "))
+    }
+    let guards: Vec<str> = []
+    for c in meta.columns {
+        if !c.primary_key && !c.tenant && !c.version { continue }
+        let .Some(v) = row.get_view(c.name) else { fail write_error(index, "missing guard ${c.name}") }
+        if v.is_null() { fail write_error(index, "null guard ${c.name}") }
+        let name = ddl_quote_ident(c.name)
+        let arg = write_param(mut w, c, v)
+        guards.push("${name} = ${arg}")
+    }
+    let predicate = std.text.join(guards, " AND ")
+    sql.push(" WHERE ${predicate} RETURNING ${returning}")
+    RenderedQuery { sql, params: move w.params }
+}
+
+priv fn plan_write<C: Queryable, M>(
+    m: Mutation<C, M>, meta: ModelMeta, projection: QueryProjection, dialect: Dialect,
+) -> Vec<MutationStep> fails { DbError } {
+    let .Table { name } = meta.kind else { fail write_error(0, "expected a table") }
+    if m.kind != .Insert && ddl_pk_columns(meta).is_empty() { fail write_error(0, "primary key required") }
+    let table = ddl_quote_ident(name)
+    let returning = ddl_join_quoted(projection.columns.view_of())
+    let steps: Vec<MutationStep> = []
+    for i in 0u64..m.entries.len() {
+        let row: view std.json.Value = m.entries[i]
+        if !(row is .Object { .. }) { fail write_error(i, "expected an object") }
+        let has_version = false
+        let has_key = true
+        for c in meta.columns {
+            if c.version { has_version = true }
+            if row.get_view(c.name) is .Some(value) && !value.is_null() {
+                if !Queryable.accepts<C>(c.name, value.encode(), false) {
+                    fail write_error(i, "invalid value for ${c.name}")
+                }
+            } else if c.primary_key { has_key = false }
+        }
+        let merge = m.kind == .Merge
+        let insert_only = if has_version { !has_expected_version(meta, row) } else { !has_key }
+        if m.kind == .Insert || (merge && insert_only) {
+            let stmt = render_insert(meta, table, row, dialect, i, returning, merge)?
+            steps.push(MutationStep { action: .Inserted, statement: move stmt })
+        } else {
+            let stmt = render_guarded(meta, table, row, dialect, i, returning, m.kind)?
+            let action = if m.kind == .Delete { MutationAction.Deleted } else { MutationAction.Updated }
+            let fallback: Option<RenderedQuery> = .None
+            if merge && !has_version {
+                fallback = .Some(render_insert(meta, table, row, dialect, i, returning, true)?)
+            }
+            steps.push(MutationStep { action, statement: move stmt, fallback })
+        }
+    }
+    steps
+}
+
+/// Render the whole batch without database access, in input order.
+pub fn Mutation.plan<C: Queryable, M>(m: Mutation<C, M>, dialect: Dialect) -> Vec<MutationStep> fails { DbError } {
+    let meta = Queryable.query_meta<C>()
+    let projection = write_projection(m, meta)?
+    plan_write(m, meta, projection, dialect)?
+}

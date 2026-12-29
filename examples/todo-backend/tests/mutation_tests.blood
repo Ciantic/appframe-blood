@@ -1,0 +1,66 @@
+namespace example_web_server
+
+test "Todo merge reports inserts and updates in order and respects omitted defaults" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { appframe.sqlite.SqliteSession(store) } {
+            let results = Todo.merge([
+                Todo.Insert { id: .Some(10), title: "first", done: .Some(true) },
+                Todo.Insert { id: .Some(10), title: "changed" },
+                Todo.Insert { title: "new" },
+            ]).returning([.Id, .Done]).execute()?
+            assert results.len() == 3
+            assert results[0].action == .Inserted
+            assert results[1].action == .Updated
+            assert results[1].row.encode() == r#"{"id":10,"done":true}"#
+            assert results[2].action == .Inserted
+            assert results[2].row.encode() == r#"{"id":11,"done":false}"#
+            let todos: Vec<Todo> = Todo.query().fetch_all()?
+            assert todos[0].title == "changed"
+            assert Todo.insert([]).execute()?.is_empty()
+        }
+    }
+}
+
+test "nested insert failure rolls back only its savepoint" {
+    provide { std.sys.MemFs } {
+        let store = test_store()?
+        defer close_test_store(move store)
+        provide { appframe.sqlite.SqliteSession(store) } {
+            appframe.with_transaction(true) {
+                let _ = Todo.insert([Todo.Insert { id: .Some(1), title: "keep" }]).execute()?
+                let res = try Todo.insert([
+                    Todo.Insert { id: .Some(2), title: "rollback" },
+                    Todo.Insert { id: .Some(1), title: "duplicate" },
+                ]).execute()
+                assert res is .Err(appframe.DbError.Constraint { .. })
+                assert appframe.DbSession.in_transaction()
+                let _ = Todo.insert([Todo.Insert { id: .Some(3), title: "also keep" }]).execute()?
+            }?
+            let rows: Vec<Todo> = Todo.query().fetch_all()?
+            assert rows.len() == 2 && rows[0].id == 1 && rows[1].id == 3
+        }
+    }
+}
+
+test "invalid patch or returning projection fails before writing" {
+    let empty = Todo.patch([Todo.Patch { id: 1 }])
+    assert (try empty.plan(.Sqlite)).is_err()
+    assert (try Todo.patch([Todo.Patch { id: 1, title: .Clear }]).plan(.Postgres)).is_err()
+    assert (try Todo.delete([Todo.Delete { id: 1 }]).returning([]).plan(.Sqlite)).is_err()
+}
+
+test "failed decoding of RETURNING rolls back even a successful write" {
+    provide { std.sys.MemFs } {
+        let store = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move store)
+        provide { appframe.sqlite.SqliteSession(store) } {
+            // Simulate schema drift with an invalid boolean default.
+            appframe.DbSession.exec_script("CREATE TABLE todos (id INTEGER PRIMARY KEY, title TEXT, done INTEGER DEFAULT 2)")?
+            let bad = try Todo.insert([Todo.Insert { title: "invalid default" }]).execute_full()
+            assert bad is .Err(appframe.DbError.Decode { .. })
+            assert Todo.query().fetch_all<Todo, Todo.Column>()?.is_empty()
+        }
+    }
+}

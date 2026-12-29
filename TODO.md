@@ -51,9 +51,11 @@ Adapted from `/home/jarppa/projects/rust/app-frame/`.
 - [ ] Generate SDK query schemas and projection types from the same model and relation declarations
 
 ## Mutations and transactions
-- [ ] Build typed inserts with database defaults, Blood-generated defaults and returning projections
-- [ ] Build atomic patches and deletes with tenant guards, version checks and conflicts for stale writes
-- [ ] Add merge outcomes, batch writes and transaction rollback tests
+
+See [typed write examples](appframe/Mutations.md).
+- [x] Build typed inserts with database defaults, Blood-generated defaults and returning projections
+- [x] Build atomic patches and deletes with tenant guards, version checks and conflicts for stale writes
+- [x] Add merge outcomes, batch writes and transaction rollback tests
 
 ## Service schemas and database composition
 - [x] Define service schemas (`ServiceSchema`, `SchemaSource`) as collections of tables, subqueries (with declared table dependencies), views, etc. to build the full schema for a service

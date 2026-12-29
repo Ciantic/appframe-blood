@@ -1,0 +1,334 @@
+namespace invoice_service
+
+priv const MUT_T1: str = "11111111-1111-7111-8111-111111111111"
+priv const MUT_T2: str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+priv const MUT_I1: str = "55555555-5555-7555-8555-555555555551"
+priv const MUT_I2: str = "55555555-5555-7555-8555-555555555552"
+priv const MUT_I_MISSING: str = "55555555-5555-7555-8555-555555555599"
+
+priv fn setup_mutation_schema() needs { appframe.DbSession } fails { appframe.DbError } {
+    appframe.DbSession.exec_script("CREATE TABLE \"tenant\" (\"id\" text NOT NULL PRIMARY KEY);")?
+    appframe.DbSession.exec_script(invoice_schema().ddl(appframe.Dialect.Sqlite))?
+    appframe.DbSession.exec_script("INSERT INTO \"tenant\" (\"id\") VALUES ('${MUT_T1}'), ('${MUT_T2}');")?
+}
+
+priv fn mut_tenant(raw: str) -> TenantId fails { std.Malformed } {
+    TenantId { value: appframe.UuidV7.parse(raw)? }
+}
+
+priv fn mut_invoice_id(raw: str) -> InvoiceId fails { std.Malformed } {
+    InvoiceId { value: appframe.UuidV7.parse(raw)? }
+}
+
+priv fn is_conflict_at<T>(res: Result<T, appframe.DbError>, expected_index: u64) -> bool {
+    match res {
+        .Err(appframe.DbError.Conflict { index, message }) => index == expected_index && !message.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn fetch_invoices() -> Vec<Invoice> needs { appframe.DbSession } fails { appframe.DbError } {
+    Invoice.query().order_by([Invoice.fields().created_at__order.asc()]).fetch_all()?
+}
+
+test "typed insert applies Blood UUIDv7 and SQLite database defaults" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+
+            let inserted: Vec<Invoice> = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                Invoice.insert([Invoice.Insert { tenant_id: t1 }])
+                    .with_defaults(.Sqlite)?
+                    .execute_full()?
+            }
+            assert inserted.len() == 1u64
+            let row = inserted[0]
+            assert row.id.value.text().starts_with("00000000-0000-7")
+            assert row.tenant_id == t1
+            assert row.version == RowVersion { value: 0i64 }
+            assert row.number is .None
+            assert row.notes is .None
+            assert row.net_amount == Money { value: "0.00" }
+            assert row.tax_amount == Money { value: "0.00" }
+            assert row.total_amount == Money { value: "0.00" }
+            assert !row.created_at.value.is_empty()
+            assert !row.updated_at.value.is_empty()
+
+            let fetched = fetch_invoices()?
+            assert fetched.len() == 1u64
+            assert fetched[0].id == row.id
+            assert fetched[0].version == RowVersion { value: 0i64 }
+        }
+    }
+}
+
+test "typed patch distinguishes omitted, set, and clear with returning projection" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+            let i1 = mut_invoice_id(MUT_I1)?
+
+            let seeded: Vec<Invoice> = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                Invoice.insert([
+                    Invoice.Insert {
+                        id: .Some(i1),
+                        tenant_id: t1,
+                        number: .Some("INV-10"),
+                        language: .Some("en"),
+                        notes: .Some("draft"),
+                    },
+                ])
+                    .with_defaults(.Sqlite)?
+                    .execute_full()?
+            }
+            assert seeded.len() == 1u64
+            assert seeded[0].id == i1
+            assert seeded[0].version == RowVersion { value: 0i64 }
+
+            // `number` omitted (Unchanged), `language` Set, `notes` Clear.
+            let results: Vec<appframe.MutationResult> = Invoice.patch([
+                Invoice.Patch {
+                    id: i1,
+                    tenant_id: t1,
+                    version: RowVersion { value: 0i64 },
+                    language: .Set { value: "fi" },
+                    notes: .Clear,
+                },
+            ])
+                .returning([.Number, .Version])
+                .execute()?
+            assert results.len() == 1u64
+            assert results[0].action == appframe.MutationAction.Updated
+            assert results[0].row.get_view("number") is .Some(num) && num.as_str() == .Some("INV-10")
+            assert results[0].row.get_view("version") is .Some(ver) && ver.as_i64() == .Some(1i64)
+            assert results[0].row.get_view("id").is_none()
+            assert results[0].row.get_view("tenant_id").is_none()
+            assert results[0].row.get_view("language").is_none()
+            assert results[0].row.get_view("notes").is_none()
+
+            let after = fetch_invoices()?
+            assert after.len() == 1u64
+            assert after[0].number == .Some("INV-10")
+            assert after[0].language == .Some("fi")
+            assert after[0].notes is .None
+            assert after[0].version == RowVersion { value: 1i64 }
+        }
+    }
+}
+
+test "typed patch and delete reject stale version, wrong tenant, and missing row" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+            let t2 = mut_tenant(MUT_T2)?
+            let i1 = mut_invoice_id(MUT_I1)?
+            let missing = mut_invoice_id(MUT_I_MISSING)?
+
+            let _ = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                Invoice.insert([
+                    Invoice.Insert {
+                        id: .Some(i1),
+                        tenant_id: t1,
+                        number: .Some("INV-GUARD"),
+                        notes: .Some("keep"),
+                    },
+                ])
+                    .with_defaults(.Sqlite)?
+                    .execute_full()?
+            }
+
+            let stale_patch = try Invoice.patch([
+                Invoice.Patch {
+                    id: i1,
+                    tenant_id: t1,
+                    version: RowVersion { value: 9i64 },
+                    notes: .Set { value: "stale" },
+                },
+            ]).execute()
+            assert is_conflict_at(stale_patch, 0u64)
+
+            let wrong_tenant_patch = try Invoice.patch([
+                Invoice.Patch {
+                    id: i1,
+                    tenant_id: t2,
+                    version: RowVersion { value: 0i64 },
+                    notes: .Set { value: "cross-tenant" },
+                },
+            ]).execute()
+            assert is_conflict_at(wrong_tenant_patch, 0u64)
+
+            let missing_patch = try Invoice.patch([
+                Invoice.Patch {
+                    id: missing,
+                    tenant_id: t1,
+                    version: RowVersion { value: 0i64 },
+                    notes: .Set { value: "missing" },
+                },
+            ]).execute()
+            assert is_conflict_at(missing_patch, 0u64)
+
+            let stale_del = try Invoice.delete([
+                Invoice.Delete { id: i1, tenant_id: t1, version: RowVersion { value: 9i64 } },
+            ]).execute()
+            assert is_conflict_at(stale_del, 0u64)
+
+            let wrong_tenant_del = try Invoice.delete([
+                Invoice.Delete { id: i1, tenant_id: t2, version: RowVersion { value: 0i64 } },
+            ]).execute()
+            assert is_conflict_at(wrong_tenant_del, 0u64)
+
+            let missing_del = try Invoice.delete([
+                Invoice.Delete { id: missing, tenant_id: t1, version: RowVersion { value: 0i64 } },
+            ]).execute()
+            assert is_conflict_at(missing_del, 0u64)
+
+            let remaining = fetch_invoices()?
+            assert remaining.len() == 1u64
+            assert remaining[0].number == .Some("INV-GUARD")
+            assert remaining[0].notes == .Some("keep")
+            assert remaining[0].version == RowVersion { value: 0i64 }
+        }
+    }
+}
+
+test "batch mutation rolls back earlier entry when second entry is stale" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+            let i1 = mut_invoice_id(MUT_I1)?
+            let i2 = mut_invoice_id(MUT_I2)?
+
+            let _ = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                Invoice.insert([
+                    Invoice.Insert { id: .Some(i1), tenant_id: t1, number: .Some("INV-A") },
+                    Invoice.Insert { id: .Some(i2), tenant_id: t1, number: .Some("INV-B") },
+                ])
+                    .with_defaults(.Sqlite)?
+                    .execute_full()?
+            }
+
+            let patch_err = try Invoice.patch([
+                Invoice.Patch {
+                    id: i1,
+                    tenant_id: t1,
+                    version: RowVersion { value: 0i64 },
+                    number: .Set { value: "INV-A-MOD" },
+                    notes: .Set { value: "should-rollback" },
+                },
+                Invoice.Patch {
+                    id: i2,
+                    tenant_id: t1,
+                    version: RowVersion { value: 99i64 },
+                    notes: .Set { value: "stale" },
+                },
+            ]).execute()
+            assert is_conflict_at(patch_err, 1u64)
+
+            let after_patch = fetch_invoices()?
+            assert after_patch.len() == 2u64
+            assert after_patch[0].id == i1
+            assert after_patch[0].number == .Some("INV-A")
+            assert after_patch[0].notes is .None
+            assert after_patch[0].version == RowVersion { value: 0i64 }
+            assert after_patch[1].id == i2
+            assert after_patch[1].number == .Some("INV-B")
+            assert after_patch[1].version == RowVersion { value: 0i64 }
+
+            let del_err = try Invoice.delete([
+                Invoice.Delete { id: i1, tenant_id: t1, version: RowVersion { value: 0i64 } },
+                Invoice.Delete { id: i2, tenant_id: t1, version: RowVersion { value: 99i64 } },
+            ]).execute()
+            assert is_conflict_at(del_err, 1u64)
+
+            let after_del = fetch_invoices()?
+            assert after_del.len() == 2u64
+        }
+    }
+}
+
+test "typed delete removes matching row and returns Deleted action" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+            let i1 = mut_invoice_id(MUT_I1)?
+
+            let _ = provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                Invoice.insert([
+                    Invoice.Insert { id: .Some(i1), tenant_id: t1, number: .Some("INV-DEL") },
+                ])
+                    .with_defaults(.Sqlite)?
+                    .execute_full()?
+            }
+
+            let deleted: Vec<appframe.MutationResult> = Invoice.delete([
+                Invoice.Delete { id: i1, tenant_id: t1, version: RowVersion { value: 0i64 } },
+            ]).execute()?
+            assert deleted.len() == 1u64
+            assert deleted[0].action == appframe.MutationAction.Deleted
+
+            let remaining = fetch_invoices()?
+            assert remaining.is_empty()
+        }
+    }
+}
+
+test "versioned merge never falls back to insert on a guard mismatch" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            setup_mutation_schema()?
+            let t1 = mut_tenant(MUT_T1)?
+            let i1 = mut_invoice_id(MUT_I1)?
+            let entry = Invoice.Insert { id: .Some(i1), tenant_id: t1, number: .Some("A") }
+            let created = Invoice.merge([entry.clone()]).returning([.Version]).execute()?
+            assert created[0].action == .Inserted
+            assert is_conflict_at(try Invoice.merge([entry]).execute(), 0)
+            let change = Invoice.Insert {
+                id: .Some(i1), tenant_id: t1, version: .Some(RowVersion { value: 0 }), number: .Some("B"),
+            }
+            let updated = Invoice.merge([change.clone()]).returning([.Number, .Version]).execute()?
+            assert updated[0].action == .Updated
+            assert updated[0].row.encode() == r#"{"number":"B","version":1}"#
+            assert is_conflict_at(try Invoice.merge([change.clone()]).execute(), 0)
+            change.id = .Some(mut_invoice_id(MUT_I_MISSING)?)
+            assert is_conflict_at(try Invoice.merge([change]).execute(), 0)
+            assert fetch_invoices()?.len() == 1
+        }
+    }
+}
+
+test "invoice SQL plans bind guards after changes and use the dialect's defaults" {
+    let tenant = mut_tenant(MUT_T1)?
+    let id = mut_invoice_id(MUT_I1)?
+    let insert = Invoice.insert([Invoice.Insert { tenant_id: tenant }]).returning([.Id])
+    let pg = insert.plan(.Postgres)?
+    assert pg[0].statement.sql == r#"INSERT INTO "invoice" ("tenant_id") VALUES ($1) RETURNING "id""#
+    assert pg[0].statement.params[0].sql_type == "uuid"
+    assert (try insert.plan(.Sqlite)).is_err()
+    let patch = Invoice.patch([Invoice.Patch {
+        id, tenant_id: tenant, version: RowVersion { value: 7 }, notes: .Set { value: "O'Brien" },
+    }]).returning([.Version])
+    let plan = patch.plan(.Postgres)?
+    assert plan[0].statement.sql == r#"UPDATE "invoice" SET "notes" = $1, "updated_at" = CURRENT_TIMESTAMP, "version" = "version" + 1 WHERE "id" = $2 AND "tenant_id" = $3 AND "version" = $4 RETURNING "version""#
+    assert plan[0].statement.params[0].value == .Str("O'Brien")
+    assert plan[0].statement.params[3].value.as_i64() == .Some(7)
+    let delete = Invoice.delete([Invoice.Delete { id, tenant_id: tenant, version: RowVersion { value: 8 } }])
+    let sql = delete.returning([.Id]).plan(.Sqlite)?
+    assert sql[0].statement.sql == r#"DELETE FROM "invoice" WHERE "id" = ? AND "tenant_id" = ? AND "version" = ? RETURNING "id""#
+}

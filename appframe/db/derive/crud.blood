@@ -8,6 +8,7 @@
 ///
 /// All-in-one convenience derive for table models:
 /// - `appframe.Table`  -> `{T}.meta` + `Query` + `Insert` + `Patch` + `Delete`
+///   + static `{T}.insert`, `{T}.patch`, `{T}.delete`, `{T}.merge`
 namespace appframe
 
 @deriver(
@@ -101,6 +102,13 @@ pub trait Delete {}
         "struct {T}.Patch",
         "struct {T}.Key",
         "struct {T}.Delete",
+        "fn {T}.insert",
+        "fn {T}.patch",
+        "fn {T}.delete",
+        "fn {T}.merge",
+        "impl appframe.MutationInput for {T}.Insert",
+        "impl appframe.MutationInput for {T}.Patch",
+        "impl appframe.MutationInput for {T}.Delete",
     ],
     forward_derives: ["{T}.Select", "{T}.Insert", "{T}.Patch", "{T}.Key", "{T}.Delete"],
     uses: [
@@ -111,6 +119,7 @@ pub trait Delete {}
         push_col, push_fk, push_unique, push_index, push_relation, push_str,
         Selected, str_eq, str_push,
         Queryable, TypedQuery, TypedQuery.new, accepts_json,
+        MutationInput, write_patch_field, Mutation, build_insert, build_patch, build_delete, build_merge,
         FromRow, FromSelectRow, DbRowSet, DbError, QueryProjection,
         decode_cell, decode_array_cell, decode_opt_array_cell,
         decode_select_cell, decode_select_array_cell, decode_select_opt_array_cell,
@@ -532,15 +541,12 @@ priv fn dm_emit_patch_item(
     let u_field_patch = std.meta.declared_use(s, "std.FieldPatch")?
     let fields: Vec<std.meta.StructField> = []
     for c in plan.columns {
-        if !dm_col_is_writable(c) {
-            continue
-        }
         if c.primary_key || c.tenant || c.version {
             fields.push(std.meta.StructField {
                 name: c.name.clone(),
                 ty: c.field_ty,
             })
-        } else if !c.created_at && !c.updated_at {
+        } else if dm_col_is_writable(c) && !c.created_at && !c.updated_at {
             let fp_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_field_patch, args: [c.inner_ty] })
             let dflt = dm_enum_typed(mut b, u_field_patch, [c.inner_ty], "Unchanged", [])
             fields.push(std.meta.StructField {
@@ -610,6 +616,109 @@ priv fn dd_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 
+priv fn dm_emit_mutation_input(
+    mut b: std.meta.Builder, s: std.meta.Schema, plan: PlannedModel, ty: std.meta.Ty, kind: WriteKind,
+) -> std.meta.Item fails { std.meta.Refused } {
+    let input = std.meta.declared_use(s, "appframe.MutationInput")?
+    let field = std.meta.declared_use(s, "appframe.projected_obj_field")?
+    let patch = std.meta.declared_use(s, "appframe.write_patch_field")?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let body = std.meta.push_expr(mut b, std.meta.ExprNode.Unit)
+    let i = plan.columns.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let c = plan.columns[i]
+        let guard = c.primary_key || c.tenant || c.version
+        let fn_field = field
+        let arg_ty = c.field_ty
+        if kind == .Insert {
+            if !dm_col_is_writable(c) { continue }
+            if c.nullable || c.auto_increment != "None" || dm_has_col_default(c) {
+                arg_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [c.inner_ty] })
+            }
+        } else if !guard {
+            if kind == .Delete || !dm_col_is_writable(c) || c.created_at || c.updated_at { continue }
+            fn_field = patch
+            arg_ty = c.inner_ty
+        }
+        let value = std.meta.push_expr(mut b, std.meta.ExprNode.Field {
+            base: std.meta.param(mut b, 0u32), field: c.name.clone(),
+        })
+        let call = dm_call_typed(mut b, fn_field, [arg_ty], [
+            dm_inout(std.meta.param(mut b, 1u32)), dm_read(dm_str(mut b, c.name)), dm_read(value),
+        ])
+        body = dm_let(mut b, "_dm_stmt", unit, call, body)
+    }
+    std.meta.Item.Impl {
+        trait_def: input, self_type: ty,
+        fns: [std.meta.ImplFn { name: "write_fields", overflow: .Default, body }],
+    }
+}
+
+priv fn dm_emit_mutation_fn(
+    mut b: std.meta.Builder,
+    model_name: str,
+    method_name: str,
+    col_ty: std.meta.Ty,
+    model_ty: std.meta.Ty,
+    entry_ty: std.meta.Ty,
+    u_mutation: std.meta.Def,
+    fn_builder: std.meta.Def,
+) -> std.meta.Item {
+    let entries_ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: entry_ty })
+    let ret_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: u_mutation, args: [col_ty, model_ty] })
+    let body = dm_call_typed(mut b, fn_builder, [col_ty, model_ty, entry_ty], [
+        dm_read(std.meta.param(mut b, 0u32)),
+    ])
+    std.meta.Item.Fn {
+        name: "${model_name}.${method_name}",
+        params: [std.meta.ParamSig {
+            name: "entries",
+            ty: entries_ty,
+            convention: .Read,
+            attrs: [],
+            refined: .None,
+        }],
+        return_type: ret_ty,
+        needs: [],
+        overflow: .Default,
+        body,
+    }
+}
+
+priv fn dm_emit_mutation_fns(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    plan: PlannedModel,
+    col_idx: u64,
+    insert_idx: u64,
+    patch_idx: u64,
+    delete_idx: u64,
+) -> Vec<std.meta.Item> fails { std.meta.Refused } {
+    let u_mutation = std.meta.declared_use(s, "appframe.Mutation")?
+    let fn_insert = std.meta.declared_use(s, "appframe.build_insert")?
+    let fn_patch = std.meta.declared_use(s, "appframe.build_patch")?
+    let fn_delete = std.meta.declared_use(s, "appframe.build_delete")?
+    let fn_merge = std.meta.declared_use(s, "appframe.build_merge")?
+
+    let model_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let col_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: col_idx })
+    let insert_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: insert_idx })
+    let patch_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: patch_idx })
+    let delete_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: delete_idx })
+
+    [
+        dm_emit_mutation_fn(mut b, plan.short_name, "insert", col_ty, model_ty, insert_ty, u_mutation, fn_insert),
+        dm_emit_mutation_fn(mut b, plan.short_name, "patch", col_ty, model_ty, patch_ty, u_mutation, fn_patch),
+        dm_emit_mutation_fn(mut b, plan.short_name, "delete", col_ty, model_ty, delete_ty, u_mutation, fn_delete),
+        dm_emit_mutation_fn(mut b, plan.short_name, "merge", col_ty, model_ty, insert_ty, u_mutation, fn_merge),
+        dm_emit_mutation_input(mut b, s, plan, insert_ty, .Insert)?,
+        dm_emit_mutation_input(mut b, s, plan, patch_ty, .Patch)?,
+        dm_emit_mutation_input(mut b, s, plan, delete_ty, .Delete)?,
+    ]
+}
+
 priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let plan = dm_plan_model(mut b, s)?
@@ -618,12 +727,19 @@ priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
     }
     let items: Vec<std.meta.Item> = []
     items.push(dm_emit_meta_fn(mut b, s, plan)?)
+    let col_idx = items.len()
     for it in move dm_emit_query_items(mut b, s, plan, 1u64)? {
         items.push(move it)
     }
+    let insert_idx = items.len()
     items.push(dm_emit_insert_item(mut b, s, plan)?)
+    let patch_idx = items.len()
     items.push(dm_emit_patch_item(mut b, s, plan)?)
+    let delete_idx = items.len() + 1u64
     for it in move dm_emit_delete_items(plan)? {
+        items.push(move it)
+    }
+    for it in move dm_emit_mutation_fns(mut b, s, plan, col_idx, insert_idx, patch_idx, delete_idx)? {
         items.push(move it)
     }
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }

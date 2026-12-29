@@ -1,0 +1,36 @@
+namespace appframe
+
+test "write plans preserve native arrays on PostgreSQL and JSON text on SQLite" {
+    let patch = TestSearch.patch([TestSearch.Patch {
+        id: 8, title: .Clear, tags: .Set { value: ["blue", "white"] },
+    }]).returning([.Tags])
+    let pg = patch.plan(.Postgres)?
+    assert pg[0].statement.sql == r#"UPDATE "test_search" SET "title" = $1, "tags" = $2 WHERE "id" = $3 RETURNING "tags""#
+    assert pg[0].statement.params[0].value.is_null()
+    assert pg[0].statement.params[1].sql_type == "text[]"
+    assert pg[0].statement.params[1].value is .List { .. }
+    let lite = patch.plan(.Sqlite)?
+    assert lite[0].statement.params[1].value == .Str(r#"["blue","white"]"#)
+}
+
+@derive(std.Json, Table)
+@Model(
+    table: "group",
+    spec: """
+        primary_key: (account, item)
+        write_guards: (account, zone)
+    """,
+)
+pub struct GuardedItem {
+    pub account: i64,
+    pub item: i64,
+    pub zone: str,
+    pub label: str,
+}
+
+test "composite keys and overlapping write guards are bound exactly once" {
+    let plan = GuardedItem.delete([GuardedItem.Delete { account: 1, item: 2, zone: "eu" }])
+        .returning([.Item]).plan(.Postgres)?
+    assert plan[0].statement.sql == r#"DELETE FROM "group" WHERE "account" = $1 AND "item" = $2 AND "zone" = $3 RETURNING "item""#
+    assert plan[0].statement.params.len() == 3
+}

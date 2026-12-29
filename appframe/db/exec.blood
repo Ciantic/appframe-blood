@@ -134,10 +134,11 @@ pub service DbSession {
     fn introspect() -> LiveSchema fails { DbError }
 }
 
+/// The callback returns an owned result so it cannot borrow session-local data.
 /// Runs `body` inside a named SQL savepoint, rolling back and releasing it on failure.
 pub fn with_savepoint<T>(
     name: str,
-    body: || -> T from { body } fails E,
+    body: || -> T from {} fails E,
 ) -> T needs { DbSession } fails { DbError, E } {
     let sp = name.clone()
     DbSession.savepoint(sp)?
@@ -154,10 +155,11 @@ pub fn with_savepoint<T>(
     value
 }
 
+/// The callback returns an owned result, including decoded mutation rows.
 /// Runs `body` inside a transaction (or a nested savepoint when already inside a transaction).
 pub fn with_transaction<T>(
     immediate: bool,
-    body: || -> T from { body } fails E,
+    body: || -> T from {} fails E,
 ) -> T needs { DbSession } fails { DbError, E } {
     if DbSession.in_transaction() {
         return with_savepoint("appframe_sp", body)?

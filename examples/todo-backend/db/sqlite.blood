@@ -39,42 +39,37 @@ priv fn db_get_todo(id: i64) -> Todo needs { appframe.DbSession, appframe.QueryA
     rows[0].clone()
 }
 
-priv fn id_param(id: i64) -> appframe.SqlParam {
-    appframe.SqlParam { sql_type: "integer", value: .from_i64(id) }
-}
-
-priv fn title_param(title: str) -> appframe.SqlParam {
-    appframe.SqlParam { sql_type: "text", value: .Str(title.clone()) }
-}
-
-priv fn write_todo(sql: str, params: [appframe.SqlParam], missing: TodoError) -> Todo needs { appframe.DbSession } fails { TodoError } {
-    let rows = try { appframe.DbSession.returning(sql, params)? } catch { e => fail db_error(e) }
-    if rows.is_empty() { fail missing.clone() }
-    try { appframe.FromRow.from_row<Todo>(rows, 0u64)? } catch { e => fail db_error(e) }
+priv fn write_todo(mutation: appframe.Mutation<Todo.Column, Todo>) -> Todo needs { appframe.DbSession } fails { TodoError } {
+    let rows = try { mutation.execute_full()? } catch {
+        appframe.DbError.Conflict { .. } => fail TodoError.NotFound,
+        e => fail db_error(e),
+    }
+    rows[0].clone()
 }
 
 priv fn db_create_todo(body: CreateTodo) -> Todo needs { appframe.DbSession } fails { TodoError } {
     if body.title.trim().is_empty() { fail TodoError.InvalidTitle }
-    write_todo(
-        "INSERT INTO todos (title, done) VALUES (?, 0) RETURNING id, title, done;",
-        [title_param(body.title)], TodoError.Db { message: "insert returned no row" },
-    )?
+    write_todo(Todo.insert([Todo.Insert { title: body.title.clone() }]))?
 }
 
 priv fn db_update_todo(id: i64, body: UpdateTodo) -> Todo needs { appframe.DbSession, appframe.QueryAuthorizer } fails { TodoError } {
-    let current = db_get_todo(id)?
-    let title = body.title ?? current.title
-    if title.trim().is_empty() { fail TodoError.InvalidTitle }
-    let done = appframe.SqlParam { sql_type: "integer", value: .Bool(body.done ?? current.done) }
-    write_todo(
-        "UPDATE todos SET title = ?, done = ? WHERE id = ? RETURNING id, title, done;",
-        [title_param(title), done, id_param(id)], TodoError.NotFound,
-    )?
+    // Preserve the original no-op behavior for an empty PATCH.
+    if body.title.is_none() && body.done.is_none() { return db_get_todo(id)? }
+    let patch = Todo.Patch { id }
+    if body.title is .Some(title) {
+        if title.trim().is_empty() { fail TodoError.InvalidTitle }
+        patch.title = .Set { value: title.clone() }
+    }
+    if body.done is .Some(done) { patch.done = .Set { value: done } }
+    // Returning a Todo still requires the read grant, even without a pre-read.
+    let graph = appframe.QueryGraph.new().add<Todo.Column>()
+    let _ = authorize_todos(graph, Todo.query(), appframe.QueryLimits {})?
+    write_todo(Todo.patch([patch]))?
 }
 
 priv fn db_delete_todo(id: i64) needs { appframe.DbSession } fails { TodoError } {
-    let changed = try {
-        appframe.DbSession.exec("DELETE FROM todos WHERE id = ?;", [id_param(id)])?
-    } catch { e => fail db_error(e) }
-    if changed == 0i64 { fail TodoError.NotFound }
+    let _ = try { Todo.delete([Todo.Delete { id }]).returning([.Id]).execute()? } catch {
+        appframe.DbError.Conflict { .. } => fail TodoError.NotFound,
+        e => fail db_error(e),
+    }
 }
