@@ -1,0 +1,8 @@
+namespace = "backend_example"
+generated_id_start = 1000
+generated_id_end = 1999
+
+[[services]]
+namespace = "invoice_service"
+source = "../invoice-service"
+database_slot = "business"

@@ -24,6 +24,10 @@ priv fn placeholder_sent_id() -> InvoiceSentId {
     }
 }
 
+/// @route post "/api/invoices/send"
+/// @operation_id "sendInvoice"
+/// @tenant_permission "invoice:send"
+/// @transactional
 /// Sends a batch of invoices and returns placeholder sent IDs matching the input length.
 pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> needs { appframe.DbSession } {
     let placeholder = placeholder_sent_id()

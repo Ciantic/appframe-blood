@@ -3,7 +3,6 @@ namespace backend_example
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_BATCH: u32 = 2u32
 pub const ROUTE_CLOCK_STREAM: u32 = 3u32
-pub const ROUTE_SEND_INVOICE: u32 = 4u32
 pub const ROUTE_CUSTOMER_INVOICE_SUMMARIES: u32 = 5u32
 
 pub const SELLER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(100u32)
@@ -81,8 +80,6 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
         .with_batchable(false)
         .without_ws_rpc()
         .with_require_auth()
-    let send_invoice_meta = appframe.json_array_route_meta<invoice_service.SendInvoice, invoice_service.InvoiceSentId>("sendInvoice", true)
-        .add_scoped_permission("invoice:send")
     let summary_meta = appframe.crud_query_meta(
         graph,
         "CustomerInvoiceSummary",
@@ -104,7 +101,7 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
     r = add_model_crud_routes(move r, "/api/invoices", INVOICE_IDS, graph, "Invoice", "invoices")?
     r = add_model_crud_routes(move r, "/api/invoice-rows", INVOICE_ROW_IDS, graph, "InvoiceRow", "invoiceRows")?
     r = appframe.ApiRouter.add_http(move r, ROUTE_CUSTOMER_INVOICE_SUMMARIES, .Get, "/api/customer-invoice-summaries", move summary_meta)?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_SEND_INVOICE, .Post, "/api/invoices/send", move send_invoice_meta)?
+    r = register_generated_routes(move r)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_HEALTH, .Get, "/health", move health_meta)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_BATCH, .Post, "/api/batch", move batch_meta)?
     r = appframe.ApiRouter.add_stream(move r, ROUTE_CLOCK_STREAM, "/ws/clock", move clock_meta)?
@@ -127,10 +124,8 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
         if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
             return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
         }
-        if route_id == ROUTE_SEND_INVOICE {
-            let invoices = req.json<Vec<invoice_service.SendInvoice>>()?
-            appframe.authorize_tenant_items(invoices.view_of(), "invoice:send")?
-            return appframe.ApiResponse.ok_json(invoice_service.send_invoice(invoices.view_of()))
+        if dispatch_generated_route(route_id, req)? is .Some(res) {
+            return res
         }
         if appframe.crud_try_dispatch<
             invoice_service.Seller.Column,
