@@ -1,230 +1,385 @@
-/// PostgreSQL `DbSession` provider backed by a serialized `pg.Conn` handle.
+/// PostgreSQL `DbSession` provider backed by a pooled [[PgDb]] handle.
 namespace appframe.postgres
 
-/// Shareable handle to a PostgreSQL connection with a 1-permit session gate so concurrent
-/// `PgSession` scopes cannot interleave statements or transactions.
-pub linear struct PgDb {
-    priv store: std.sync.Shared<std.sync.Mutex<pg.Conn>>,
-    priv gate: std.sync.Shared<std.sync.Semaphore>,
+priv fn exec_control_conn(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
 }
 
-/// Wraps an already-open `pg.Conn`.
-pub fn PgDb.from_conn(move conn: pg.Conn) -> PgDb {
-    PgDb {
-        store: std.sync.Shared.new_mutex(move conn),
-        gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
-    }
-}
-
-/// Connects to PostgreSQL using `config`.
-pub fn PgDb.connect(
-    config: pg.Config,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
-    let conn = try {
-        pg.connect(config)?
-    } catch {
-        e => fail map_error(e),
-    }
-    PgDb.from_conn(move conn)
-}
-
-/// Parses a `postgres://` or `postgresql://` URL and connects to PostgreSQL.
-pub fn PgDb.connect_url(
-    url: str,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
-    let config = try {
-        pg.Config.from_url(url)?
-    } catch {
-        e => fail map_error(e),
-    }
-    PgDb.connect(config)?
-}
-
-pub fn PgDb.share(db: PgDb) -> PgDb {
-    PgDb {
-        store: db.store.share(),
-        gate: db.gate.share(),
-    }
-}
-
-pub fn PgDb.close(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
-    let PgDb { store, gate } = move db
-    std.sync.Shared.release(move gate)
-    std.sync.Shared.release_mutex_with(move store) { move conn =>
-        pg.Conn.close(move conn)
-    }
-}
-
-pub fn PgDb.exec_script(db: PgDb, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
-    }
-}
-
-pub fn PgDb.introspect(
-    db: PgDb,
-    schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        introspect_postgres(mut conn, schema_name)?
-    }
-}
-
-pub fn PgDb.acquire_gate(db: PgDb) {
-    std.sync.Shared.with(db.gate) { sem =>
-        sem.acquire(1u64)
-    }
-}
-
-pub fn PgDb.release_gate(db: PgDb) needs { std.sys.Net, std.sys.Poll } {
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        if conn.tx_status() != pg.TxStatus.Idle {
-            let _ = try conn.simple_query("ROLLBACK")
-        }
-    }
-    std.sync.Shared.with(db.gate) { sem =>
-        sem.release(1u64)
-    }
-}
-
-priv fn exec_control(db: PgDb, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
-    }
-}
-
-pub fn PgDb.query(
-    db: PgDb,
+priv fn query_conn(
+    mut conn: pg.Conn,
     sql: str,
     params: [appframe.SqlParam],
 ) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let bound = encode_params(params)?
-    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
-        try {
-            conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
-        } catch {
-            e => fail map_error(e),
-        }
+    let raw = try {
+        conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
+    } catch {
+        e => fail map_error(e),
     }
     decode_query_result(raw)?
 }
 
-pub fn PgDb.exec(
-    db: PgDb,
+priv fn exec_conn(
+    mut conn: pg.Conn,
     sql: str,
     params: [appframe.SqlParam],
 ) -> i64 needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let bound = encode_params(params)?
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        try {
-            conn.exec(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
-        } catch {
-            e => fail map_error(e),
-        }
+    try {
+        conn.exec(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
+    } catch {
+        e => fail map_error(e),
     }
 }
 
+/// Runs a one-shot SQL script on a leased connection from `db`.
+pub fn PgDb.exec_script(
+    db: PgDb,
+    sql: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = PgDb.acquire(db)?
+    defer PgDb.release(move lease)
+    exec_control_conn(mut lease.conn, sql)?
+}
+
+/// Introspects `schema_name` using a leased connection from `db`.
+pub fn PgDb.introspect(
+    db: PgDb,
+    schema_name: str = "public",
+) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = PgDb.acquire(db)?
+    defer PgDb.release(move lease)
+    introspect_postgres(mut lease.conn, schema_name)?
+}
+
+/// Runs a one-shot parameterized query on a leased connection from `db`.
+pub fn PgDb.query(
+    db: PgDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = PgDb.acquire(db)?
+    defer PgDb.release(move lease)
+    query_conn(mut lease.conn, sql, params)?
+}
+
+/// Runs a one-shot parameterized statement on a leased connection from `db`.
+pub fn PgDb.exec(
+    db: PgDb,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = PgDb.acquire(db)?
+    defer PgDb.release(move lease)
+    exec_conn(mut lease.conn, sql, params)?
+}
+
+/// Runs a one-shot parameterized `RETURNING` statement on a leased connection from `db`.
 pub fn PgDb.returning(
     db: PgDb,
     sql: str,
     params: [appframe.SqlParam],
+) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = PgDb.acquire(db)?
+    defer PgDb.release(move lease)
+    query_conn(mut lease.conn, sql, params)?
+}
+
+/// Runs a parameterized query on `lease`.
+pub fn PgLease.query(
+    mut lease: PgLease,
+    sql: str,
+    params: [appframe.SqlParam],
 ) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    let bound = encode_params(params)?
-    let raw = std.sync.Shared.with_mutex(db.store) { mut conn =>
-        try {
-            conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
-        } catch {
-            e => fail map_error(e),
+    query_conn(mut lease.conn, sql, params)?
+}
+
+/// Runs a parameterized statement on `lease`.
+pub fn PgLease.exec(
+    mut lease: PgLease,
+    sql: str,
+    params: [appframe.SqlParam],
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_conn(mut lease.conn, sql, params)?
+}
+
+/// Runs a SQL control script on `lease`.
+pub fn PgLease.exec_script(
+    mut lease: PgLease,
+    sql: str,
+) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    exec_control_conn(mut lease.conn, sql)?
+}
+
+/// Introspects `schema_name` on `lease`.
+pub fn PgLease.introspect(
+    mut lease: PgLease,
+    schema_name: str = "public",
+) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+    introspect_postgres(mut lease.conn, schema_name)?
+}
+
+/// Reports whether `lease` currently has an open PostgreSQL transaction.
+pub fn PgLease.in_transaction(lease: PgLease) -> bool {
+    lease.conn.tx_status() != pg.TxStatus.Idle
+}
+
+priv fn new_empty_lease_slot() -> std.sync.Mutex<Option<PgLease>> {
+    std.sync.Mutex.new(.None)
+}
+
+priv fn new_lease_slot(move lease: PgLease) -> std.sync.Mutex<Option<PgLease>> {
+    std.sync.Mutex.new(.Some(move lease))
+}
+
+priv fn take_lease(slot: view std.sync.Mutex<Option<PgLease>>) -> Option<PgLease> {
+    slot.with { mut opt =>
+        std.Option.take(mut opt)
+    }
+}
+
+priv fn slot_in_transaction(slot: view std.sync.Mutex<Option<PgLease>>) -> bool {
+    slot.with { mut opt =>
+        match opt {
+            .None => false,
+            .Some(lease) => lease.conn.tx_status() != pg.TxStatus.Idle,
         }
     }
-    decode_query_result(raw)?
 }
 
-pub fn PgDb.in_transaction(db: PgDb) -> bool needs { std.sys.Net, std.sys.Poll } {
-    std.sync.Shared.with_mutex(db.store) { mut conn =>
-        conn.tx_status() != pg.TxStatus.Idle
+priv fn put_lease(
+    slot: view std.sync.Mutex<Option<PgLease>>,
+    move lease: PgLease,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let displaced = slot.with { mut opt =>
+        std.mem.replace(mut opt, .Some(move lease))
+    }
+    match move displaced {
+        .Some(old) => PgDb.release(move old),
+        .None => (),
     }
 }
 
-pub fn PgDb.begin(db: PgDb, immediate: bool) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    let _ = immediate
-    exec_control(db, "BEGIN")?
+priv fn with_session_conn<T: ?Discard>(
+    db: PgDb,
+    slot: view std.sync.Mutex<Option<PgLease>>,
+    body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = match take_lease(slot) {
+        .Some(existing) => existing,
+        .None => PgDb.acquire(db)?,
+    }
+    let result = body(mut lease.conn)
+    put_lease(slot, move lease)
+    match result {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
 }
 
-pub fn PgDb.commit(db: PgDb) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    exec_control(db, "COMMIT")?
+priv fn release_session_slot(
+    move slot: std.sync.Mutex<Option<PgLease>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let maybe_lease = std.sync.Mutex.into_inner(move slot)
+    match move maybe_lease {
+        .Some(lease) => PgDb.release(move lease),
+        .None => (),
+    }
 }
 
-pub fn PgDb.rollback(db: PgDb) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    exec_control(db, "ROLLBACK")?
+priv fn with_owned_lease<T: ?Discard>(
+    slot: view std.sync.Mutex<Option<PgLease>>,
+    body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { appframe.DbError } {
+    let .Some(lease) = take_lease(slot) else {
+        fail appframe.DbError.Driver { message: "session lease already released" }
+    }
+    let result = body(mut lease.conn)
+    put_lease(slot, move lease)
+    match result {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
 }
 
-pub fn PgDb.savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    exec_control(db, "SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
-}
-
-pub fn PgDb.release_savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    exec_control(db, "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
-}
-
-pub fn PgDb.rollback_to_savepoint(db: PgDb, name: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
-    exec_control(db, "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")?
-}
-
-/// Provides `appframe.DbSession` for PostgreSQL using `db`, isolating the session for its scope.
-pub layer PgSession(db: PgDb): appframe.DbSession needs { std.sys.Net, std.sys.Poll } {
-    let _acquired: () = PgDb.acquire_gate(db)
-    defer PgDb.release_gate(db)
+/// Provides `appframe.DbSession` for PostgreSQL using `db` with lazy connection checkout.
+///
+/// The first database operation acquires a single [[PgLease]] from `db` and pins that connection
+/// for the entire scope so outer and nested `with_transaction` calls always share it. When the
+/// scope exits, any uncommitted transaction is rolled back and the connection is returned to the pool.
+pub layer PgSession(db: PgDb): appframe.DbSession needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let lease_slot: std.sync.Mutex<Option<PgLease>> = new_empty_lease_slot()
+    defer release_session_slot(move lease_slot)
+    let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 
     fn dialect() -> appframe.Dialect {
         appframe.Dialect.Postgres
     }
 
     fn query(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
-        db.query(sql, params)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try query_conn(mut conn, sql, params)
+        }?
     }
 
     fn exec(sql: str, params: [appframe.SqlParam]) -> i64 fails { appframe.DbError } {
-        db.exec(sql, params)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_conn(mut conn, sql, params)
+        }?
     }
 
     fn returning(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
-        db.returning(sql, params)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try query_conn(mut conn, sql, params)
+        }?
     }
 
     fn exec_script(sql: str) -> () fails { appframe.DbError } {
-        exec_control(db, sql)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, sql)
+        }?
     }
 
     fn in_transaction() -> bool {
-        db.in_transaction()
+        slot_in_transaction(lease_slot)
     }
 
     fn begin(immediate: bool) -> () fails { appframe.DbError } {
-        db.begin(immediate)?
+        let _ = immediate
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "BEGIN")
+        }?
     }
 
     fn commit() -> () fails { appframe.DbError } {
-        db.commit()?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "COMMIT")
+        }?
     }
 
     fn rollback() -> () fails { appframe.DbError } {
-        db.rollback()?
+        let .Some(lease) = take_lease(lease_slot) else {
+            return ()
+        }
+        let result = try exec_control_conn(mut lease.conn, "ROLLBACK")
+        put_lease(lease_slot, move lease)
+        match result {
+            .Ok(()) => (),
+            .Err(err) => fail err,
+        }
     }
 
     fn savepoint(name: str) -> () fails { appframe.DbError } {
-        db.savepoint(name)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
     }
 
     fn release_savepoint(name: str) -> () fails { appframe.DbError } {
-        db.release_savepoint(name)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
     }
 
     fn rollback_to_savepoint(name: str) -> () fails { appframe.DbError } {
-        db.rollback_to_savepoint(name)?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
+    }
+
+    fn next_savepoint_id() -> u64 {
+        sp_seq.fetch_add(1u64, .Relaxed) + 1u64
     }
 
     fn introspect() -> appframe.LiveSchema fails { appframe.DbError } {
-        db.introspect("public")?
+        with_session_conn(db, lease_slot) { mut conn =>
+            try introspect_postgres(mut conn, "public")
+        }?
+    }
+}
+
+/// Provides `appframe.DbSession` over an already-acquired [[PgLease]], releasing it on exit.
+pub layer PgConnSession(move lease: PgLease): appframe.DbSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lease_slot: std.sync.Mutex<Option<PgLease>> = new_lease_slot(move lease)
+    defer release_session_slot(move lease_slot)
+    let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn dialect() -> appframe.Dialect {
+        appframe.Dialect.Postgres
+    }
+
+    fn query(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try query_conn(mut conn, sql, params)
+        }?
+    }
+
+    fn exec(sql: str, params: [appframe.SqlParam]) -> i64 fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_conn(mut conn, sql, params)
+        }?
+    }
+
+    fn returning(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try query_conn(mut conn, sql, params)
+        }?
+    }
+
+    fn exec_script(sql: str) -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, sql)
+        }?
+    }
+
+    fn in_transaction() -> bool {
+        slot_in_transaction(lease_slot)
+    }
+
+    fn begin(immediate: bool) -> () fails { appframe.DbError } {
+        let _ = immediate
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "BEGIN")
+        }?
+    }
+
+    fn commit() -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "COMMIT")
+        }?
+    }
+
+    fn rollback() -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "ROLLBACK")
+        }?
+    }
+
+    fn savepoint(name: str) -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
+    }
+
+    fn release_savepoint(name: str) -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
+    }
+
+    fn rollback_to_savepoint(name: str) -> () fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try exec_control_conn(mut conn, "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+        }?
+    }
+
+    fn next_savepoint_id() -> u64 {
+        sp_seq.fetch_add(1u64, .Relaxed) + 1u64
+    }
+
+    fn introspect() -> appframe.LiveSchema fails { appframe.DbError } {
+        with_owned_lease(lease_slot) { mut conn =>
+            try introspect_postgres(mut conn, "public")
+        }?
     }
 }

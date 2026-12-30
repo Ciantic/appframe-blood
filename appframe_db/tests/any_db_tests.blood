@@ -34,7 +34,7 @@ test "AnyDb connects sqlite::memory:, applies DDL, verifies, scopes, and runs CR
         assert db.dialect() == appframe.Dialect.Sqlite
 
         let shared = db.share()
-        defer AnyDb.close(move shared)
+        defer AnyDb.release_handle(move shared)
         assert shared.dialect() == appframe.Dialect.Sqlite
 
         let notes_svc = appframe.ServiceSchema.new("notes").add_model(AnyNote.meta())
@@ -128,6 +128,134 @@ test "AnyDb.connect rejects unsupported URL schemes with DbError.Driver" {
         assert_connect_driver_err("mysql://localhost/db")
         assert_connect_driver_err("sqlite://")
         assert_connect_driver_err("sqlite:")
+    }
+}
+
+test "AnyDb.connect_with rejects invalid PgPoolConfig without a live server" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let bad_cfg = appframe.postgres.PgPoolConfig { max_connections: 0u64 }
+        match try AnyDb.connect_with("postgres://localhost/appframe_invalid", bad_cfg) {
+            .Ok(db) => {
+                AnyDb.close(move db)
+                assert false
+            },
+            .Err(appframe.DbError.Driver { .. }) => (),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv fn insert_note_atomic(
+    id: i64,
+    title: str,
+    should_fail: bool,
+) -> () needs { appframe.DbSession } fails { appframe.DbError } {
+    appframe.with_transaction(false) {
+        let _ = AnyNote.insert([
+            AnyNote.Insert { id, title: title.clone() },
+        ]).execute_full()?
+        if should_fail {
+            fail appframe.DbError.Driver { message: "abort nested savepoint" }
+        }
+    }?
+}
+
+test "AnySession supports nested savepoints and reusable DbSession helpers" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let db = AnyDb.connect("sqlite::memory:")?
+        defer AnyDb.close(move db)
+
+        let notes_svc = appframe.ServiceSchema.new("notes").add_model(AnyNote.meta())
+        let combined = appframe.DatabaseSchema.combine([notes_svc])?
+        let bound = appframe.BoundDatabase.new(combined)?
+
+        provide { AnySession(db) } {
+            bound.apply_ddl()?
+            // Standalone call of the reusable helper (level 1 transaction).
+            insert_note_atomic(1i64, "standalone", false)?
+        }
+
+        // 3 levels deep: outer (level 1) -> middle (level 2) -> failing inner (level 3) + sibling (level 3).
+        provide { AnySession(db) } {
+            appframe.with_transaction(db.dialect() == appframe.Dialect.Sqlite) {
+                let _ = AnyNote.insert([
+                    AnyNote.Insert { id: 2i64, title: "outer" },
+                ]).execute_full()?
+
+                appframe.with_transaction(false) {
+                    let _ = AnyNote.insert([
+                        AnyNote.Insert { id: 3i64, title: "middle" },
+                    ]).execute_full()?
+
+                    let failed_inner: Result<(), appframe.DbError> = try insert_note_atomic(4i64, "rolled_back", true)
+                    assert failed_inner.is_err()
+
+                    insert_note_atomic(5i64, "sibling", false)?
+                }?
+            }?
+        }
+
+        provide { AnySession(db) } {
+            let rows: Vec<AnyNote> = AnyNote.query().fetch_all()?
+            assert rows.len() == 4u64
+            let seen_1 = false
+            let seen_2 = false
+            let seen_3 = false
+            let seen_5 = false
+            for row in rows {
+                if row.id == 1i64 && row.title == "standalone" {
+                    seen_1 = true
+                } else if row.id == 2i64 && row.title == "outer" {
+                    seen_2 = true
+                } else if row.id == 3i64 && row.title == "middle" {
+                    seen_3 = true
+                } else if row.id == 5i64 && row.title == "sibling" {
+                    seen_5 = true
+                } else {
+                    assert false
+                }
+            }
+            assert seen_1 && seen_2 && seen_3 && seen_5
+        }
+    }
+}
+
+test "AnyDb.release_handle drops a shared clone without closing the original handle" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let db = AnyDb.connect("sqlite::memory:")?
+        defer AnyDb.close(move db)
+
+        let shared = db.share()
+        AnyDb.release_handle(move shared)
+
+        provide { AnySession(db) } {
+            let rs = appframe.DbSession.query("SELECT 1", [])?
+            assert rs.len() == 1u64
+        }
     }
 }
 

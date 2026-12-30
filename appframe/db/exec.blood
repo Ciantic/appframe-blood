@@ -131,6 +131,7 @@ pub service DbSession {
     fn savepoint(name: str) -> () fails { DbError }
     fn release_savepoint(name: str) -> () fails { DbError }
     fn rollback_to_savepoint(name: str) -> () fails { DbError }
+    fn next_savepoint_id() -> u64
     fn introspect() -> LiveSchema fails { DbError }
 }
 
@@ -162,7 +163,7 @@ pub fn with_transaction<T>(
     body: || -> T from {} fails E,
 ) -> T needs { DbSession } fails { DbError, E } {
     if DbSession.in_transaction() {
-        return with_savepoint("appframe_sp", body)?
+        return with_savepoint("appframe_sp_${DbSession.next_savepoint_id()}", body)?
     }
     DbSession.begin(immediate)?
     let committed = false

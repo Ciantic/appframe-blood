@@ -1,0 +1,437 @@
+/// Connection pool for PostgreSQL (`pg.Conn`) with bounded concurrency and lifecycle checks.
+namespace appframe.postgres
+
+/// Configuration governing [[PgDb]] connection pooling behavior.
+@derive(Copy, Eq, Show)
+pub struct PgPoolConfig {
+    /// Maximum number of open connections managed by the pool (checked out + idle).
+    pub max_connections: u64 = 16u64,
+    /// Number of idle connections warmed eagerly when connecting with `connect_with`.
+    pub min_idle: u64 = 0u64,
+    /// Maximum time in milliseconds to wait for a connection permit before failing.
+    pub acquire_timeout_ms: u64 = 30_000u64,
+    /// Maximum idle duration in milliseconds before a connection is closed (`0` disables expiry).
+    pub idle_timeout_ms: u64 = 600_000u64,
+    /// Maximum total lifetime in milliseconds before a connection is recycled (`0` disables expiry).
+    pub max_lifetime_ms: u64 = 1_800_000u64,
+    /// When `true`, runs non-blocking `pg.Conn.check_idle()` before handing out a pooled connection.
+    pub test_before_acquire: bool = true,
+}
+
+/// Returns the default [[PgPoolConfig]].
+pub fn PgPoolConfig.default() -> PgPoolConfig {
+    PgPoolConfig {}
+}
+
+/// Validates pool sizing invariants.
+pub fn PgPoolConfig.validate(cfg: PgPoolConfig) fails { appframe.DbError } {
+    if cfg.max_connections == 0u64 {
+        fail appframe.DbError.Driver { message: "invalid pool config: max_connections must be > 0" }
+    }
+    if cfg.min_idle > cfg.max_connections {
+        fail appframe.DbError.Driver {
+            message: "invalid pool config: min_idle (${cfg.min_idle}) exceeds max_connections (${cfg.max_connections})",
+        }
+    }
+}
+
+/// Snapshot of current [[PgDb]] pool state.
+@derive(Copy, Eq, Show)
+pub struct PgPoolStats {
+    pub max_connections: u64,
+    pub open_connections: u64,
+    pub idle_connections: u64,
+    pub closed: bool,
+}
+
+priv linear struct IdleConn {
+    conn: pg.Conn,
+    created_at_ns: u64,
+    last_used_ns: u64,
+}
+
+priv linear struct PoolInner {
+    dial_config: Option<pg.Config>,
+    pool_config: PgPoolConfig,
+    idle: Vec<IdleConn>,
+    open_count: u64,
+    closed: bool,
+}
+
+/// Shareable handle to a bounded PostgreSQL connection pool.
+///
+/// The internal mutex is only ever held for fast stack pops/pushes and counter updates;
+/// network I/O (`pg.connect`, `check_idle`, `ROLLBACK`, `pg.Conn.close`) always runs outside the lock.
+pub linear struct PgDb {
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+}
+
+/// Checked-out PostgreSQL connection lease tied to its owning pool.
+///
+/// Return it with [[PgDb.release]] so any uncommitted transaction is rolled back and the
+/// pool permit is always released.
+pub linear struct PgLease {
+    pub conn: pg.Conn,
+    pub created_at_ns: u64,
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+}
+
+priv fn clone_pg_config(cfg: pg.Config) -> pg.Config {
+    pg.Config {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+        database: cfg.database.clone(),
+        sslmode: cfg.sslmode,
+        application_name: cfg.application_name.clone(),
+        options: cfg.options.clone(),
+        connect_timeout_ms: cfg.connect_timeout_ms,
+        max_cached_stmts: cfg.max_cached_stmts,
+        max_queued_notifications: cfg.max_queued_notifications,
+        max_queued_notices: cfg.max_queued_notices,
+        max_pipeline_rx_bytes: cfg.max_pipeline_rx_bytes,
+        prepare: cfg.prepare,
+    }
+}
+
+priv fn ms_to_duration(ms: u64) -> std.time.Duration {
+    let max_ms: u64 = (std.i64.MAX.to_u64()) / 1_000_000u64
+    if ms >= max_ms {
+        std.time.nanos(std.i64.MAX.to_u64())
+    } else {
+        std.time.millis(ms.to_i64())
+    }
+}
+
+priv fn is_expired(now_ns: u64, since_ns: u64, timeout_ms: u64) -> bool {
+    if timeout_ms == 0u64 || now_ns <= since_ns {
+        return false
+    }
+    if timeout_ms > std.u64.MAX / 1_000_000u64 {
+        return false
+    }
+    (now_ns - since_ns) >= (timeout_ms * 1_000_000u64)
+}
+
+priv fn close_idle_conns(move conns: Vec<IdleConn>) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with(move conns) { move ic =>
+        let IdleConn { conn, created_at_ns: _, last_used_ns: _ } = move ic
+        pg.Conn.close(move conn)
+    }
+}
+
+priv fn release_inner(move inner: std.sync.Shared<std.sync.Mutex<PoolInner>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let PoolInner { dial_config: _, pool_config: _, idle, open_count: _, closed: _ } = move st
+        close_idle_conns(move idle)
+    }
+}
+
+priv fn release_one_permit(permits: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(permits) { sem =>
+        sem.release(1u64)
+    }
+}
+
+priv fn decrement_open(inner: std.sync.Shared<std.sync.Mutex<PoolInner>>) {
+    std.sync.Shared.with_mutex(inner) { mut st =>
+        if st.open_count > 0u64 {
+            st.open_count = st.open_count - 1u64
+        }
+    }
+}
+
+/// Wraps an already-open `pg.Conn` as a single-connection, non-dialing pool.
+pub fn PgDb.from_conn(move conn: pg.Conn) -> PgDb {
+    let pool_config = PgPoolConfig {
+        max_connections: 1u64,
+        min_idle: 0u64,
+        acquire_timeout_ms: 30_000u64,
+        idle_timeout_ms: 0u64,
+        max_lifetime_ms: 0u64,
+        test_before_acquire: true,
+    }
+    let idle: Vec<IdleConn> = [IdleConn { conn, created_at_ns: 0u64, last_used_ns: 0u64 }]
+    let inner = PoolInner {
+        dial_config: .None,
+        pool_config,
+        idle,
+        open_count: 1u64,
+        closed: false,
+    }
+    PgDb {
+        inner: std.sync.Shared.new_mutex(move inner),
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+    }
+}
+
+/// Connects to PostgreSQL using `config` and default pool settings.
+pub fn PgDb.connect(
+    config: pg.Config,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    PgDb.connect_with(config, PgPoolConfig.default())?
+}
+
+/// Validates `pool_config` and connects to PostgreSQL, warming `min_idle` connections (or 1
+/// connection when `min_idle == 0`) so bad host/credentials fail eagerly.
+pub fn PgDb.connect_with(
+    config: pg.Config,
+    pool_config: PgPoolConfig,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    PgPoolConfig.validate(pool_config)?
+    let warm_count: u64 = if pool_config.min_idle > 0u64 { pool_config.min_idle } else { 1u64 }
+    let idle: Vec<IdleConn> = []
+    let i: u64 = 0u64
+    while i < warm_count {
+        let conn = match try pg.connect(clone_pg_config(config)) {
+            .Ok(c) => c,
+            .Err(e) => {
+                close_idle_conns(move idle)
+                fail map_error(e)
+            },
+        }
+        let now_ns = std.sys.Clock.now()
+        idle.push(IdleConn { conn, created_at_ns: now_ns, last_used_ns: now_ns })
+        i = i + 1u64
+    }
+    let inner = PoolInner {
+        dial_config: .Some(clone_pg_config(config)),
+        pool_config,
+        idle,
+        open_count: warm_count,
+        closed: false,
+    }
+    PgDb {
+        inner: std.sync.Shared.new_mutex(move inner),
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(pool_config.max_connections)),
+    }
+}
+
+/// Parses a `postgres://` or `postgresql://` URL and connects using default pool settings.
+pub fn PgDb.connect_url(
+    url: str,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    PgDb.connect_url_with(url, PgPoolConfig.default())?
+}
+
+/// Parses a `postgres://` or `postgresql://` URL and connects using `pool_config`.
+pub fn PgDb.connect_url_with(
+    url: str,
+    pool_config: PgPoolConfig,
+) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    PgPoolConfig.validate(pool_config)?
+    let config = try {
+        pg.Config.from_url(url)?
+    } catch {
+        e => fail map_error(e),
+    }
+    PgDb.connect_with(config, pool_config)?
+}
+
+/// Returns another handle sharing the same underlying connection pool.
+pub fn PgDb.share(db: PgDb) -> PgDb {
+    PgDb {
+        inner: db.inner.share(),
+        permits: db.permits.share(),
+    }
+}
+
+/// Returns a snapshot of current pool statistics.
+pub fn PgDb.stats(db: PgDb) -> PgPoolStats {
+    std.sync.Shared.with_mutex(db.inner) { mut st =>
+        PgPoolStats {
+            max_connections: st.pool_config.max_connections,
+            open_connections: st.open_count,
+            idle_connections: st.idle.len(),
+            closed: st.closed,
+        }
+    }
+}
+
+/// Releases this handle's reference without marking the pool closed for other handles.
+/// If this is the last remaining reference, all idle connections are closed.
+pub fn PgDb.release_handle(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+    let PgDb { inner, permits } = move db
+    std.sync.Shared.release(move permits)
+    release_inner(move inner)
+}
+
+/// Marks the pool closed, closes all currently idle connections outside the mutex, and releases
+/// this handle's references. Any still-checked-out leases will close their connections on release.
+pub fn PgDb.close(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+    let PgDb { inner, permits } = move db
+    let drained: Vec<IdleConn> = std.sync.Shared.with_mutex(inner) { mut st =>
+        st.closed = true
+        let taken: Vec<IdleConn> = []
+        loop {
+            match try st.idle.pop() {
+                .Ok(ic) => {
+                    if st.open_count > 0u64 {
+                        st.open_count = st.open_count - 1u64
+                    }
+                    taken.push(move ic)
+                },
+                .Err(_) => break,
+            }
+        }
+        taken
+    }
+    close_idle_conns(move drained)
+    std.sync.Shared.release(move permits)
+    release_inner(move inner)
+}
+
+priv enum PopStep {
+    Idle { ic: IdleConn, pool_config: PgPoolConfig },
+    Dial { cfg: pg.Config },
+    Closed,
+    NoDialer,
+}
+
+/// Acquires a healthy connection lease from the pool, waiting up to `acquire_timeout_ms`.
+pub fn PgDb.acquire(
+    db: PgDb,
+) -> PgLease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let (timeout_ms, already_closed) = std.sync.Shared.with_mutex(db.inner) { mut st =>
+        (st.pool_config.acquire_timeout_ms, st.closed)
+    }
+    if already_closed {
+        fail appframe.DbError.Driver { message: "connection pool is closed" }
+    }
+    let got_permit = std.sync.Shared.with(db.permits) { sem =>
+        sem.acquire_timeout(1u64, ms_to_duration(timeout_ms))
+    }
+    if !got_permit {
+        fail appframe.DbError.Driver {
+            message: "timed out acquiring PostgreSQL connection after ${timeout_ms}ms",
+        }
+    }
+    let permit_transferred = false
+    defer {
+        if !permit_transferred {
+            release_one_permit(db.permits)
+        }
+    }
+
+    loop {
+        let step: PopStep = std.sync.Shared.with_mutex(db.inner) { mut st =>
+            if st.closed {
+                PopStep.Closed
+            } else {
+                match try st.idle.pop() {
+                    .Ok(ic) => PopStep.Idle { ic, pool_config: st.pool_config },
+                    .Err(_) => match st.dial_config {
+                        .Some(cfg) => PopStep.Dial { cfg: clone_pg_config(cfg) },
+                        .None => PopStep.NoDialer,
+                    },
+                }
+            }
+        }
+        match step {
+            PopStep.Closed => {
+                fail appframe.DbError.Driver { message: "connection pool is closed" }
+            },
+            PopStep.NoDialer => {
+                fail appframe.DbError.Driver { message: "connection closed" }
+            },
+            PopStep.Idle { ic, pool_config } => {
+                let IdleConn { conn, created_at_ns, last_used_ns } = move ic
+                let now_ns = std.sys.Clock.now()
+                let stale = conn.is_closed()
+                    || is_expired(now_ns, created_at_ns, pool_config.max_lifetime_ms)
+                    || is_expired(now_ns, last_used_ns, pool_config.idle_timeout_ms)
+                let healthy = if stale {
+                    false
+                } else if pool_config.test_before_acquire {
+                    conn.check_idle()
+                } else {
+                    true
+                }
+                if healthy {
+                    permit_transferred = true
+                    return PgLease {
+                        conn,
+                        created_at_ns,
+                        inner: db.inner.share(),
+                        permits: db.permits.share(),
+                    }
+                }
+                pg.Conn.close(move conn)
+                decrement_open(db.inner)
+            },
+            PopStep.Dial { cfg } => {
+                let conn = try {
+                    pg.connect(cfg)?
+                } catch {
+                    e => fail map_error(e),
+                }
+                let created_at_ns = std.sys.Clock.now()
+                let accepted = std.sync.Shared.with_mutex(db.inner) { mut st =>
+                    if st.closed {
+                        false
+                    } else {
+                        st.open_count = st.open_count + 1u64
+                        true
+                    }
+                }
+                if !accepted {
+                    pg.Conn.close(move conn)
+                    fail appframe.DbError.Driver { message: "connection pool is closed" }
+                }
+                permit_transferred = true
+                return PgLease {
+                    conn,
+                    created_at_ns,
+                    inner: db.inner.share(),
+                    permits: db.permits.share(),
+                }
+            },
+        }
+    }
+}
+
+/// Returns `lease` to its pool, rolling back any uncommitted transaction and closing expired or
+/// broken connections outside the mutex. Always releases the pool permit.
+pub fn PgDb.release(move lease: PgLease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PgLease { conn, created_at_ns, inner, permits } = move lease
+    defer {
+        release_one_permit(permits)
+        std.sync.Shared.release(move permits)
+        release_inner(move inner)
+    }
+
+    let discard = false
+    if conn.is_closed() {
+        discard = true
+    } else if conn.tx_status() != pg.TxStatus.Idle {
+        let rb = try conn.simple_query("ROLLBACK")
+        if rb is .Err(_) || conn.is_closed() || conn.tx_status() != pg.TxStatus.Idle {
+            discard = true
+        }
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let to_close: Option<pg.Conn> = if discard {
+        decrement_open(inner)
+        .Some(move conn)
+    } else {
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            if st.closed || is_expired(now_ns, created_at_ns, st.pool_config.max_lifetime_ms) {
+                if st.open_count > 0u64 {
+                    st.open_count = st.open_count - 1u64
+                }
+                .Some(move conn)
+            } else {
+                st.idle.push(IdleConn { conn, created_at_ns, last_used_ns: now_ns })
+                .None
+            }
+        }
+    }
+    match move to_close {
+        .Some(c) => pg.Conn.close(move c),
+        .None => (),
+    }
+}

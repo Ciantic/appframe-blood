@@ -292,6 +292,43 @@ test "parse_pg_catalog and verify_schema verify tables, constraints, generated c
     assert drifts.is_empty()
 }
 
+test "PgPoolConfig default and validation" {
+    let d = PgPoolConfig.default()
+    assert d.max_connections == 16u64
+    assert d.min_idle == 0u64
+    assert d.acquire_timeout_ms == 30_000u64
+    assert d.idle_timeout_ms == 600_000u64
+    assert d.max_lifetime_ms == 1_800_000u64
+    assert d.test_before_acquire
+    PgPoolConfig.validate(d)?
+
+    let zero_max = PgPoolConfig { max_connections: 0u64 }
+    assert (try PgPoolConfig.validate(zero_max)) is .Err(appframe.DbError.Driver { .. })
+
+    let bad_idle = PgPoolConfig { max_connections: 4u64, min_idle: 5u64 }
+    assert (try PgPoolConfig.validate(bad_idle)) is .Err(appframe.DbError.Driver { .. })
+
+    let ok_equal = PgPoolConfig { max_connections: 4u64, min_idle: 4u64 }
+    PgPoolConfig.validate(ok_equal)?
+}
+
+priv fn insert_pool_note(
+    table_name: str,
+    label: str,
+    should_fail: bool,
+) -> i64 needs { appframe.DbSession } fails { appframe.DbError } {
+    appframe.with_transaction(false) {
+        let count = appframe.DbSession.exec(
+            "INSERT INTO \"${table_name}\" (\"label\") VALUES ($1)",
+            [appframe.SqlParam { sql_type: "text", value: .Str { value: label.clone() } }],
+        )?
+        if should_fail {
+            fail appframe.DbError.Driver { message: "forced failure for ${label}" }
+        }
+        count
+    }?
+}
+
 test "live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" {
     provide {
         std.sys.SystemEnv,
@@ -332,5 +369,235 @@ test "live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" 
             assert schema.verify(live, appframe.Dialect.Postgres).is_empty()
             appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"pg_child\"; DROP TABLE IF EXISTS \"pg_parent\";")?
         }
+    }
+}
+
+priv fn concurrent_pid_worker(
+    move db: PgDb,
+    move latch: std.sync.Shared<std.sync.Latch>,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    defer PgDb.release_handle(move db)
+    defer std.sync.Shared.release(move latch)
+    provide { PgSession(db) } {
+        let rs = appframe.DbSession.query("SELECT pg_backend_pid() AS pid", [])?
+        let arrived = std.sync.Shared.with(latch) { l =>
+            l.count_down()
+            l.wait_timeout(std.time.seconds(5i64))
+        }
+        assert arrived
+        match rs.cell(0u64, "pid") {
+            .Some(appframe.DbValue.Int { value }) => value,
+            _ => fail appframe.DbError.Driver { message: "expected int pid" },
+        }
+    }
+}
+
+test "live PostgreSQL pool stats and concurrent sessions have distinct backend PIDs (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    let url_opt = provide { std.sys.SystemEnv } {
+        std.sys.Env.var("APPFRAME_TEST_PG_URL")
+    }
+    let .Some(url) = url_opt else {
+        return ()
+    }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = PgPoolConfig { max_connections: 4u64, min_idle: 2u64 }
+        let db = PgDb.connect_url_with(url, cfg)?
+        defer PgDb.close(move db)
+
+        let st0 = db.stats()
+        assert st0.max_connections == 4u64
+        assert st0.open_connections == 2u64
+        assert st0.idle_connections == 2u64
+        assert !st0.closed
+
+        let db_ch: std.sync.Channel<PgDb> = std.sync.Channel.new(2u64)
+        let latch = std.sync.Shared.new(std.sync.Latch.new(2u64))
+        defer std.sync.Shared.release(move latch)
+        match db_ch.try_send(db.share()) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => PgDb.release_handle(move item),
+            .Err(.Closed { item }) => PgDb.release_handle(move item),
+        }
+        match db_ch.try_send(db.share()) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => PgDb.release_handle(move item),
+            .Err(.Closed { item }) => PgDb.release_handle(move item),
+        }
+        std.sync.Channel.close(db_ch)
+
+        let (res1, res2) = scope {
+            let t1 = fork {
+                let d1 = try {
+                    db_ch.recv()?
+                } catch {
+                    _ => fail appframe.DbError.Driver { message: "channel closed" },
+                }
+                concurrent_pid_worker(move d1, latch.share())?
+            }
+            let t2 = fork {
+                let d2 = try {
+                    db_ch.recv()?
+                } catch {
+                    _ => fail appframe.DbError.Driver { message: "channel closed" },
+                }
+                concurrent_pid_worker(move d2, latch.share())?
+            }
+            let r1 = t1.join()
+            let r2 = t2.join()
+            (r1, r2)
+        }
+        std.sync.Channel.close_drain(move db_ch) { move d =>
+            PgDb.release_handle(move d)
+        }
+        let pid1 = res1?
+        let pid2 = res2?
+        assert pid1 != pid2
+
+        let st_after = db.stats()
+        assert st_after.idle_connections >= 2u64
+        assert !st_after.closed
+    }
+}
+
+test "live PostgreSQL pool exhausts max_connections=1 with timeout and recovers (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let .Some(url) = std.sys.Env.var("APPFRAME_TEST_PG_URL") else {
+            return ()
+        }
+        let cfg = PgPoolConfig {
+            max_connections: 1u64,
+            min_idle: 1u64,
+            acquire_timeout_ms: 100u64,
+        }
+        let db = PgDb.connect_url_with(url, cfg)?
+        defer PgDb.close(move db)
+
+        let lease = PgDb.acquire(db)?
+        match try PgDb.acquire(db) {
+            .Ok(extra) => {
+                PgDb.release(move extra)
+                assert false
+            },
+            .Err(appframe.DbError.Driver { .. }) => (),
+            .Err(_) => assert false,
+        }
+        PgDb.release(move lease)
+
+        let rs = db.query("SELECT 1 AS ok", [])?
+        assert rs.cell(0u64, "ok") is .Some(appframe.DbValue.Int { value: 1i64 })
+    }
+}
+
+test "live PostgreSQL nested transactions and dirty rollback on session exit (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let .Some(url) = std.sys.Env.var("APPFRAME_TEST_PG_URL") else {
+            return ()
+        }
+        let cfg = PgPoolConfig { max_connections: 2u64, min_idle: 1u64 }
+        let db = PgDb.connect_url_with(url, cfg)?
+        defer PgDb.close(move db)
+
+        let table_name = "pg_pool_tx_test"
+        provide { PgSession(db) } {
+            assert !appframe.DbSession.in_transaction()
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"${table_name}\"; CREATE TABLE \"${table_name}\" (id serial PRIMARY KEY, label text NOT NULL);")?
+            let _ = insert_pool_note(table_name, "standalone", false)?
+            appframe.with_transaction(false) {
+                let _ = appframe.DbSession.exec(
+                    "INSERT INTO \"${table_name}\" (\"label\") VALUES ($1)",
+                    [appframe.SqlParam { sql_type: "text", value: .Str { value: "outer" } }],
+                )?
+                let _ = insert_pool_note(table_name, "inner_ok", false)?
+                let failed_inner = try insert_pool_note(table_name, "inner_fail", true)
+                assert failed_inner is .Err(appframe.DbError.Driver { .. })
+                let _ = insert_pool_note(table_name, "sibling_ok", false)?
+            }?
+        }
+
+        // Dirty uncommitted transaction must be rolled back automatically on PgSession exit.
+        provide { PgSession(db) } {
+            appframe.DbSession.exec_script("BEGIN")?
+            assert appframe.DbSession.in_transaction()
+            let _ = appframe.DbSession.exec(
+                "INSERT INTO \"${table_name}\" (\"label\") VALUES ($1)",
+                [appframe.SqlParam { sql_type: "text", value: .Str { value: "dirty" } }],
+            )?
+        }
+
+        provide { PgSession(db) } {
+            assert !appframe.DbSession.in_transaction()
+            let rs = appframe.DbSession.query(
+                "SELECT \"label\" FROM \"${table_name}\" ORDER BY \"id\"",
+                [],
+            )?
+            let labels: Vec<str> = []
+            let i: u64 = 0u64
+            while i < rs.len() {
+                if rs.cell(i, "label") is .Some(appframe.DbValue.Text { value }) {
+                    labels.push(value.clone())
+                }
+                i = i + 1u64
+            }
+            assert labels == ["standalone", "outer", "inner_ok", "sibling_ok"]
+            appframe.DbSession.exec_script("DROP TABLE IF EXISTS \"${table_name}\";")?
+        }
+    }
+}
+
+test "live PostgreSQL PgDb.close drains idle connections and rejects acquire (skipped when APPFRAME_TEST_PG_URL is unset)" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let .Some(url) = std.sys.Env.var("APPFRAME_TEST_PG_URL") else {
+            return ()
+        }
+        let cfg = PgPoolConfig { max_connections: 2u64, min_idle: 2u64 }
+        let db = PgDb.connect_url_with(url, cfg)?
+        let handle = db.share()
+        assert handle.stats().idle_connections == 2u64
+
+        PgDb.close(move db)
+        let closed_stats = handle.stats()
+        assert closed_stats.closed
+        assert closed_stats.idle_connections == 0u64
+        match try PgDb.acquire(handle) {
+            .Ok(extra) => {
+                PgDb.release(move extra)
+                assert false
+            },
+            .Err(appframe.DbError.Driver { .. }) => (),
+            .Err(_) => assert false,
+        }
+        PgDb.release_handle(move handle)
     }
 }

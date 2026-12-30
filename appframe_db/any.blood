@@ -15,15 +15,16 @@ pub fn AnyDb.from_postgres(move db: appframe.postgres.PgDb) -> AnyDb {
     AnyDb.Postgres { db }
 }
 
-/// Connects to SQLite or PostgreSQL based on the URL scheme:
-/// - `postgres://...` / `postgresql://...` -> PostgreSQL
+/// Connects to SQLite or PostgreSQL based on the URL scheme, using `pg_pool_config` for PostgreSQL:
+/// - `postgres://...` / `postgresql://...` -> PostgreSQL connection pool
 /// - `sqlite::memory:` / `sqlite://:memory:` -> in-memory SQLite
 /// - `sqlite://...` / `sqlite:...` -> writable SQLite file
-pub fn AnyDb.connect(
+pub fn AnyDb.connect_with(
     url: str,
+    pg_pool_config: appframe.postgres.PgPoolConfig,
 ) -> AnyDb needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        let db = appframe.postgres.PgDb.connect_url(url)?
+        let db = appframe.postgres.PgDb.connect_url_with(url, pg_pool_config)?
         return AnyDb.Postgres { db }
     }
     if url == "sqlite::memory:" || url == "sqlite://:memory:" {
@@ -49,6 +50,13 @@ pub fn AnyDb.connect(
     fail appframe.DbError.Driver { message: "unsupported database URL: ${url}" }
 }
 
+/// Connects to SQLite or PostgreSQL based on the URL scheme using default PostgreSQL pool settings.
+pub fn AnyDb.connect(
+    url: str,
+) -> AnyDb needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    AnyDb.connect_with(url, appframe.postgres.PgPoolConfig.default())?
+}
+
 pub fn AnyDb.dialect(db: AnyDb) -> appframe.Dialect {
     match db {
         AnyDb.Sqlite { .. } => appframe.Dialect.Sqlite,
@@ -63,6 +71,15 @@ pub fn AnyDb.share(db: AnyDb) -> AnyDb {
     }
 }
 
+/// Releases this handle's reference without closing a shared PostgreSQL pool for other handles.
+pub fn AnyDb.release_handle(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match move db {
+        AnyDb.Sqlite { db: s } => appframe.sqlite.SqliteDb.close(move s),
+        AnyDb.Postgres { db: p } => appframe.postgres.PgDb.release_handle(move p),
+    }
+}
+
+/// Closes this handle (for PostgreSQL, marks the underlying pool closed for all shared handles).
 pub fn AnyDb.close(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match move db {
         AnyDb.Sqlite { db: s } => appframe.sqlite.SqliteDb.close(move s),
@@ -73,7 +90,7 @@ pub fn AnyDb.close(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll
 pub fn AnyDb.exec_script(
     db: AnyDb,
     sql: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     match db {
         AnyDb.Sqlite { db: s } => s.exec_script(sql)?,
         AnyDb.Postgres { db: p } => p.exec_script(sql)?,
@@ -83,7 +100,7 @@ pub fn AnyDb.exec_script(
 pub fn AnyDb.introspect(
     db: AnyDb,
     schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.LiveSchema needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     match db {
         AnyDb.Sqlite { db: s } => s.introspect()?,
         AnyDb.Postgres { db: p } => p.introspect(schema_name)?,
@@ -93,22 +110,98 @@ pub fn AnyDb.introspect(
 priv fn acquire_any_gate(db: AnyDb) {
     match db {
         AnyDb.Sqlite { db: s } => s.acquire_gate(),
-        AnyDb.Postgres { db: p } => p.acquire_gate(),
+        AnyDb.Postgres { .. } => (),
     }
 }
 
-priv fn release_any_gate(db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn release_any_gate(db: AnyDb) needs { std.sys.Fs } {
     match db {
         AnyDb.Sqlite { db: s } => appframe.sqlite.SqliteDb.release_gate(s),
-        AnyDb.Postgres { db: p } => appframe.postgres.PgDb.release_gate(p),
+        AnyDb.Postgres { .. } => (),
     }
 }
 
-/// Provides `appframe.DbSession` by dispatching dynamically to SQLite or PostgreSQL,
-/// holding the underlying handle's 1-permit session gate for the entire scope.
-pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn new_empty_pg_lease_slot() -> std.sync.Mutex<Option<appframe.postgres.PgLease>> {
+    std.sync.Mutex.new(.None)
+}
+
+priv fn take_pg_lease(
+    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+) -> Option<appframe.postgres.PgLease> {
+    slot.with { mut opt =>
+        std.Option.take(mut opt)
+    }
+}
+
+priv fn pg_slot_in_transaction(
+    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+) -> bool {
+    slot.with { mut opt =>
+        match opt {
+            .None => false,
+            .Some(lease) => appframe.postgres.PgLease.in_transaction(lease),
+        }
+    }
+}
+
+priv fn put_pg_lease(
+    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    move lease: appframe.postgres.PgLease,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let displaced = slot.with { mut opt =>
+        std.mem.replace(mut opt, .Some(move lease))
+    }
+    match move displaced {
+        .Some(old) => appframe.postgres.PgDb.release(move old),
+        .None => (),
+    }
+}
+
+priv fn with_pg_session_lease<T: ?Discard>(
+    db: appframe.postgres.PgDb,
+    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    body: |mut appframe.postgres.PgLease| -> Result<T, appframe.DbError> from { body },
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+    let lease = match take_pg_lease(slot) {
+        .Some(existing) => existing,
+        .None => appframe.postgres.PgDb.acquire(db)?,
+    }
+    let result = body(mut lease)
+    put_pg_lease(slot, move lease)
+    match result {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn release_pg_session_slot(
+    move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let maybe_lease = std.sync.Mutex.into_inner(move slot)
+    match move maybe_lease {
+        .Some(lease) => appframe.postgres.PgDb.release(move lease),
+        .None => (),
+    }
+}
+
+priv fn release_any_session(
+    db: AnyDb,
+    move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_pg_session_slot(move slot)
+    release_any_gate(db)
+}
+
+/// Provides `appframe.DbSession` by dispatching dynamically to SQLite or PostgreSQL.
+///
+/// For SQLite, holds the handle's 1-permit session gate for the entire scope.
+/// For PostgreSQL, lazily acquires a single [[appframe.postgres.PgLease]] on the first database
+/// call, pins it for the entire scope, and releases it back to the pool on exit.
+pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let _acquired: () = acquire_any_gate(db)
-    defer release_any_gate(db)
+    let pg_lease_slot: std.sync.Mutex<Option<appframe.postgres.PgLease>> = new_empty_pg_lease_slot()
+    defer release_any_session(db, move pg_lease_slot)
+    let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 
     fn dialect() -> appframe.Dialect {
         db.dialect()
@@ -117,78 +210,118 @@ pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, std.sys.
     fn query(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.query(sql, params)?,
-            AnyDb.Postgres { db: p } => p.query(sql, params)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.query(mut lease, sql, params)
+            }?,
         }
     }
 
     fn exec(sql: str, params: [appframe.SqlParam]) -> i64 fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.exec(sql, params)?,
-            AnyDb.Postgres { db: p } => p.exec(sql, params)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec(mut lease, sql, params)
+            }?,
         }
     }
 
     fn returning(sql: str, params: [appframe.SqlParam]) -> appframe.DbRowSet fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.returning(sql, params)?,
-            AnyDb.Postgres { db: p } => p.returning(sql, params)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.query(mut lease, sql, params)
+            }?,
         }
     }
 
     fn exec_script(sql: str) -> () fails { appframe.DbError } {
-        db.exec_script(sql)?
+        match db {
+            AnyDb.Sqlite { db: s } => s.exec_script(sql)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, sql)
+            }?,
+        }
     }
 
     fn in_transaction() -> bool {
         match db {
             AnyDb.Sqlite { db: s } => s.in_transaction(),
-            AnyDb.Postgres { db: p } => p.in_transaction(),
+            AnyDb.Postgres { .. } => pg_slot_in_transaction(pg_lease_slot),
         }
     }
 
     fn begin(immediate: bool) -> () fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.begin(immediate)?,
-            AnyDb.Postgres { db: p } => p.begin(immediate)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, "BEGIN")
+            }?,
         }
     }
 
     fn commit() -> () fails { appframe.DbError } {
         match db {
-            AnyDb.Sqlite { db: s } => s.commit()? ,
-            AnyDb.Postgres { db: p } => p.commit()? ,
+            AnyDb.Sqlite { db: s } => s.commit()?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, "COMMIT")
+            }?,
         }
     }
 
     fn rollback() -> () fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.rollback()?,
-            AnyDb.Postgres { db: p } => p.rollback()?,
+            AnyDb.Postgres { .. } => {
+                let .Some(lease) = take_pg_lease(pg_lease_slot) else {
+                    return ()
+                }
+                let result = try appframe.postgres.PgLease.exec_script(mut lease, "ROLLBACK")
+                put_pg_lease(pg_lease_slot, move lease)
+                match result {
+                    .Ok(()) => (),
+                    .Err(err) => fail err,
+                }
+            },
         }
     }
 
     fn savepoint(name: str) -> () fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.savepoint(name)?,
-            AnyDb.Postgres { db: p } => p.savepoint(name)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, "SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+            }?,
         }
     }
 
     fn release_savepoint(name: str) -> () fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.release_savepoint(name)?,
-            AnyDb.Postgres { db: p } => p.release_savepoint(name)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, "RELEASE SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+            }?,
         }
     }
 
     fn rollback_to_savepoint(name: str) -> () fails { appframe.DbError } {
         match db {
             AnyDb.Sqlite { db: s } => s.rollback_to_savepoint(name)?,
-            AnyDb.Postgres { db: p } => p.rollback_to_savepoint(name)?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.exec_script(mut lease, "ROLLBACK TO SAVEPOINT ${appframe.ddl_quote_ident(name)}")
+            }?,
         }
     }
 
+    fn next_savepoint_id() -> u64 {
+        sp_seq.fetch_add(1u64, .Relaxed) + 1u64
+    }
+
     fn introspect() -> appframe.LiveSchema fails { appframe.DbError } {
-        db.introspect("public")?
+        match db {
+            AnyDb.Sqlite { db: s } => s.introspect()?,
+            AnyDb.Postgres { db: p } => with_pg_session_lease(p, pg_lease_slot) { mut lease =>
+                try appframe.postgres.PgLease.introspect(mut lease, "public")
+            }?,
+        }
     }
 }

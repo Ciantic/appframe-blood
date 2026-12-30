@@ -8,6 +8,9 @@ priv struct FakeDbState {
     priv begins: u64 = 0u64,
     priv commits: u64 = 0u64,
     priv rollbacks: u64 = 0u64,
+    priv savepoints: Vec<str> = [],
+    priv released_savepoints: Vec<str> = [],
+    priv rolled_back_savepoints: Vec<str> = [],
     priv queries: Vec<str> = [],
     priv checks: Vec<str> = [],
 }
@@ -28,6 +31,8 @@ priv fn close_fake_db(move db: FakeDb) {
 }
 
 priv layer FakeSession(db: FakeDb): DbSession {
+    let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
     fn dialect() -> Dialect {
         std.sync.Shared.with_mutex(db.state) { mut s => s.dialect }
     }
@@ -77,9 +82,18 @@ priv layer FakeSession(db: FakeDb): DbSession {
         }
     }
 
-    fn savepoint(_name: str) -> () fails { DbError } { () }
-    fn release_savepoint(_name: str) -> () fails { DbError } { () }
-    fn rollback_to_savepoint(_name: str) -> () fails { DbError } { () }
+    fn savepoint(name: str) -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.savepoints.push(name.clone()) }
+    }
+    fn release_savepoint(name: str) -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.released_savepoints.push(name.clone()) }
+    }
+    fn rollback_to_savepoint(name: str) -> () fails { DbError } {
+        std.sync.Shared.with_mutex(db.state) { mut s => s.rolled_back_savepoints.push(name.clone()) }
+    }
+    fn next_savepoint_id() -> u64 {
+        sp_seq.fetch_add(1u64, .Relaxed) + 1u64
+    }
     fn introspect() -> LiveSchema fails { DbError } { LiveSchema {} }
 }
 
@@ -289,6 +303,27 @@ test "with_transaction rolls back on failure" {
     assert res is .Err(DbError.Driver { .. })
     std.sync.Shared.with_mutex(db.state) { mut s =>
         assert s.begins == 1u64 && s.commits == 0u64 && s.rollbacks == 1u64
+    }
+}
+
+test "nested with_transaction uses unique savepoint names" {
+    let db = new_fake_db(Dialect.Sqlite, [])
+    defer close_fake_db(move db)
+    provide { FakeSession(db) } {
+        with_transaction(true) {
+            with_transaction(false) {
+                let inner: Result<(), DbError> = try with_transaction(false) {
+                    fail DbError.Driver { message: "inner boom" }
+                }
+                assert inner is .Err(DbError.Driver { .. })
+            }?
+        }?
+    }
+    std.sync.Shared.with_mutex(db.state) { mut s =>
+        assert s.begins == 1u64 && s.commits == 1u64 && s.rollbacks == 0u64
+        assert s.savepoints == ["appframe_sp_1", "appframe_sp_2"]
+        assert s.rolled_back_savepoints == ["appframe_sp_2"]
+        assert s.released_savepoints == ["appframe_sp_2", "appframe_sp_1"]
     }
 }
 

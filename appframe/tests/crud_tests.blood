@@ -70,6 +70,8 @@ priv fn close_crud_fake_db(move db: CrudFakeDb) {
 }
 
 priv layer CrudFakeSession(db: CrudFakeDb): DbSession {
+    let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
     fn dialect() -> Dialect {
         std.sync.Shared.with_mutex(db.state) { mut s => s.dialect }
     }
@@ -96,6 +98,9 @@ priv layer CrudFakeSession(db: CrudFakeDb): DbSession {
     fn savepoint(_name: str) -> () fails { DbError } { () }
     fn release_savepoint(_name: str) -> () fails { DbError } { () }
     fn rollback_to_savepoint(_name: str) -> () fails { DbError } { () }
+    fn next_savepoint_id() -> u64 {
+        sp_seq.fetch_add(1u64, .Relaxed) + 1u64
+    }
     fn introspect() -> LiveSchema fails { DbError } { LiveSchema {} }
 }
 

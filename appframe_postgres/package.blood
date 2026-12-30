@@ -6,5 +6,5 @@ Package {
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Env]
+    test_caps: [.Env, .Scheduler]
 }

@@ -114,6 +114,35 @@ test "SQLite session supports nested savepoints, rollback, and constraint mappin
     }
 }
 
+test "SQLite session supports multi-level nested savepoints with partial rollback" {
+    provide { std.sys.MemFs } {
+        let db = SqliteDb.open_memory()?
+        defer SqliteDb.close(move db)
+        provide { SqliteSession(db) } {
+            appframe.DbSession.exec_script("CREATE TABLE t (id INTEGER PRIMARY KEY);")?
+
+            // 3 levels deep: level 1 inserts 1, level 2 inserts 2, level 3 inserts 3 and fails.
+            // Only row 3 is rolled back; rows 1 and 2 commit.
+            appframe.with_transaction(true) {
+                let _ = appframe.DbSession.exec("INSERT INTO t (id) VALUES (1)", [])?
+                appframe.with_transaction(false) {
+                    let _ = appframe.DbSession.exec("INSERT INTO t (id) VALUES (2)", [])?
+                    let inner: Result<(), appframe.DbError> = try appframe.with_transaction(false) {
+                        let _ = appframe.DbSession.exec("INSERT INTO t (id) VALUES (3)", [])?
+                        fail appframe.DbError.Driver { message: "abort level 3" }
+                    }
+                    assert inner.is_err()
+                }?
+            }?
+
+            let rs = appframe.DbSession.query("SELECT id FROM t ORDER BY id", [])?
+            assert rs.len() == 2u64
+            assert rs.cell_at(0u64, 0u64) == .Some(appframe.DbValue.Int { value: 1i64 })
+            assert rs.cell_at(1u64, 0u64) == .Some(appframe.DbValue.Int { value: 2i64 })
+        }
+    }
+}
+
 test "introspect_sqlite uses table_xinfo to detect virtual generated columns and drift" {
     provide { std.sys.MemFs } {
         let db = SqliteDb.open_memory()?
