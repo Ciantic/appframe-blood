@@ -3,11 +3,13 @@ Package {
     version: "0.1.0"
     entry: "backend_example.main"
     deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "appframe", source: .Path { path: "../../appframe" } }
         Dep { name: "appframe.db", source: .Path { path: "../../appframe_db" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "appframe.http", source: .Path { path: "../../appframe_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "appframe.ws", source: .Path { path: "../../appframe_ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "invoice_service", source: .Path { path: "../invoice-service" } }
         Dep { name: "user_service", source: .Path { path: "../../services/user_service" } }

@@ -116,14 +116,14 @@ priv fn is_expired(now_ns: u64, since_ns: u64, timeout_ms: u64) -> bool {
     (now_ns - since_ns) >= (timeout_ms * 1_000_000u64)
 }
 
-priv fn close_idle_conns(move conns: Vec<IdleConn>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_idle_conns(move conns: Vec<IdleConn>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     std.Vec.drain_with(move conns) { move ic =>
         let IdleConn { conn, created_at_ns: _, last_used_ns: _ } = move ic
         pg.Conn.close(move conn)
     }
 }
 
-priv fn release_inner(move inner: std.sync.Shared<std.sync.Mutex<PoolInner>>) needs { std.sys.Net, std.sys.Poll } {
+priv fn release_inner(move inner: std.sync.Shared<std.sync.Mutex<PoolInner>>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     std.sync.Shared.release_mutex_with(move inner) { move st =>
         let PoolInner { dial_config: _, pool_config: _, idle, open_count: _, closed: _ } = move st
         close_idle_conns(move idle)
@@ -171,7 +171,7 @@ pub fn PgDb.from_conn(move conn: pg.Conn) -> PgDb {
 /// Connects to PostgreSQL using `config` and default pool settings.
 pub fn PgDb.connect(
     config: pg.Config,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> PgDb needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     PgDb.connect_with(config, PgPoolConfig.default())?
 }
 
@@ -180,7 +180,7 @@ pub fn PgDb.connect(
 pub fn PgDb.connect_with(
     config: pg.Config,
     pool_config: PgPoolConfig,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> PgDb needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     PgPoolConfig.validate(pool_config)?
     let warm_count: u64 = if pool_config.min_idle > 0u64 { pool_config.min_idle } else { 1u64 }
     let idle: Vec<IdleConn> = []
@@ -213,7 +213,7 @@ pub fn PgDb.connect_with(
 /// Parses a `postgres://` or `postgresql://` URL and connects using default pool settings.
 pub fn PgDb.connect_url(
     url: str,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> PgDb needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     PgDb.connect_url_with(url, PgPoolConfig.default())?
 }
 
@@ -221,7 +221,7 @@ pub fn PgDb.connect_url(
 pub fn PgDb.connect_url_with(
     url: str,
     pool_config: PgPoolConfig,
-) -> PgDb needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> PgDb needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     PgPoolConfig.validate(pool_config)?
     let config = try {
         pg.Config.from_url(url)?
@@ -253,7 +253,7 @@ pub fn PgDb.stats(db: PgDb) -> PgPoolStats {
 
 /// Releases this handle's reference without marking the pool closed for other handles.
 /// If this is the last remaining reference, all idle connections are closed.
-pub fn PgDb.release_handle(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+pub fn PgDb.release_handle(move db: PgDb) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let PgDb { inner, permits } = move db
     std.sync.Shared.release(move permits)
     release_inner(move inner)
@@ -261,7 +261,7 @@ pub fn PgDb.release_handle(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
 
 /// Marks the pool closed, closes all currently idle connections outside the mutex, and releases
 /// this handle's references. Any still-checked-out leases will close their connections on release.
-pub fn PgDb.close(move db: PgDb) needs { std.sys.Net, std.sys.Poll } {
+pub fn PgDb.close(move db: PgDb) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
     let PgDb { inner, permits } = move db
     let drained: Vec<IdleConn> = std.sync.Shared.with_mutex(inner) { mut st =>
         st.closed = true
@@ -294,7 +294,7 @@ priv enum PopStep {
 /// Acquires a healthy connection lease from the pool, waiting up to `acquire_timeout_ms`.
 pub fn PgDb.acquire(
     db: PgDb,
-) -> PgLease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> PgLease needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let (timeout_ms, already_closed) = std.sync.Shared.with_mutex(db.inner) { mut st =>
         (st.pool_config.acquire_timeout_ms, st.closed)
     }
@@ -395,7 +395,7 @@ pub fn PgDb.acquire(
 
 /// Returns `lease` to its pool, rolling back any uncommitted transaction and closing expired or
 /// broken connections outside the mutex. Always releases the pool permit.
-pub fn PgDb.release(move lease: PgLease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn PgDb.release(move lease: PgLease) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let PgLease { conn, created_at_ns, inner, permits } = move lease
     defer {
         release_one_permit(permits)

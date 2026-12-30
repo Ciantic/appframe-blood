@@ -243,7 +243,7 @@ pub fn run_push_ws_session(
 priv fn drain_outbound_frames(
     move d: http.Duplex,
     out_ch: std.sync.Channel<ServerFrame>,
-) -> (http.Duplex, bool) needs { std.sys.Net } {
+) -> (http.Duplex, bool) needs { tls.Tls, std.sys.Net } {
     loop {
         match out_ch.try_recv() {
             .Ok(frame) => {
@@ -278,6 +278,7 @@ pub fn run_ws_connection_push(
     appframe.ApiStreamDispatch,
     appframe.ApiPushStreamDispatch,
     std.tasks.Tasks,
+    tls.Tls,
     std.sys.Net,
 } {
     let in_ch: std.sync.Channel<str> = std.sync.Channel.new(64u64)

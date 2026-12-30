@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "appframe", source: .Path { path: "../../appframe" } }
-        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "appframe.http", source: .Path { path: "../../appframe_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "appframe.ws", source: .Path { path: "../../appframe_ws" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

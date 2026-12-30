@@ -22,7 +22,7 @@ pub fn AnyDb.from_postgres(move db: appframe.postgres.PgDb) -> AnyDb {
 pub fn AnyDb.connect_with(
     url: str,
     pg_pool_config: appframe.postgres.PgPoolConfig,
-) -> AnyDb needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> AnyDb needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let db = appframe.postgres.PgDb.connect_url_with(url, pg_pool_config)?
         return AnyDb.Postgres { db }
@@ -53,7 +53,7 @@ pub fn AnyDb.connect_with(
 /// Connects to SQLite or PostgreSQL based on the URL scheme using default PostgreSQL pool settings.
 pub fn AnyDb.connect(
     url: str,
-) -> AnyDb needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> AnyDb needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     AnyDb.connect_with(url, appframe.postgres.PgPoolConfig.default())?
 }
 
@@ -72,7 +72,7 @@ pub fn AnyDb.share(db: AnyDb) -> AnyDb {
 }
 
 /// Releases this handle's reference without closing a shared PostgreSQL pool for other handles.
-pub fn AnyDb.release_handle(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+pub fn AnyDb.release_handle(move db: AnyDb) needs { std.sys.Fs, tls.Tls, std.sys.Net, std.sys.Poll } {
     match move db {
         AnyDb.Sqlite { db: s } => appframe.sqlite.SqliteDb.close(move s),
         AnyDb.Postgres { db: p } => appframe.postgres.PgDb.release_handle(move p),
@@ -80,7 +80,7 @@ pub fn AnyDb.release_handle(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std
 }
 
 /// Closes this handle (for PostgreSQL, marks the underlying pool closed for all shared handles).
-pub fn AnyDb.close(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+pub fn AnyDb.close(move db: AnyDb) needs { std.sys.Fs, tls.Tls, std.sys.Net, std.sys.Poll } {
     match move db {
         AnyDb.Sqlite { db: s } => appframe.sqlite.SqliteDb.close(move s),
         AnyDb.Postgres { db: p } => appframe.postgres.PgDb.close(move p),
@@ -90,7 +90,7 @@ pub fn AnyDb.close(move db: AnyDb) needs { std.sys.Fs, std.sys.Net, std.sys.Poll
 pub fn AnyDb.exec_script(
     db: AnyDb,
     sql: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     match db {
         AnyDb.Sqlite { db: s } => s.exec_script(sql)?,
         AnyDb.Postgres { db: p } => p.exec_script(sql)?,
@@ -100,7 +100,7 @@ pub fn AnyDb.exec_script(
 pub fn AnyDb.introspect(
     db: AnyDb,
     schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> appframe.LiveSchema needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     match db {
         AnyDb.Sqlite { db: s } => s.introspect()?,
         AnyDb.Postgres { db: p } => p.introspect(schema_name)?,
@@ -147,7 +147,7 @@ priv fn pg_slot_in_transaction(
 priv fn put_pg_lease(
     slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
     move lease: appframe.postgres.PgLease,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let displaced = slot.with { mut opt =>
         std.mem.replace(mut opt, .Some(move lease))
     }
@@ -161,7 +161,7 @@ priv fn with_pg_session_lease<T: ?Discard>(
     db: appframe.postgres.PgDb,
     slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
     body: |mut appframe.postgres.PgLease| -> Result<T, appframe.DbError> from { body },
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> T needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = match take_pg_lease(slot) {
         .Some(existing) => existing,
         .None => appframe.postgres.PgDb.acquire(db)?,
@@ -176,7 +176,7 @@ priv fn with_pg_session_lease<T: ?Discard>(
 
 priv fn release_pg_session_slot(
     move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let maybe_lease = std.sync.Mutex.into_inner(move slot)
     match move maybe_lease {
         .Some(lease) => appframe.postgres.PgDb.release(move lease),
@@ -187,7 +187,7 @@ priv fn release_pg_session_slot(
 priv fn release_any_session(
     db: AnyDb,
     move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Fs, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     release_pg_session_slot(move slot)
     release_any_gate(db)
 }
@@ -197,7 +197,7 @@ priv fn release_any_session(
 /// For SQLite, holds the handle's 1-permit session gate for the entire scope.
 /// For PostgreSQL, lazily acquires a single [[appframe.postgres.PgLease]] on the first database
 /// call, pins it for the entire scope, and releases it back to the pool on exit.
-pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let _acquired: () = acquire_any_gate(db)
     let pg_lease_slot: std.sync.Mutex<Option<appframe.postgres.PgLease>> = new_empty_pg_lease_slot()
     defer release_any_session(db, move pg_lease_slot)

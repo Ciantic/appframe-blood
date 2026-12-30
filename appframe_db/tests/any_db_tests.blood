@@ -23,6 +23,8 @@ test "AnyDb connects sqlite::memory:, applies DDL, verifies, scopes, and runs CR
     provide {
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -104,7 +106,7 @@ test "AnyDb connects sqlite::memory:, applies DDL, verifies, scopes, and runs CR
 
 priv fn assert_connect_driver_err(
     url: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     match try AnyDb.connect(url) {
         .Ok(db) => {
             AnyDb.close(move db)
@@ -119,6 +121,8 @@ test "AnyDb.connect rejects unsupported URL schemes with DbError.Driver" {
     provide {
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -135,6 +139,8 @@ test "AnyDb.connect_with rejects invalid PgPoolConfig without a live server" {
     provide {
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -172,6 +178,8 @@ test "AnySession supports nested savepoints and reusable DbSession helpers" {
     provide {
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -240,6 +248,8 @@ test "AnyDb.release_handle drops a shared clone without closing the original han
     provide {
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -264,6 +274,8 @@ test "AnyDb live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is un
         std.sys.SystemEnv,
         std.sys.MemFs,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,

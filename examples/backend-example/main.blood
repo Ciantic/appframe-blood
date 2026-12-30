@@ -90,74 +90,76 @@ pub fn main() needs {
     appframe.ApiSpecError,
     appframe.DbError,
 } {
-    let args = std.os.args()
-    let env_dialect = std.sys.Env.var("SCHEMA_DIALECT")
+    provide { crypto.Unaudited, tls.Unaudited } {
+        let args = std.os.args()
+        let env_dialect = std.sys.Env.var("SCHEMA_DIALECT")
 
-    if has_flag(args.view_of(), "--schema") || env_dialect is .Some(_) {
-        let dialect: Option<str> = match flag_value(args.view_of(), "--schema-dialect") {
-            .Some(v) => .Some(v),
-            .None => env_dialect,
+        if has_flag(args.view_of(), "--schema") || env_dialect is .Some(_) {
+            let dialect: Option<str> = match flag_value(args.view_of(), "--schema-dialect") {
+                .Some(v) => .Some(v),
+                .None => env_dialect,
+            }
+            emit_schema_mode(dialect)?
+            return
         }
-        emit_schema_mode(dialect)?
-        return
-    }
 
-    if has_flag(args.view_of(), "--sdk-ts") {
+        if has_flag(args.view_of(), "--sdk-ts") {
+            let router = build_backend_router()?
+            let files = appframe.emit_ts_from_router(router)?
+            match flag_value(args.view_of(), "--sdk-out") {
+                .Some(out_dir) => {
+                    appframe.write_ts(files, out_dir)?
+                    std.sys.Stdio.write_out("Wrote TypeScript SDK files to ${out_dir}\n")?
+                },
+                .None => {
+                    std.sys.Stdio.write_out(
+                        "Generated TypeScript SDK: types.ts (${files.types_ts.len()} B), schemas.ts (${files.schemas_ts.len()} B), operations.ts (${files.operations_ts.len()} B), index.ts (${files.index_ts.len()} B)\n",
+                    )?
+                },
+            }
+            return
+        }
+
+        let db_url = match std.sys.Env.var("DATABASE_URL") {
+            .Some(v) => v,
+            .None => "sqlite::memory:",
+        }
+        let db = appframe.db.AnyDb.connect(db_url)?
+        let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
+        defer {
+            std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
+                appframe.db.AnyDb.close(move inner_db)
+            }
+        }
+
+        let setup_handle = std.sync.Shared.with_mutex(db_cell) { mut d => d.share() }
+        defer appframe.db.AnyDb.release_handle(move setup_handle)
+        let ids = setup_db(setup_handle)?
+
+        let auth = dev_authenticator(ids.user_tenant_id)
         let router = build_backend_router()?
-        let files = appframe.emit_ts_from_router(router)?
-        match flag_value(args.view_of(), "--sdk-out") {
-            .Some(out_dir) => {
-                appframe.write_ts(files, out_dir)?
-                std.sys.Stdio.write_out("Wrote TypeScript SDK files to ${out_dir}\n")?
-            },
-            .None => {
-                std.sys.Stdio.write_out(
-                    "Generated TypeScript SDK: types.ts (${files.types_ts.len()} B), schemas.ts (${files.schemas_ts.len()} B), operations.ts (${files.operations_ts.len()} B), index.ts (${files.index_ts.len()} B)\n",
-                )?
-            },
+        let port = parse_port_env()
+
+        let ws_config = if has_flag(args.view_of(), "--ws-streams-only") {
+            appframe.ws.WsConfig.streams_only()
+        } else {
+            appframe.ws.WsConfig.default()
         }
-        return
-    }
 
-    let db_url = match std.sys.Env.var("DATABASE_URL") {
-        .Some(v) => v,
-        .None => "sqlite::memory:",
-    }
-    let db = appframe.db.AnyDb.connect(db_url)?
-    let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
-    defer {
-        std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
-            appframe.db.AnyDb.close(move inner_db)
+        print_banner(port, ids.tenant_id.value.text())?
+
+        provide {
+            std.tasks.PoolTasks,
+            BackendServerDispatch(db_cell, router, auth),
+            BackendBidiStream,
+            BackendClockStream(0i64, 1000i64),
+            appframe.ws.ApiHttpWsPushExchange(router, "/ws", ROUTE_WS_UPGRADE, ws_config),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            http.serve_exchange(port)?
         }
-    }
-
-    let setup_handle = std.sync.Shared.with_mutex(db_cell) { mut d => d.share() }
-    defer appframe.db.AnyDb.release_handle(move setup_handle)
-    let ids = setup_db(setup_handle)?
-
-    let auth = dev_authenticator(ids.user_tenant_id)
-    let router = build_backend_router()?
-    let port = parse_port_env()
-
-    let ws_config = if has_flag(args.view_of(), "--ws-streams-only") {
-        appframe.ws.WsConfig.streams_only()
-    } else {
-        appframe.ws.WsConfig.default()
-    }
-
-    print_banner(port, ids.tenant_id.value.text())?
-
-    provide {
-        std.tasks.PoolTasks,
-        BackendServerDispatch(db_cell, router, auth),
-        BackendBidiStream,
-        BackendClockStream(0i64, 1000i64),
-        appframe.ws.ApiHttpWsPushExchange(router, "/ws", ROUTE_WS_UPGRADE, ws_config),
-        http.Ticker.None,
-        http.SseHub.None,
-        http.WorkerLane.None,
-        http.PipeLane.None,
-    } {
-        http.serve_exchange(port)?
     }
 }

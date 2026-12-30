@@ -1,7 +1,7 @@
 /// PostgreSQL `DbSession` provider backed by a pooled [[PgDb]] handle.
 namespace appframe.postgres
 
-priv fn exec_control_conn(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+priv fn exec_control_conn(mut conn: pg.Conn, sql: str) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let _ = try { conn.simple_query(sql)? } catch { e => fail map_error(e) }
 }
 
@@ -9,7 +9,7 @@ priv fn query_conn(
     mut conn: pg.Conn,
     sql: str,
     params: [appframe.SqlParam],
-) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.DbRowSet needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let bound = encode_params(params)?
     let raw = try {
         conn.query(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
@@ -23,7 +23,7 @@ priv fn exec_conn(
     mut conn: pg.Conn,
     sql: str,
     params: [appframe.SqlParam],
-) -> i64 needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> i64 needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let bound = encode_params(params)?
     try {
         conn.exec(sql, bound.view_of(), 0u64, pg.PrepareMode.Auto)?
@@ -36,7 +36,7 @@ priv fn exec_conn(
 pub fn PgDb.exec_script(
     db: PgDb,
     sql: str,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = PgDb.acquire(db)?
     defer PgDb.release(move lease)
     exec_control_conn(mut lease.conn, sql)?
@@ -46,7 +46,7 @@ pub fn PgDb.exec_script(
 pub fn PgDb.introspect(
     db: PgDb,
     schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> appframe.LiveSchema needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = PgDb.acquire(db)?
     defer PgDb.release(move lease)
     introspect_postgres(mut lease.conn, schema_name)?
@@ -57,7 +57,7 @@ pub fn PgDb.query(
     db: PgDb,
     sql: str,
     params: [appframe.SqlParam],
-) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> appframe.DbRowSet needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = PgDb.acquire(db)?
     defer PgDb.release(move lease)
     query_conn(mut lease.conn, sql, params)?
@@ -68,7 +68,7 @@ pub fn PgDb.exec(
     db: PgDb,
     sql: str,
     params: [appframe.SqlParam],
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> i64 needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = PgDb.acquire(db)?
     defer PgDb.release(move lease)
     exec_conn(mut lease.conn, sql, params)?
@@ -79,7 +79,7 @@ pub fn PgDb.returning(
     db: PgDb,
     sql: str,
     params: [appframe.SqlParam],
-) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> appframe.DbRowSet needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = PgDb.acquire(db)?
     defer PgDb.release(move lease)
     query_conn(mut lease.conn, sql, params)?
@@ -90,7 +90,7 @@ pub fn PgLease.query(
     mut lease: PgLease,
     sql: str,
     params: [appframe.SqlParam],
-) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.DbRowSet needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     query_conn(mut lease.conn, sql, params)?
 }
 
@@ -99,7 +99,7 @@ pub fn PgLease.exec(
     mut lease: PgLease,
     sql: str,
     params: [appframe.SqlParam],
-) -> i64 needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> i64 needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     exec_conn(mut lease.conn, sql, params)?
 }
 
@@ -107,7 +107,7 @@ pub fn PgLease.exec(
 pub fn PgLease.exec_script(
     mut lease: PgLease,
     sql: str,
-) needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     exec_control_conn(mut lease.conn, sql)?
 }
 
@@ -115,7 +115,7 @@ pub fn PgLease.exec_script(
 pub fn PgLease.introspect(
     mut lease: PgLease,
     schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.LiveSchema needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     introspect_postgres(mut lease.conn, schema_name)?
 }
 
@@ -150,7 +150,7 @@ priv fn slot_in_transaction(slot: view std.sync.Mutex<Option<PgLease>>) -> bool 
 priv fn put_lease(
     slot: view std.sync.Mutex<Option<PgLease>>,
     move lease: PgLease,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let displaced = slot.with { mut opt =>
         std.mem.replace(mut opt, .Some(move lease))
     }
@@ -164,7 +164,7 @@ priv fn with_session_conn<T: ?Discard>(
     db: PgDb,
     slot: view std.sync.Mutex<Option<PgLease>>,
     body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> T needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = match take_lease(slot) {
         .Some(existing) => existing,
         .None => PgDb.acquire(db)?,
@@ -179,7 +179,7 @@ priv fn with_session_conn<T: ?Discard>(
 
 priv fn release_session_slot(
     move slot: std.sync.Mutex<Option<PgLease>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let maybe_lease = std.sync.Mutex.into_inner(move slot)
     match move maybe_lease {
         .Some(lease) => PgDb.release(move lease),
@@ -190,7 +190,7 @@ priv fn release_session_slot(
 priv fn with_owned_lease<T: ?Discard>(
     slot: view std.sync.Mutex<Option<PgLease>>,
     body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
-) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { appframe.DbError } {
+) -> T needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { appframe.DbError } {
     let .Some(lease) = take_lease(slot) else {
         fail appframe.DbError.Driver { message: "session lease already released" }
     }
@@ -207,7 +207,7 @@ priv fn with_owned_lease<T: ?Discard>(
 /// The first database operation acquires a single [[PgLease]] from `db` and pins that connection
 /// for the entire scope so outer and nested `with_transaction` calls always share it. When the
 /// scope exits, any uncommitted transaction is rolled back and the connection is returned to the pool.
-pub layer PgSession(db: PgDb): appframe.DbSession needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer PgSession(db: PgDb): appframe.DbSession needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let lease_slot: std.sync.Mutex<Option<PgLease>> = new_empty_lease_slot()
     defer release_session_slot(move lease_slot)
     let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -299,7 +299,7 @@ pub layer PgSession(db: PgDb): appframe.DbSession needs { std.sys.Net, std.sys.D
 }
 
 /// Provides `appframe.DbSession` over an already-acquired [[PgLease]], releasing it on exit.
-pub layer PgConnSession(move lease: PgLease): appframe.DbSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer PgConnSession(move lease: PgLease): appframe.DbSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let lease_slot: std.sync.Mutex<Option<PgLease>> = new_lease_slot(move lease)
     defer release_session_slot(move lease_slot)
     let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)

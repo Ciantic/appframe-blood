@@ -191,6 +191,8 @@ pub layer BackendServerDispatch(
     auth: DevHeaderAuthenticator,
 ): appframe.ApiDispatch needs {
     std.sys.Fs,
+    crypto.Crypto,
+    tls.Tls,
     std.sys.Net,
     std.sys.Dns,
     std.sys.Poll,

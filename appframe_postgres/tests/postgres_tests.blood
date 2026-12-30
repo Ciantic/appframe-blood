@@ -333,6 +333,8 @@ test "live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" 
     provide {
         std.sys.SystemEnv,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -375,7 +377,7 @@ test "live PostgreSQL integration (skipped when APPFRAME_TEST_PG_URL is unset)" 
 priv fn concurrent_pid_worker(
     move db: PgDb,
     move latch: std.sync.Shared<std.sync.Latch>,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
+) -> i64 needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     defer PgDb.release_handle(move db)
     defer std.sync.Shared.release(move latch)
     provide { PgSession(db) } {
@@ -401,6 +403,8 @@ test "live PostgreSQL pool stats and concurrent sessions have distinct backend P
     }
     provide {
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -471,6 +475,8 @@ test "live PostgreSQL pool exhausts max_connections=1 with timeout and recovers 
     provide {
         std.sys.SystemEnv,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -508,6 +514,8 @@ test "live PostgreSQL nested transactions and dirty rollback on session exit (sk
     provide {
         std.sys.SystemEnv,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -572,6 +580,8 @@ test "live PostgreSQL PgDb.close drains idle connections and rejects acquire (sk
     provide {
         std.sys.SystemEnv,
         std.sys.Net.Live,
+        crypto.Unaudited,
+        tls.Unaudited,
         std.sys.Dns.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,

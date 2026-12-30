@@ -26,7 +26,7 @@ test "backend_example generates TypeScript + Zod SDK for all routes" {
 test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, sendInvoice, and atomic batch rollback" {
     let router = build_backend_router()?
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let db = appframe.db.AnyDb.connect("sqlite::memory:")?
         let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
         defer {
@@ -212,7 +212,7 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
 test "backend_example CRUD insert enforces per-row tenant authorization on batches" {
     let router = build_backend_router()?
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let db = appframe.db.AnyDb.connect("sqlite::memory:")?
         let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
         defer {
@@ -322,7 +322,7 @@ test "backend_example streams async ClockTick events over WebSocket" {
 test "backend_example WS session forwards X-User header for authenticated RPC alongside async clock stream" {
     let router = build_backend_router()?
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let db = appframe.db.AnyDb.connect("sqlite::memory:")?
         let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
         defer {

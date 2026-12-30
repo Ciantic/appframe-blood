@@ -483,7 +483,7 @@ priv fn run_catalog_query(
     mut conn: pg.Conn,
     sql: str,
     schema_name: str,
-) -> appframe.DbRowSet needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.DbRowSet needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let params: Vec<pg.Param> = [pg.Param.text(schema_name)]
     let raw = try {
         conn.query(sql, params.view_of(), 0u64, pg.PrepareMode.Auto)?
@@ -497,7 +497,7 @@ priv fn run_catalog_query(
 pub fn introspect_postgres_catalog(
     mut conn: pg.Conn,
     schema_name: str = "public",
-) -> PgCatalogSnapshot needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> PgCatalogSnapshot needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     let tables_rs = run_catalog_query(mut conn, SQL_TABLES, schema_name)?
     let columns_rs = run_catalog_query(mut conn, SQL_COLUMNS, schema_name)?
     let constraints_rs = run_catalog_query(mut conn, SQL_CONSTRAINTS, schema_name)?
@@ -520,6 +520,6 @@ pub fn introspect_postgres_catalog(
 pub fn introspect_postgres(
     mut conn: pg.Conn,
     schema_name: str = "public",
-) -> appframe.LiveSchema needs { std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
+) -> appframe.LiveSchema needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { appframe.DbError } {
     introspect_postgres_catalog(mut conn, schema_name)?.to_live_schema()
 }

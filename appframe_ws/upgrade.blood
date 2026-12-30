@@ -1,6 +1,6 @@
 namespace appframe.ws
 
-priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { std.sys.Net } {
+priv fn duplex_write_all(move d: http.Duplex, data: [u8]) -> (http.Duplex, bool) needs { tls.Tls, std.sys.Net } {
     let off: u64 = 0u64
     while off < data.len() {
         let (nd, flow) = http.Duplex.write(move d, data[off..data.len()])
@@ -25,7 +25,7 @@ pub fn run_ws_connection(
     config: WsConfig,
     move headers: Vec<appframe.ApiHeader>,
     move detached: http.DetachedConn,
-) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
+) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, tls.Tls, std.sys.Net } {
     let state = WsSessionState.new(move headers)
     run_ws_loop(config, move detached) { text =>
         handle_ws_text(router, config, mut state, text)
@@ -39,7 +39,7 @@ pub fn run_ws_connection_with_auth(
     config: WsConfig,
     move headers: Vec<appframe.ApiHeader>,
     move detached: http.DetachedConn,
-) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, appframe.ApiAuthenticator, std.sys.Net } {
+) needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, appframe.ApiAuthenticator, tls.Tls, std.sys.Net } {
     let state = WsSessionState.new(move headers)
     run_ws_loop(config, move detached) { text =>
         handle_ws_text_with_auth(router, config, mut state, text)
@@ -50,7 +50,7 @@ priv fn run_ws_loop(
     config: WsConfig,
     move detached: http.DetachedConn,
     on_text: (str) -> Vec<str>,
-) needs { std.sys.Net } {
+) needs { tls.Tls, std.sys.Net } {
     let d: http.Duplex = http.Duplex.from_detached(move detached)
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let buffered = d.buffered_view()
@@ -185,7 +185,7 @@ pub layer ApiHttpWsExchange(
     ws_path: str,
     ws_route_id: u32,
     config: WsConfig,
-): http.Exchange needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
+): http.Exchange needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, tls.Tls, std.sys.Net } {
     let next_flight: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let pending_headers: std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>> = new_upgrade_header_store()
 
@@ -230,6 +230,7 @@ pub layer ApiHttpWsPushExchange(
     appframe.ApiStreamDispatch,
     appframe.ApiPushStreamDispatch,
     std.tasks.Tasks,
+    tls.Tls,
     std.sys.Net,
 } {
     let next_flight: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)

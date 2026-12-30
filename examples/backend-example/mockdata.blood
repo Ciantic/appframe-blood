@@ -172,7 +172,7 @@ pub fn seed_mockdata() -> SeedIds needs { appframe.DbSession } fails { appframe.
 /// Initializes the database schema and seeds mock data on an `AnyDb` handle.
 pub fn setup_db(
     db: appframe.db.AnyDb,
-) -> SeedIds needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError, appframe.SchemaError } {
+) -> SeedIds needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError, appframe.SchemaError } {
     provide { appframe.db.AnySession(db) } {
         init_schema()?
         seed_mockdata()?
