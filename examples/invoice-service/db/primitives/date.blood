@@ -4,6 +4,12 @@ namespace invoice_service
 @appframe.Model(pg_type: "date", sqlite_type: "text")
 pub struct Date { pub value: str }
 
+impl appframe.Schema for Date {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("Date", .IsoDate)
+    }
+}
+
 impl std.Json for Date {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         std.json.put_str(mut out, mut at, x.value)

@@ -96,6 +96,39 @@ pub fn chat_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         .add_stream(CHAT_STREAM_HISTORY, "/streams/history", move history_meta)?
 }
 
+/// Persists a single chat message and returns its emitted event payload.
+pub fn post_chat_message(
+    input: ChatInput,
+) -> ChatEvent needs { appframe.DbSession, std.sys.Clock, std.sys.Random } fails { appframe.DbError } {
+    let inserted: Vec<ChatMessage> = ChatMessage.insert([
+        ChatMessage.Insert {
+            sender: input.sender.clone(),
+            text: input.text.clone(),
+        },
+    ])
+        .with_defaults(appframe.DbSession.dialect())?
+        .execute_full()?
+    inserted[0].to_event()
+}
+
+/// Loads up to `limit` most recent chat messages in chronological order.
+pub fn list_chat_history(
+    limit: u32 = 50u32,
+) -> Vec<ChatEvent> needs { appframe.DbSession } fails { appframe.DbError } {
+    let f = ChatMessage.fields()
+    let latest: Vec<ChatMessage> = ChatMessage.query()
+        .order_by([f.sent_at__order.desc(), f.id__order.desc()])
+        .limit(limit)
+        .fetch_all()?
+    let events: Vec<ChatEvent> = Vec.with_capacity(latest.len())
+    let i: u64 = latest.len()
+    while i > 0u64 {
+        i = i - 1u64
+        events.push(latest[i].to_event())
+    }
+    events
+}
+
 /// Stream dispatcher persisting incoming `chat` messages and replaying the latest 50 on `history`.
 pub layer ChatStreamDispatch: appframe.ApiStreamDispatch needs { appframe.DbSession, std.sys.Clock, std.sys.Random } {
     fn handle_stream(
@@ -118,39 +151,24 @@ pub layer ChatStreamDispatch: appframe.ApiStreamDispatch needs { appframe.DbSess
                     .Ok(()) => {},
                     .Err(errs) => fail appframe.validation_errors_to_api(move errs),
                 }
-                let inserted: Vec<ChatMessage> = try {
-                    ChatMessage.insert([
-                        ChatMessage.Insert {
-                            sender: input.sender.clone(),
-                            text: input.text.clone(),
-                        },
-                    ])
-                        .with_defaults(appframe.DbSession.dialect())?
-                        .execute_full()?
+                let event = try {
+                    post_chat_message(input)?
                 } catch {
                     e => fail appframe.db_error_to_api(e),
                 }
-                for row in inserted {
-                    events.push(appframe.StreamEvent.json(row.to_event()))
-                }
+                events.push(appframe.StreamEvent.json(event))
             }
             return events
         }
         if route_id == CHAT_STREAM_HISTORY {
-            let f = ChatMessage.fields()
-            let latest: Vec<ChatMessage> = try {
-                ChatMessage.query()
-                    .order_by([f.sent_at__order.desc(), f.id__order.desc()])
-                    .limit(50u32)
-                    .fetch_all()?
+            let history = try {
+                list_chat_history()?
             } catch {
                 e => fail appframe.db_error_to_api(e),
             }
-            let events: Vec<appframe.StreamEvent> = Vec.with_capacity(latest.len())
-            let i: u64 = latest.len()
-            while i > 0u64 {
-                i = i - 1u64
-                events.push(appframe.StreamEvent.json(latest[i].to_event()))
+            let events: Vec<appframe.StreamEvent> = Vec.with_capacity(history.len())
+            for event in history {
+                events.push(appframe.StreamEvent.json(event))
             }
             return events
         }

@@ -4,3 +4,12 @@ namespace invoice_service
 @std.Json(transparent)
 @appframe.Model(pg_type: "numeric(16,2)", sqlite_type: "text", pg_default: "0", sqlite_default: "'0.00'")
 pub struct Money { pub value: str }
+
+impl appframe.Schema for Money {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive(
+            "Money",
+            appframe.SchemaExpr.regex(.String, "^-?[0-9]+(\\.[0-9]+)?$", ""),
+        )
+    }
+}

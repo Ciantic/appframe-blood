@@ -4,6 +4,12 @@ namespace invoice_service
 @appframe.Model(pg_type: "timestamptz", sqlite_type: "text", pg_default: "now()", sqlite_default: "CURRENT_TIMESTAMP")
 pub struct Timestamp { pub value: str }
 
+impl appframe.Schema for Timestamp {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("Timestamp", .IsoDatetime { offset: true })
+    }
+}
+
 impl std.Json for Timestamp {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         std.json.put_str(mut out, mut at, x.value)

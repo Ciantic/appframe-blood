@@ -1,0 +1,92 @@
+namespace invoice_service
+
+priv fn assert_branded(expr: appframe.SchemaExpr, expected_name: str, expected_inner: appframe.SchemaExpr) {
+    assert expr.uses_brand()
+    match expr {
+        .Named { name, definition, .. } => {
+            assert name == expected_name
+            assert definition.view().unwrap_nominal() == expected_inner
+        },
+        _ => assert false,
+    }
+}
+
+priv fn assert_named_object(expr: appframe.SchemaExpr, expected_name: str) {
+    match expr {
+        .Named { name, definition, .. } => {
+            assert name == expected_name
+            assert definition.view() is .Object { .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "send_invoice executes as pure domain function with DbSession" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide { appframe.sqlite.SqliteSession(db) } {
+            let empty_out = send_invoice([])
+            assert empty_out.is_empty()
+
+            let t1 = TenantId { value: appframe.UuidV7.parse("11111111-1111-7111-8111-111111111111")? }
+            let i1 = InvoiceId { value: appframe.UuidV7.parse("33333333-3333-7333-8333-333333333331")? }
+            let i2 = InvoiceId { value: appframe.UuidV7.parse("33333333-3333-7333-8333-333333333332")? }
+            assert t1.text() == "11111111-1111-7111-8111-111111111111"
+            assert i1.text() == "33333333-3333-7333-8333-333333333331"
+
+            let input = [
+                SendInvoice { id: i1, tenant_id: t1 },
+                SendInvoice { id: i2, tenant_id: t1 },
+            ]
+            let sent = send_invoice(input)
+            assert sent.len() == 2u64
+            assert sent[0].text() == "01950000-0000-7000-8000-000000000000"
+            assert sent[1].text() == "01950000-0000-7000-8000-000000000000"
+        }
+    }
+}
+
+test "invoice primitives and IDs expose branded schemas" {
+    let decimal_re = appframe.SchemaExpr.regex(.String, "^-?[0-9]+(\\.[0-9]+)?$", "")
+
+    assert_branded(appframe.Schema.schema<TenantId>(), "TenantId", .UuidV7)
+    assert_branded(appframe.Schema.schema<Date>(), "Date", .IsoDate)
+    assert_branded(appframe.Schema.schema<Money>(), "Money", decimal_re.clone())
+    assert_branded(appframe.Schema.schema<Quantity>(), "Quantity", decimal_re.clone())
+    assert_branded(appframe.Schema.schema<RowVersion>(), "RowVersion", .Int)
+    assert_branded(appframe.Schema.schema<TaxRate>(), "TaxRate", decimal_re)
+    assert_branded(appframe.Schema.schema<Timestamp>(), "Timestamp", .IsoDatetime { offset: true })
+
+    assert_branded(appframe.Schema.schema<CustomerId>(), "CustomerId", .UuidV7)
+    assert_branded(appframe.Schema.schema<SellerId>(), "SellerId", .UuidV7)
+    assert_branded(appframe.Schema.schema<InvoiceId>(), "InvoiceId", .UuidV7)
+    assert_branded(appframe.Schema.schema<InvoiceRowId>(), "InvoiceRowId", .UuidV7)
+    assert_branded(appframe.Schema.schema<InvoiceSentId>(), "InvoiceSentId", .UuidV7)
+    assert_branded(appframe.Schema.schema<InvoiceRowSentId>(), "InvoiceRowSentId", .UuidV7)
+}
+
+test "SendInvoice, AuditFields, and model schemas" {
+    assert_named_object(appframe.Schema.schema<SendInvoice>(), "SendInvoice")
+    assert_named_object(appframe.Schema.schema<AuditFields>(), "AuditFields")
+    assert_named_object(appframe.Schema.schema<Seller>(), "Seller")
+    assert_named_object(appframe.Schema.schema<Customer>(), "Customer")
+    assert_named_object(appframe.Schema.schema<Invoice>(), "Invoice")
+    assert_named_object(appframe.Schema.schema<InvoiceRow>(), "InvoiceRow")
+    assert_named_object(appframe.Schema.schema<InvoiceSent>(), "InvoiceSent")
+    assert_named_object(appframe.Schema.schema<InvoiceRowSent>(), "InvoiceRowSent")
+    assert_named_object(appframe.Schema.schema<CustomerInvoiceSummary>(), "CustomerInvoiceSummary")
+
+    let reg = appframe.SchemaRegistry.empty()
+    reg.register_type<SendInvoice>()?
+    reg.register_type<InvoiceSentId>()?
+    reg.register_type<Seller>()?
+    reg.register_type<Invoice>()?
+    reg.validate_refs()?
+    assert reg.find("SendInvoice") is .Some(_)
+    assert reg.find("InvoiceId") is .Some(_)
+    assert reg.find("TenantId") is .Some(_)
+    assert reg.find("InvoiceSentId") is .Some(_)
+    assert reg.find("Seller") is .Some(_)
+    assert reg.find("Invoice") is .Some(_)
+}

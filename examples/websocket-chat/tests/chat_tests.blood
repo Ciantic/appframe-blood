@@ -157,6 +157,51 @@ test "multiplexed WebSocket chat persists messages, validates input, replays his
     }
 }
 
+test "post_chat_message and list_chat_history execute directly without WebSocket transport" {
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        let rng = std.sync.Atomic.new(1u64)
+        provide {
+            appframe.sqlite.SqliteSession(db),
+            std.sys.Clock.Fixed,
+            SeqRandom(move rng),
+        } {
+            appframe.DbSession.exec_script(chat_schema().ddl(appframe.Dialect.Sqlite))?
+
+            let initial = list_chat_history()?
+            assert initial.is_empty()
+
+            let ev1 = post_chat_message(ChatInput { sender: "alice", text: "first" })?
+            assert ev1.sender == "alice"
+            assert ev1.text == "first"
+            assert !ev1.sent_at.is_empty()
+
+            let ev2 = post_chat_message(ChatInput { sender: "bob", text: "second" })?
+            assert ev2.sender == "bob"
+            assert ev2.text == "second"
+            assert ev2.id != ev1.id
+
+            let ev3 = post_chat_message(ChatInput { sender: "carol", text: "third" })?
+            assert ev3.sender == "carol"
+            assert ev3.text == "third"
+
+            // Default limit returns all 3 in chronological order.
+            let all = list_chat_history()?
+            assert all.len() == 3u64
+            assert all[0] == ev1
+            assert all[1] == ev2
+            assert all[2] == ev3
+
+            // Explicit limit returns the newest 2 in chronological order.
+            let recent = list_chat_history(2u32)?
+            assert recent.len() == 2u64
+            assert recent[0] == ev2
+            assert recent[1] == ev3
+        }
+    }
+}
+
 test "emit_ts_from_router emits defineStreamOperation for chat and history" {
     let files = appframe.emit_ts_from_router(chat_router()?)?
     assert files.operations_ts.contains("defineStreamOperation")

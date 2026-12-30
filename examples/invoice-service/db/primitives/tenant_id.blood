@@ -4,3 +4,13 @@ namespace invoice_service
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
 pub struct TenantId { pub value: appframe.UuidV7 }
+
+impl appframe.Schema for TenantId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("TenantId", .UuidV7)
+    }
+}
+
+pub fn TenantId.text(id: TenantId) -> str {
+    id.value.text()
+}

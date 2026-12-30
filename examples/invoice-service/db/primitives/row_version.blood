@@ -4,3 +4,9 @@ namespace invoice_service
 @std.Json(transparent)
 @appframe.Model(pg_type: "bigint", sqlite_type: "integer", pg_default: "0", sqlite_default: "0")
 pub struct RowVersion { pub value: i64 }
+
+impl appframe.Schema for RowVersion {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("RowVersion", .Int)
+    }
+}

@@ -10,6 +10,10 @@ test "backend_example generates TypeScript + Zod SDK for all routes" {
     let sdk = appframe.emit_ts_from_router(router)?
 
     assert sdk.types_ts.contains("export type ClockTick =")
+    assert sdk.types_ts.contains("SendInvoice")
+    assert sdk.types_ts.contains("InvoiceId")
+    assert sdk.types_ts.contains("TenantId")
+    assert sdk.types_ts.contains("InvoiceSentId")
     assert sdk.operations_ts.contains("export const clock = defineStreamOperation")
     assert sdk.operations_ts.contains("sendInvoice")
     assert sdk.operations_ts.contains("invoices.query")
@@ -105,9 +109,9 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
             assert count_json_array_items(bob_invoices.body_text()?)? == 3u64
 
             // bob calling POST /api/invoices/send succeeds for his own tenant (200)...
-            let bob_send_ok_payload: Vec<SendInvoice> = [
-                SendInvoice { id: ids.invoice1_id.value, tenant_id: ids.tenant_id.value },
-                SendInvoice { id: ids.invoice2_id.value, tenant_id: ids.tenant_id.value },
+            let bob_send_ok_payload: Vec<invoice_service.SendInvoice> = [
+                invoice_service.SendInvoice { id: ids.invoice1_id, tenant_id: ids.tenant_id },
+                invoice_service.SendInvoice { id: ids.invoice2_id, tenant_id: ids.tenant_id },
             ]
             let bob_send_ok = appframe.dispatch_http(
                 router,
@@ -120,10 +124,12 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
             assert count_json_array_items(sent_body)? == 2u64
             assert sent_body.contains("01950000-0000-7000-8000-000000000000")
 
-            // ...and fails (403 Forbidden) for a different tenant ID.
-            let other_tenant = appframe.UuidV7.parse("01950000-0000-7000-8000-999999999999")?
-            let bob_send_denied_payload: Vec<SendInvoice> = [
-                SendInvoice { id: ids.invoice1_id.value, tenant_id: other_tenant },
+            // ...fails (403 Forbidden) for a different tenant ID...
+            let other_tenant = invoice_service.TenantId {
+                value: appframe.UuidV7.parse("01950000-0000-7000-8000-999999999999")?,
+            }
+            let bob_send_denied_payload: Vec<invoice_service.SendInvoice> = [
+                invoice_service.SendInvoice { id: ids.invoice1_id, tenant_id: other_tenant },
             ]
             let bob_send_denied = appframe.dispatch_http(
                 router,
@@ -132,6 +138,30 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
                     .with_json_body(bob_send_denied_payload),
             )
             assert bob_send_denied.status == 403u16
+
+            // ...fails (403 Forbidden) for a multi-tenant batch containing one unauthorized tenant...
+            let bob_send_mixed_payload: Vec<invoice_service.SendInvoice> = [
+                invoice_service.SendInvoice { id: ids.invoice1_id, tenant_id: ids.tenant_id },
+                invoice_service.SendInvoice { id: ids.invoice2_id, tenant_id: other_tenant },
+            ]
+            let bob_send_mixed = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/invoices/send")
+                    .with_header("X-User", "bob")
+                    .with_json_body(bob_send_mixed_payload),
+            )
+            assert bob_send_mixed.status == 403u16
+
+            // ...and succeeds (200) for an empty batch within bob's authorized scope.
+            let empty_send_payload: Vec<invoice_service.SendInvoice> = []
+            let bob_send_empty = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/invoices/send")
+                    .with_header("X-User", "bob")
+                    .with_json_body(empty_send_payload),
+            )
+            assert bob_send_empty.status == 200u16
+            assert count_json_array_items(bob_send_empty.body_text()?)? == 0u64
 
             // 5. POST /api/batch with transactional: true rolls back atomically on failure.
             let rollback_customer: Vec<invoice_service.Customer.Insert> = [
@@ -179,10 +209,69 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
     }
 }
 
+test "backend_example CRUD insert enforces per-row tenant authorization on batches" {
+    let router = build_backend_router()?
+
+    provide { std.sys.Host } {
+        let db = appframe.db.AnyDb.connect("sqlite::memory:")?
+        let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
+        defer {
+            std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
+                appframe.db.AnyDb.close(move inner_db)
+            }
+        }
+        let setup_handle = share_any_db(db_cell)
+        defer appframe.db.AnyDb.release_handle(move setup_handle)
+        let ids = setup_db(setup_handle)?
+        let auth = dev_authenticator(ids.user_tenant_id)
+
+        provide {
+            BackendServerDispatch(db_cell, router, auth),
+        } {
+            let other_tenant = invoice_service.TenantId {
+                value: appframe.UuidV7.parse("01950000-0000-7000-8000-999999999999")?,
+            }
+            let mixed_customers: Vec<invoice_service.Customer.Insert> = [
+                invoice_service.Customer.Insert {
+                    tenant_id: ids.tenant_id,
+                    name: "Authorized Co",
+                    email: "ok@example.test",
+                    address: "Helsinki",
+                    business_id: "FI1111111",
+                },
+                invoice_service.Customer.Insert {
+                    tenant_id: other_tenant,
+                    name: "Unauthorized Co",
+                    email: "no@example.test",
+                    address: "Nowhere",
+                    business_id: "FI2222222",
+                },
+            ]
+            let res = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/customers")
+                    .with_header("X-User", "bob")
+                    .with_json_body(mixed_customers),
+            )
+            assert res.status == 403u16
+
+            let customers_after = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/customers").with_header("X-User", "alice"),
+            )
+            assert customers_after.status == 200u16
+            let after_body = customers_after.body_text()?
+            assert count_json_array_items(after_body)? == 1u64
+            assert !after_body.contains("Authorized Co")
+            assert !after_body.contains("Unauthorized Co")
+        }
+    }
+}
+
 priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
     fn handle(route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json("ok")
+            return appframe.ApiResponse.ok_json(health())
         }
         fail appframe.ApiError.NotFound
     }

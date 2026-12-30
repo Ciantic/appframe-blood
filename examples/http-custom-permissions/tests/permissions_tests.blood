@@ -166,6 +166,48 @@ test "custom permissions enforce auth, tenant isolation, scoped mutations, and g
     }
 }
 
+test "create_document and run_audit execute directly without HTTP transport" {
+    let bound = appframe.BoundDatabase.new(docs_schema()?)?
+    provide { std.sys.MemFs } {
+        let db = appframe.sqlite.SqliteDb.open_memory()?
+        defer appframe.sqlite.SqliteDb.close(move db)
+        provide {
+            appframe.sqlite.SqliteSession(db),
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+        } {
+            bound.apply_ddl()?
+
+            let tenant_id = user_service.TenantId { value: make_uuid("000000000001")? }
+            let _tenants: Vec<user_service.Tenant> = user_service.Tenant.insert([
+                user_service.Tenant.Insert { id: .Some(tenant_id), name: "Tenant A" },
+            ])
+                .with_defaults(appframe.DbSession.dialect())?
+                .execute_full()?
+
+            let empty_audit = run_audit()?
+            assert empty_audit.status == "ok"
+            assert empty_audit.total_documents == 0u64
+
+            let doc = create_document(
+                tenant_id,
+                CreateDocumentInput {
+                    title: "Architecture Spec",
+                    classification: "internal",
+                },
+            )?
+            assert doc.tenant_id == tenant_id
+            assert doc.title == "Architecture Spec"
+            assert doc.classification == "internal"
+            assert doc.version == 0i64
+
+            let audit = run_audit()?
+            assert audit.status == "ok"
+            assert audit.total_documents == 1u64
+        }
+    }
+}
+
 test "emit_ts_from_router emits requireAuth, permissions, and scopedPermissions" {
     let files = appframe.emit_ts_from_router(docs_router()?)?
     assert files.operations_ts.contains("requireAuth: true")

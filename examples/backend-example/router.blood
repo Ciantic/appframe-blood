@@ -17,52 +17,9 @@ pub struct ClockTick {
     pub tick: i64,
 }
 
-/// Request item for `POST /api/invoices/send`.
-/// Uses `appframe.UuidV7` because `invoice_service.InvoiceId` and `TenantId` do not derive `Schema`.
-@derive(Eq, Show, std.Json, appframe.Schema)
-pub struct SendInvoice {
-    pub id: appframe.UuidV7,
-    pub tenant_id: appframe.UuidV7,
-}
-
-priv fn placeholder_sent_id() -> appframe.UuidV7 {
-    let parsed = try appframe.UuidV7.parse("01950000-0000-7000-8000-000000000000")
-    match parsed {
-        .Ok(value) => value,
-        .Err(_) => {
-            assert false
-            placeholder_sent_id()
-        },
-    }
-}
-
-/// Handles `POST /api/invoices/send`: decodes `Vec<SendInvoice>`, checks `invoice:send`
-/// permission for each invoice's tenant (or caller scope when empty), and returns
-/// placeholder `InvoiceSentId` UUIDv7 values of the same length.
-pub fn send_invoice(
-    req: appframe.ApiRequest,
-) -> appframe.ApiResponse needs { appframe.QueryAuthorizer } fails { appframe.ApiError } {
-    let invoices = req.json<Vec<SendInvoice>>()?
-    if invoices.is_empty() {
-        if !appframe.QueryAuthorizer.allows(appframe.QueryAuthorizer.scope(), "invoice:send") {
-            fail appframe.ApiError.Forbidden
-        }
-    } else {
-        for inv in invoices {
-            let scope = appframe.QueryScope.Tenant {
-                id: std.json.Value.Str(inv.tenant_id.text()),
-            }
-            if !appframe.QueryAuthorizer.allows(scope, "invoice:send") {
-                fail appframe.ApiError.Forbidden
-            }
-        }
-    }
-    let placeholder = placeholder_sent_id()
-    let out: Vec<appframe.UuidV7> = Vec.with_capacity(invoices.len())
-    for _ in invoices {
-        out.push(placeholder)
-    }
-    appframe.ApiResponse.ok_json(out)
+/// Pure, transport-agnostic health check payload.
+pub fn health() -> str {
+    "ok"
 }
 
 /// Composed database schema combining `user_service` and `invoice_service`.
@@ -116,8 +73,7 @@ priv fn add_model_crud_routes(
 /// Builds the multi-service HTTP + WebSocket router matching Rust's `example-backend`.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let graph = invoice_service.invoice_query_graph()
-    let health_meta = appframe.RouteMeta.default()
-        .with_operation_id("health")
+    let health_meta = appframe.json_output_route_meta<str>("health", false)
         .with_batchable(false)
         .without_ws_rpc()
     let batch_meta = appframe.RouteMeta.default()
@@ -125,16 +81,8 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
         .with_batchable(false)
         .without_ws_rpc()
         .with_require_auth()
-    let send_invoice_meta = appframe.RouteMeta {
-        operation_id: .Some("sendInvoice"),
-        batchable: true,
-        transactional: false,
-        ws_rpc: true,
-        scoped_permissions: ["invoice:send"],
-        require_auth: true,
-        body_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<SendInvoice>())),
-        output_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<appframe.UuidV7>())),
-    }
+    let send_invoice_meta = appframe.json_array_route_meta<invoice_service.SendInvoice, invoice_service.InvoiceSentId>("sendInvoice", true)
+        .add_scoped_permission("invoice:send")
     let summary_meta = appframe.crud_query_meta(
         graph,
         "CustomerInvoiceSummary",
@@ -174,13 +122,15 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
 } {
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json("ok")
+            return appframe.ApiResponse.ok_json(health())
         }
         if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
             return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
         }
         if route_id == ROUTE_SEND_INVOICE {
-            return send_invoice(req)?
+            let invoices = req.json<Vec<invoice_service.SendInvoice>>()?
+            appframe.authorize_tenant_items(invoices.view_of(), "invoice:send")?
+            return appframe.ApiResponse.ok_json(invoice_service.send_invoice(invoices.view_of()))
         }
         if appframe.crud_try_dispatch<
             invoice_service.Seller.Column,
@@ -250,7 +200,7 @@ pub layer BackendServerDispatch(
 } {
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json("ok")
+            return appframe.ApiResponse.ok_json(health())
         }
         let session = auth.authenticate_request(req)?
         let db = share_any_db(db_cell)

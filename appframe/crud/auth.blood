@@ -20,18 +20,71 @@ pub fn MutationOp.permission_verb(op: MutationOp) -> str {
 }
 
 /// Authorization hook invoked before executing a CRUD mutation batch.
+///
+/// `tenant_ids` is `.Some(ids)` for tenant-owned models (one value per row in the batch,
+/// with `std.json.Value.Null` when an entry omits the tenant column) and `.None` for global models.
 pub service MutationAuthorizer {
-    fn authorize_mutation(model: str, op: MutationOp, batch_len: u64) fails { ApiError }
+    fn authorize_mutation(
+        model: str,
+        op: MutationOp,
+        tenant_ids: Option<Vec<std.json.Value>>,
+        batch_len: u64,
+    ) fails { ApiError }
 }
 
 /// Permissive mutation authorizer for public routes or tests.
 pub layer AllowAllMutations: MutationAuthorizer {
-    fn authorize_mutation(_model: str, _op: MutationOp, _batch_len: u64) fails { ApiError } {}
+    fn authorize_mutation(
+        _model: str,
+        _op: MutationOp,
+        _tenant_ids: Option<Vec<std.json.Value>>,
+        _batch_len: u64,
+    ) fails { ApiError } {}
 }
 
 /// Fail-closed mutation authorizer that rejects every mutation with `ApiError.Forbidden`.
 pub layer DenyAllMutations: MutationAuthorizer {
-    fn authorize_mutation(_model: str, _op: MutationOp, _batch_len: u64) fails { ApiError } {
+    fn authorize_mutation(
+        _model: str,
+        _op: MutationOp,
+        _tenant_ids: Option<Vec<std.json.Value>>,
+        _batch_len: u64,
+    ) fails { ApiError } {
+        fail .Forbidden
+    }
+}
+
+/// Authorizes `permission` against every deduplicated owner tenant ID in `items`.
+///
+/// When `items` is empty or yields no tenant IDs, falls back to checking `QueryAuthorizer.scope()`.
+/// Fails with `ApiError.Forbidden` if any check returns `false`.
+pub fn authorize_tenant_items<T: OwnerTenantIds>(
+    items: [T],
+    permission: str,
+) needs { QueryAuthorizer } fails { ApiError } {
+    if items.is_empty() {
+        if !QueryAuthorizer.allows(QueryAuthorizer.scope(), permission) {
+            fail .Forbidden
+        }
+        return
+    }
+    let tenant_ids = collect_owner_tenant_ids<T>(items)
+    if tenant_ids.is_empty() {
+        if !QueryAuthorizer.allows(QueryAuthorizer.scope(), permission) {
+            fail .Forbidden
+        }
+        return
+    }
+    for tid in move tenant_ids {
+        if !QueryAuthorizer.allows(QueryScope.Tenant { id: std.json.Value.Str(move tid) }, permission) {
+            fail .Forbidden
+        }
+    }
+}
+
+/// Authorizes a global-scoped `permission` via `QueryAuthorizer`, failing with `ApiError.Forbidden` if denied.
+pub fn authorize_global_permission(permission: str) needs { QueryAuthorizer } fails { ApiError } {
+    if !QueryAuthorizer.allows(.Global, permission) {
         fail .Forbidden
     }
 }

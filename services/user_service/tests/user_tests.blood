@@ -299,10 +299,20 @@ test "SessionQueryAuth, SessionMutationAuth, and SessionRouteAuth enforce scope 
         assert !appframe.QueryAuthorizer.allows(.Global, "user:write")
     }
 
-    // SessionMutationAuth allows granted op and rejects missing op.
+    // SessionMutationAuth allows granted op for tenant row and rejects missing op.
     provide { SessionMutationAuth(tenant_sess) } {
-        appframe.MutationAuthorizer.authorize_mutation("User", .Insert, 1u64)?
-        match try appframe.MutationAuthorizer.authorize_mutation("User", .Delete, 1u64) {
+        appframe.MutationAuthorizer.authorize_mutation(
+            "User",
+            .Insert,
+            .Some([std.json.Value.Str(t1.text())]),
+            1u64,
+        )?
+        match try appframe.MutationAuthorizer.authorize_mutation(
+            "User",
+            .Delete,
+            .Some([std.json.Value.Str(t1.text())]),
+            1u64,
+        ) {
             .Err(.Forbidden) => {},
             _ => assert false,
         }
@@ -349,4 +359,99 @@ test "SessionQueryAuth, SessionMutationAuth, and SessionRouteAuth enforce scope 
         appframe.dispatch_http_with_auth(router, appframe.ApiRequest.new(.Get, "/admin"))
     }
     assert res_admin_200.status == 200u16
+}
+
+test "SessionMutationAuth enforces per-row tenant authorization and global model checks" {
+    let t1 = TenantId { value: make_uuid("000000000001")? }
+    let t2 = TenantId { value: make_uuid("000000000002")? }
+    let u1 = UserId { value: make_uuid("000000000011")? }
+
+    let single_tenant_sess = AuthSession.new(u1, .Some(t1))
+        .with_tenant_grant(t1, "Document:create")
+
+    let multi_tenant_sess = AuthSession.new(u1, .Some(t1))
+        .with_tenant_grant(t1, "Document:create")
+        .with_tenant_grant(t2, "Document:create")
+
+    let global_sess = AuthSession.new(u1)
+        .with_global_grant("Tenant:create")
+
+    provide { SessionMutationAuth(single_tenant_sess) } {
+        // Multi-row batch within allowed tenant succeeds
+        appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Str(t1.text()), std.json.Value.Str(t1.text())]),
+            2u64,
+        )?
+        // Multi-tenant batch rejected when any row belongs to unauthorized tenant
+        match try appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Str(t1.text()), std.json.Value.Str(t2.text())]),
+            2u64,
+        ) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        // Null / malformed / non-string tenant IDs fail closed
+        match try appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Null]),
+            1u64,
+        ) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        match try appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Str("not-a-uuid")]),
+            1u64,
+        ) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        match try appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Bool(true)]),
+            1u64,
+        ) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        // Empty tenant_ids falls back to session tenant scope
+        appframe.MutationAuthorizer.authorize_mutation("Document", .Insert, .Some([]), 0u64)?
+        match try appframe.MutationAuthorizer.authorize_mutation("Document", .Delete, .Some([]), 0u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        // Global model (.None) rejects tenant-only grants
+        match try appframe.MutationAuthorizer.authorize_mutation("Document", .Insert, .None, 1u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+
+    // Session granted both tenants allows multi-tenant batch
+    provide { SessionMutationAuth(multi_tenant_sess) } {
+        appframe.MutationAuthorizer.authorize_mutation(
+            "Document",
+            .Insert,
+            .Some([std.json.Value.Str(t1.text()), std.json.Value.Str(t2.text())]),
+            2u64,
+        )?
+    }
+
+    // Global session allows global model mutation (.None) and empty fallback
+    provide { SessionMutationAuth(global_sess) } {
+        appframe.MutationAuthorizer.authorize_mutation("Tenant", .Insert, .None, 1u64)?
+        appframe.MutationAuthorizer.authorize_mutation("Tenant", .Insert, .Some([]), 0u64)?
+        match try appframe.MutationAuthorizer.authorize_mutation("Tenant", .Delete, .None, 1u64) {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
 }

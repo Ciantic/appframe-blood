@@ -74,6 +74,32 @@ pub fn docs_query_graph() -> appframe.QueryGraph {
     appframe.QueryGraph.new().add<Document.Column>()
 }
 
+/// Inserts a new tenant-scoped document and returns the persisted record.
+pub fn create_document(
+    tenant_id: user_service.TenantId,
+    input: CreateDocumentInput,
+) -> Document needs { appframe.DbSession, std.sys.Clock, std.sys.Random } fails { appframe.DbError } {
+    let inserted: Vec<Document> = Document.insert([
+        Document.Insert {
+            tenant_id,
+            title: input.title.clone(),
+            classification: input.classification.clone(),
+        },
+    ])
+        .with_defaults(appframe.DbSession.dialect())?
+        .execute_full()?
+    inserted[0].clone()
+}
+
+/// Computes an aggregate audit summary across all persisted documents.
+pub fn run_audit() -> AuditSummary needs { appframe.DbSession } fails { appframe.DbError } {
+    let docs: Vec<Document> = Document.query().fetch_all()?
+    AuditSummary {
+        status: "ok",
+        total_documents: docs.len(),
+    }
+}
+
 /// HTTP router declaring global and tenant-scoped custom permission requirements.
 pub fn docs_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let query_meta = appframe.RouteMeta.default()
@@ -81,20 +107,11 @@ pub fn docs_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         .with_require_auth()
         .add_scoped_permission("documents:read")
 
-    let create_meta = appframe.RouteMeta {
-        operation_id: .Some("documents.create"),
-        require_auth: true,
-        scoped_permissions: ["documents:create"],
-        body_schema: .Some(appframe.Schema.schema<CreateDocumentInput>()),
-        output_schema: .Some(appframe.Schema.schema<Document>()),
-    }
+    let create_meta = appframe.json_route_meta<CreateDocumentInput, Document>("documents.create", true)
+        .add_scoped_permission("documents:create")
 
-    let audit_meta = appframe.RouteMeta {
-        operation_id: .Some("admin.audit"),
-        require_auth: true,
-        permissions: ["audit:run"],
-        output_schema: .Some(appframe.Schema.schema<AuditSummary>()),
-    }
+    let audit_meta = appframe.json_output_route_meta<AuditSummary>("admin.audit", true)
+        .add_permission("audit:run")
 
     appframe.ApiRouter.new()
         .add_http(DOCS_ROUTE_QUERY, .Get, "/documents", move query_meta)?
@@ -116,32 +133,26 @@ pub layer DocsDispatch(tenant_id: user_service.TenantId): appframe.ApiDispatch n
         }
         if route_id == DOCS_ROUTE_CREATE {
             let input = req.validated_json<CreateDocumentInput>()?
-            appframe.MutationAuthorizer.authorize_mutation("documents", .Insert, 1u64)?
-            let inserted: Vec<Document> = try {
-                Document.insert([
-                    Document.Insert {
-                        tenant_id,
-                        title: input.title.clone(),
-                        classification: input.classification.clone(),
-                    },
-                ])
-                    .with_defaults(appframe.DbSession.dialect())?
-                    .execute_full()?
+            appframe.MutationAuthorizer.authorize_mutation(
+                "documents",
+                .Insert,
+                .Some([std.json.Value.Str(tenant_id.text())]),
+                1u64,
+            )?
+            let doc = try {
+                create_document(tenant_id, input)?
             } catch {
                 e => fail appframe.db_error_to_api(e),
             }
-            return appframe.ApiResponse.created_json(inserted[0].clone())
+            return appframe.ApiResponse.created_json(doc)
         }
         if route_id == DOCS_ROUTE_AUDIT {
-            let docs: Vec<Document> = try {
-                Document.query().fetch_all()?
+            let summary = try {
+                run_audit()?
             } catch {
                 e => fail appframe.db_error_to_api(e),
             }
-            return appframe.ApiResponse.ok_json(AuditSummary {
-                status: "ok",
-                total_documents: docs.len(),
-            })
+            return appframe.ApiResponse.ok_json(summary)
         }
         fail appframe.ApiError.NotFound
     }

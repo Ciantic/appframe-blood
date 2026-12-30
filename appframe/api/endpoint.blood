@@ -1,0 +1,58 @@
+namespace appframe
+
+/// Declares the tenant identifiers that own a value, used for per-tenant endpoint authorization.
+pub trait OwnerTenantIds {
+    fn owner_tenant_ids(value: Self) -> Vec<str>
+}
+
+/// Collects deduplicated owner tenant IDs across `items`, preserving first-seen order.
+pub fn collect_owner_tenant_ids<T: OwnerTenantIds>(items: [T]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in items {
+        let owned = OwnerTenantIds.owner_tenant_ids<T>(item)
+        for tid in move owned {
+            if !ids.contains(tid) {
+                ids.push(move tid)
+            }
+        }
+    }
+    ids
+}
+
+/// Builds `RouteMeta` for a typed JSON endpoint with request body `In` and response body `Out`.
+pub fn json_route_meta<In: Schema, Out: Schema>(
+    operation_id: str,
+    require_auth: bool = false,
+) -> RouteMeta {
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        require_auth,
+        body_schema: .Some(Schema.schema<In>()),
+        output_schema: .Some(Schema.schema<Out>()),
+    }
+}
+
+/// Builds `RouteMeta` for a typed JSON array endpoint accepting `Vec<In>` and returning `Vec<Out>`.
+pub fn json_array_route_meta<In: Schema, Out: Schema>(
+    operation_id: str,
+    require_auth: bool = false,
+) -> RouteMeta {
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        require_auth,
+        body_schema: .Some(SchemaExpr.array(Schema.schema<In>())),
+        output_schema: .Some(SchemaExpr.array(Schema.schema<Out>())),
+    }
+}
+
+/// Builds `RouteMeta` for a typed JSON endpoint with no request body and response body `Out`.
+pub fn json_output_route_meta<Out: Schema>(
+    operation_id: str,
+    require_auth: bool = false,
+) -> RouteMeta {
+    RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        require_auth,
+        output_schema: .Some(Schema.schema<Out>()),
+    }
+}

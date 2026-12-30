@@ -1,6 +1,6 @@
 namespace invoice_service
 
-@derive(Eq, Show, std.Json, appframe.Model)
+@derive(Eq, Show, std.Json, appframe.Model, appframe.Schema)
 @appframe.Model(fragment: true)
 pub struct AuditFields {
     @appframe.Model(inherit_default: true)

@@ -191,20 +191,47 @@ pub layer SessionQueryAuth(session: AuthSession): appframe.QueryAuthorizer {
 }
 
 /// `MutationAuthorizer` effect layer backed by an authenticated `AuthSession`.
-/// Checks `"${model}:${op.permission_verb()}"` against the session's tenant scope when set,
-/// or globally otherwise.
+/// Checks `"${model}:${op.permission_verb()}"` for every row's tenant ID when `tenant_ids`
+/// is `.Some(ids)` (falling back to the session's tenant scope when `ids` is empty),
+/// or globally when `tenant_ids` is `.None` (global models).
 pub layer SessionMutationAuth(session: AuthSession): appframe.MutationAuthorizer {
     fn authorize_mutation(
         model: str,
         op: appframe.MutationOp,
+        tenant_ids: Option<Vec<std.json.Value>>,
         _batch_len: u64,
     ) fails { appframe.ApiError } {
         let action = op.permission_verb()
-        let perm = match session.tenant_id {
-            .Some(tid) => Permission.tenant(tid, model, action),
-            .None => Permission.global(model, action),
+        match tenant_ids {
+            .None => {
+                session.authorize(Permission.global(model, action))?
+            },
+            .Some(ids) => {
+                if ids.is_empty() {
+                    let perm = match session.tenant_id {
+                        .Some(tid) => Permission.tenant(tid, model, action),
+                        .None => Permission.global(model, action),
+                    }
+                    session.authorize(perm)?
+                    return
+                }
+                for id_val in ids {
+                    match id_val {
+                        .Str(text) => {
+                            match try appframe.UuidV7.parse(text) {
+                                .Ok(uuid) => {
+                                    session.authorize(
+                                        Permission.tenant(TenantId { value: uuid }, model, action),
+                                    )?
+                                },
+                                .Err(_) => fail .Forbidden,
+                            }
+                        },
+                        _ => fail .Forbidden,
+                    }
+                }
+            },
         }
-        session.authorize(perm)?
     }
 }
 

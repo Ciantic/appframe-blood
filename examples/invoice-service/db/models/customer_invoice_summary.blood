@@ -1,6 +1,6 @@
 namespace invoice_service
 
-@derive(Eq, Show, std.Json, appframe.Model, appframe.Query)
+@derive(Eq, Show, std.Json, appframe.Model, appframe.Query, appframe.Schema)
 @appframe.Model(
     subquery_pg: r#"
 SELECT

@@ -5,7 +5,17 @@ namespace invoice_service
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
 pub struct InvoiceSentId { pub value: appframe.UuidV7 }
 
-@derive(Eq, Show, std.Json, appframe.Table)
+impl appframe.Schema for InvoiceSentId {
+    fn schema() -> appframe.SchemaExpr {
+        appframe.SchemaExpr.brand_primitive("InvoiceSentId", .UuidV7)
+    }
+}
+
+pub fn InvoiceSentId.text(id: InvoiceSentId) -> str {
+    id.value.text()
+}
+
+@derive(Eq, Show, std.Json, appframe.Table, appframe.Schema)
 @appframe.Model(
     table: "invoice_sent",
     uniques: "tenant_id, id",

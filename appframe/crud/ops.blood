@@ -102,7 +102,8 @@ pub fn crud_execute_authorized_mutation<C: Queryable, M>(
     mutation: Mutation<C, M>,
     status: u16,
 ) -> ApiResponse needs { DbSession, MutationAuthorizer } fails { ApiError } {
-    MutationAuthorizer.authorize_mutation(model, op, batch_len)?
+    let tenant_ids = Mutation.tenant_ids<C, M>(mutation)
+    MutationAuthorizer.authorize_mutation(model, op, tenant_ids, batch_len)?
     crud_execute_mutation<C, M>(mutation, status)?
 }
 

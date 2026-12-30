@@ -33,6 +33,77 @@ pub struct CrudTestDefaultPerm {
     pub id: i64,
 }
 
+@derive(Eq, Show, std.Json, Table)
+@Model(table: "crud_tenant_items", permissions: "tenant_items:read")
+pub struct CrudTestTenantItem {
+    @Model(primary_key: true, query_ops: "eq")
+    pub id: i64,
+    @Model(tenant: true, query_ops: "eq")
+    pub tenant_id: str,
+    @Model(query_ops: "eq")
+    pub title: str,
+}
+
+priv struct CrudTestOwnedResource {
+    pub tenant_ids: Vec<str>,
+}
+
+impl OwnerTenantIds for CrudTestOwnedResource {
+    fn owner_tenant_ids(value: CrudTestOwnedResource) -> Vec<str> {
+        value.tenant_ids.clone()
+    }
+}
+
+priv layer SingleTenantQueryAuth(allowed_tenant: str): QueryAuthorizer {
+    fn scope() -> QueryScope { .Tenant { id: std.json.Value.Str(allowed_tenant.clone()) } }
+    fn allows(scope: QueryScope, permission: str) -> bool {
+        if permission != "docs:read" {
+            return false
+        }
+        match scope {
+            .Tenant { id } => id == std.json.Value.Str(allowed_tenant.clone()),
+            .Global => false,
+        }
+    }
+}
+
+priv layer MultiTenantQueryAuth(allowed_tenants: Vec<str>): QueryAuthorizer {
+    fn scope() -> QueryScope {
+        if allowed_tenants.is_empty() {
+            .Global
+        } else {
+            .Tenant { id: std.json.Value.Str(allowed_tenants[0].clone()) }
+        }
+    }
+    fn allows(scope: QueryScope, permission: str) -> bool {
+        if permission != "docs:read" {
+            return false
+        }
+        match scope {
+            .Tenant { id } => {
+                match id {
+                    .Str(text) => allowed_tenants.contains(text),
+                    _ => false,
+                }
+            },
+            .Global => false,
+        }
+    }
+}
+
+priv layer RecordingMutationAuth(seen: std.sync.Shared<std.sync.Mutex<Option<Option<Vec<std.json.Value>>>>>): MutationAuthorizer {
+    fn authorize_mutation(
+        _model: str,
+        _op: MutationOp,
+        tenant_ids: Option<Vec<std.json.Value>>,
+        _batch_len: u64,
+    ) fails { ApiError } {
+        std.sync.Shared.with_mutex(seen) { mut s =>
+            s = .Some(tenant_ids.clone())
+        }
+    }
+}
+
 priv layer AllowAllQueryAuth: QueryAuthorizer {
     fn scope() -> QueryScope { .Global }
     fn allows(_scope: QueryScope, _permission: str) -> bool { true }
@@ -242,16 +313,16 @@ test "MutationOp permission verbs and AllowAllMutations vs DenyAllMutations" {
     assert MutationOp.Delete.permission_verb() == "delete"
 
     provide { AllowAllMutations } {
-        MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, 2u64)?
-        MutationAuthorizer.authorize_mutation("CrudTestItem", .Delete, 1u64)?
+        MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, .None, 2u64)?
+        MutationAuthorizer.authorize_mutation("CrudTestItem", .Delete, .None, 1u64)?
     }
 
     provide { DenyAllMutations } {
-        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, 1u64) {
+        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Insert, .None, 1u64) {
             .Err(.Forbidden) => {},
             _ => assert false,
         }
-        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Patch, 3u64) {
+        match try MutationAuthorizer.authorize_mutation("CrudTestItem", .Patch, .None, 3u64) {
             .Err(.Forbidden) => {},
             _ => assert false,
         }
@@ -387,4 +458,128 @@ test "add_crud_routes registers all 5 HTTP routes with full metadata" {
     let pub_meta = crud_query_meta(graph, "CrudTestItem", "items.public_query", false)?
     assert !pub_meta.require_auth
     assert pub_meta.permissions.is_empty()
+}
+
+test "OwnerTenantIds, authorize_tenant_items, authorize_global_permission, and json route meta helpers" {
+    let single: Vec<CrudTestOwnedResource> = [
+        CrudTestOwnedResource { tenant_ids: ["t-1"] },
+    ]
+    let multi: Vec<CrudTestOwnedResource> = [
+        CrudTestOwnedResource { tenant_ids: ["t-1", "t-2"] },
+        CrudTestOwnedResource { tenant_ids: ["t-2", "t-1"] },
+    ]
+    let empty: Vec<CrudTestOwnedResource> = []
+    let no_ids: Vec<CrudTestOwnedResource> = [
+        CrudTestOwnedResource { tenant_ids: [] },
+    ]
+
+    assert collect_owner_tenant_ids(multi.view_of()) == ["t-1", "t-2"]
+    assert collect_owner_tenant_ids(empty.view_of()).is_empty()
+
+    // Single tenant allowed
+    provide { SingleTenantQueryAuth("t-1") } {
+        authorize_tenant_items(single.view_of(), "docs:read")?
+        // Empty list falls back to QueryAuthorizer.scope() -> allowed for t-1
+        authorize_tenant_items(empty.view_of(), "docs:read")?
+        // Items with no tenant IDs also fall back to QueryAuthorizer.scope()
+        authorize_tenant_items(no_ids.view_of(), "docs:read")?
+        // Wrong permission denied
+        match try authorize_tenant_items(single.view_of(), "docs:write") {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        // Multi-tenant where one tenant is denied -> Forbidden
+        match try authorize_tenant_items(multi.view_of(), "docs:read") {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        // Global permission rejected when only tenant scope is allowed
+        match try authorize_global_permission("docs:read") {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+
+    // Multi-tenant all allowed
+    provide { MultiTenantQueryAuth(["t-1", "t-2"]) } {
+        authorize_tenant_items(multi.view_of(), "docs:read")?
+    }
+
+    // Global auth allows authorize_global_permission and empty fallback
+    provide { AllowAllQueryAuth } {
+        authorize_global_permission("admin:audit")?
+        authorize_tenant_items(empty.view_of(), "docs:read")?
+    }
+
+    // DenyAllQueryAuth rejects empty fallback and global check
+    provide { DenyAllQueryAuth } {
+        match try authorize_tenant_items(empty.view_of(), "docs:read") {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+        match try authorize_global_permission("admin:audit") {
+            .Err(.Forbidden) => {},
+            _ => assert false,
+        }
+    }
+
+    // Route metadata helpers
+    let m1 = json_route_meta<CrudTestItemInput, CrudTestItemDelete>("items.create", true)
+    assert m1.operation_id == .Some("items.create")
+    assert m1.require_auth
+    assert m1.body_schema == .Some(Schema.schema<CrudTestItemInput>())
+    assert m1.output_schema == .Some(Schema.schema<CrudTestItemDelete>())
+
+    let m2 = json_array_route_meta<CrudTestItemInput, CrudTestItemDelete>("items.batch")
+    assert m2.operation_id == .Some("items.batch")
+    assert !m2.require_auth
+    assert m2.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
+    assert m2.output_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemDelete>()))
+
+    let m3 = json_output_route_meta<CrudTestItemDelete>("items.summary", true)
+    assert m3.operation_id == .Some("items.summary")
+    assert m3.require_auth
+    assert m3.body_schema.is_none()
+    assert m3.output_schema == .Some(Schema.schema<CrudTestItemDelete>())
+}
+
+test "Mutation.tenant_ids extracts tenant column values for tenant-owned vs global models" {
+    // Global model -> .None
+    let global_ins = CrudTestItem.insert([
+        CrudTestItem.Insert { id: 1i64, title: "Global A" },
+        CrudTestItem.Insert { id: 2i64, title: "Global B" },
+    ])
+    assert Mutation.tenant_ids(global_ins).is_none()
+
+    // Tenant-owned model -> .Some(values)
+    let tenant_ins = CrudTestTenantItem.insert([
+        CrudTestTenantItem.Insert { id: 1i64, tenant_id: "t-1", title: "A" },
+        CrudTestTenantItem.Insert { id: 2i64, tenant_id: "t-2", title: "B" },
+    ])
+    assert Mutation.tenant_ids(tenant_ins) == .Some([
+        std.json.Value.Str("t-1"),
+        std.json.Value.Str("t-2"),
+    ])
+
+    // Entry missing the tenant column -> Null (fails closed)
+    let missing_tenant = build_patch<CrudTestTenantItem.Column, CrudTestTenantItem, CrudTestItem.Patch>([
+        CrudTestItem.Patch { id: 1i64, title: .Set { value: "No tenant" } },
+    ])
+    assert Mutation.tenant_ids(missing_tenant) == .Some([std.json.Value.Null])
+
+    // Verify crud_execute_authorized_mutation forwards extracted tenant_ids
+    let seen: std.sync.Shared<std.sync.Mutex<Option<Option<Vec<std.json.Value>>>>> =
+        std.sync.Shared.new_mutex(.None)
+    defer std.sync.Shared.release_mutex(move seen)
+    let db = new_crud_fake_db(DbRowSet.new(["id", "tenant_id", "title"], []), DbRowSet.new(["id", "tenant_id", "title"], [[DbValue.Int { value: 1i64 }, DbValue.Text { value: "t-1" }, DbValue.Text { value: "A" }]]))
+    defer close_crud_fake_db(move db)
+
+    provide { CrudFakeSession(db), RecordingMutationAuth(seen) } {
+        let _ = crud_execute_authorized_mutation("CrudTestTenantItem", .Insert, 2u64, tenant_ins, 201u16)?
+    }
+    let captured = std.sync.Shared.with_mutex(seen) { mut s => s.clone() }
+    assert captured == .Some(.Some([
+        std.json.Value.Str("t-1"),
+        std.json.Value.Str("t-2"),
+    ]))
 }

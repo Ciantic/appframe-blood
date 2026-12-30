@@ -113,6 +113,41 @@ priv fn has_expected_version(meta: ModelMeta, row: Map<str, std.json.Value>) -> 
     false
 }
 
+/// Extracts per-row tenant column values from `m` for authorization.
+///
+/// Returns `.None` when the model has no tenant column (global model), or `.Some(ids)`
+/// with one `std.json.Value` per entry (pushing `std.json.Value.Null` when an entry omits
+/// the tenant column so authorization fails closed). Models with more than one tenant
+/// column also fail closed with `.Some([std.json.Value.Null])`.
+pub fn Mutation.tenant_ids<C: Queryable, M>(m: Mutation<C, M>) -> Option<Vec<std.json.Value>> {
+    let meta = Queryable.query_meta<C>()
+    let tenant_col: Option<str> = .None
+    let tenant_count = 0u64
+    for c in meta.columns {
+        if c.tenant {
+            tenant_count = tenant_count + 1u64
+            if tenant_col is .None {
+                tenant_col = .Some(c.name.clone())
+            }
+        }
+    }
+    if tenant_count == 0u64 {
+        return .None
+    }
+    if tenant_count > 1u64 {
+        return .Some([std.json.Value.Null])
+    }
+    let .Some(col_name) = tenant_col else { return .None }
+    let ids: Vec<std.json.Value> = []
+    for entry in m.entries {
+        match entry.get_view(col_name) {
+            .Some(v) => ids.push(v.to_owned()),
+            .None => ids.push(std.json.Value.Null),
+        }
+    }
+    .Some(ids)
+}
+
 /// Materialize Blood defaults once, before rendering or retrying a batch.
 /// Pure SQL defaults take precedence and need no clock or randomness.
 pub fn Mutation.with_defaults<C: Queryable, M>(
