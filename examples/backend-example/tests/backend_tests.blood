@@ -1,99 +1,180 @@
 namespace backend_example
 
-priv fn seed_tenant_row(tid: str) needs { appframe.DbSession } fails { appframe.DbError } {
-    appframe.DbSession.exec_script(
-        "INSERT INTO \"tenant\" (\"id\", \"name\") VALUES ('${tid}', 'Acme');",
-    )?
+priv fn count_json_array_items(body: str) -> u64 fails { std.json.Bad } {
+    let items = std.json.decode<Vec<std.json.Value>>(body)?
+    items.len()
 }
 
-test "backend_example composes user_service + invoice_service, runs CRUD, transactional batch, async clock stream, and SDK gen" {
-    let db_schema = business_schema()?
-    let ddl = db_schema.generate_ddl(appframe.Dialect.Sqlite)?
-    assert ddl.contains("CREATE TABLE \"tenant\"")
-    assert ddl.contains("CREATE TABLE \"customer\"")
-
+test "backend_example generates TypeScript + Zod SDK for all routes" {
     let router = build_backend_router()?
-    let graph = invoice_service.invoice_query_graph()
-
-    // SDK generation produces valid TypeScript + Zod v4 for CRUD + clock stream.
     let sdk = appframe.emit_ts_from_router(router)?
+
     assert sdk.types_ts.contains("export type ClockTick =")
     assert sdk.operations_ts.contains("export const clock = defineStreamOperation")
-    assert sdk.operations_ts.contains("export const customers_query") || sdk.operations_ts.contains("\"customers.query\"")
+    assert sdk.operations_ts.contains("sendInvoice")
+    assert sdk.operations_ts.contains("invoices.query")
+    assert sdk.operations_ts.contains("customers.query")
+    assert sdk.operations_ts.contains("invoiceRows.query")
+    assert sdk.operations_ts.contains("sellers.query")
+    assert sdk.operations_ts.contains("customerInvoiceSummaries.query")
+}
+
+test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, sendInvoice, and atomic batch rollback" {
+    let router = build_backend_router()?
 
     provide { std.sys.Host } {
-        let db = appframe.sqlite.SqliteDb.open_memory()?
-        defer appframe.sqlite.SqliteDb.close(move db)
-        db.exec_script(ddl)?
-
-        let tid = invoice_service.TenantId {
-            value: appframe.UuidV7.parse("01900000-0000-7000-8000-000000000001")?,
+        let db = appframe.db.AnyDb.connect("sqlite::memory:")?
+        let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
+        defer {
+            std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
+                appframe.db.AnyDb.close(move inner_db)
+            }
         }
-        let uid = user_service.UserId {
-            value: appframe.UuidV7.parse("01900000-0000-7000-8000-000000000002")?,
-        }
-        let user_tid = user_service.TenantId { value: tid.value }
-        let session = user_service.AuthSession.new(uid, .Some(user_tid))
-            .with_global_grant("*")
+        let setup_handle = share_any_db(db_cell)
+        defer appframe.db.AnyDb.release_handle(move setup_handle)
+        let ids = setup_db(setup_handle)?
+        let auth = dev_authenticator(ids.user_tenant_id)
 
         provide {
-            std.tasks.PoolTasks,
-            appframe.sqlite.SqliteSession(db),
-            user_service.SessionQueryAuth(session),
-            user_service.SessionMutationAuth(session),
-            user_service.SessionRouteAuth(.Some(session.clone())),
-            appframe.DbSessionTransaction("business"),
-            BackendDispatch(graph),
-            appframe.AuthMiddleware(router),
-            appframe.ResponseHeaderMiddleware("x-service", "backend-example"),
-            BackendBidiStream,
-            BackendClockStream(2i64),
+            BackendServerDispatch(db_cell, router, auth),
         } {
-            seed_tenant_row(tid.value.text())?
-
-            // 1. Public health check passes through ResponseHeaderMiddleware.
+            // 1. GET /health returns 200 without X-User header.
             let health = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/health"))
             assert health.status == 200u16
-            assert health.header("x-service") == .Some("backend-example")
+            assert health.body_text()?.contains("ok")
 
-            // 2. CRUD insert + query via crud_try_dispatch.
-            let seller_insert: Vec<invoice_service.Seller.Insert> = [
-                invoice_service.Seller.Insert {
-                    tenant_id: tid,
-                    name: "Nordic Supplies",
-                    business_id: "FI1234567",
-                },
+            // 2. GET /api/invoices without X-User -> 401; unknown X-User: mallory -> 401.
+            let unauth = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/invoices"))
+            assert unauth.status == 401u16
+
+            let mallory = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/invoices").with_header("X-User", "mallory"),
+            )
+            assert mallory.status == 401u16
+
+            // 3. X-User: alice queries all seeded endpoints.
+            let alice_invoices = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/invoices").with_header("X-User", "alice"),
+            )
+            assert alice_invoices.status == 200u16
+            assert count_json_array_items(alice_invoices.body_text()?)? == 3u64
+
+            let alice_customers = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/customers").with_header("X-User", "alice"),
+            )
+            assert alice_customers.status == 200u16
+            let cust_body = alice_customers.body_text()?
+            assert count_json_array_items(cust_body)? == 1u64
+            assert cust_body.contains("Nordic Widgets Oy")
+
+            let alice_sellers = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/sellers").with_header("X-User", "alice"),
+            )
+            assert alice_sellers.status == 200u16
+            let seller_body = alice_sellers.body_text()?
+            assert count_json_array_items(seller_body)? == 1u64
+            assert seller_body.contains("Acme Invoicing Oy")
+
+            let alice_rows = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/invoice-rows").with_header("X-User", "alice"),
+            )
+            assert alice_rows.status == 200u16
+            assert count_json_array_items(alice_rows.body_text()?)? == 6u64
+
+            let alice_summaries = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/customer-invoice-summaries").with_header("X-User", "alice"),
+            )
+            assert alice_summaries.status == 200u16
+            let summary_body = alice_summaries.body_text()?
+            assert count_json_array_items(summary_body)? == 1u64
+            // Soft-deleted INV-2025-OLD must be excluded -> invoice_count is 2, not 3.
+            assert summary_body.contains("\"invoice_count\":2")
+
+            // 4. X-User: bob queries /api/invoices scoped to his tenant (3 seeded invoices).
+            let bob_invoices = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/invoices").with_header("X-User", "bob"),
+            )
+            assert bob_invoices.status == 200u16
+            assert count_json_array_items(bob_invoices.body_text()?)? == 3u64
+
+            // bob calling POST /api/invoices/send succeeds for his own tenant (200)...
+            let bob_send_ok_payload: Vec<SendInvoice> = [
+                SendInvoice { id: ids.invoice1_id.value, tenant_id: ids.tenant_id.value },
+                SendInvoice { id: ids.invoice2_id.value, tenant_id: ids.tenant_id.value },
             ]
-            let ins_req = appframe.ApiRequest.new(.Post, "/api/sellers")
-                .with_json_body(seller_insert)
-            let ins_res = appframe.dispatch_http(router, move ins_req)
-            assert ins_res.status == 201u16
+            let bob_send_ok = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/invoices/send")
+                    .with_header("X-User", "bob")
+                    .with_json_body(bob_send_ok_payload),
+            )
+            assert bob_send_ok.status == 200u16
+            let sent_body = bob_send_ok.body_text()?
+            assert count_json_array_items(sent_body)? == 2u64
+            assert sent_body.contains("01950000-0000-7000-8000-000000000000")
 
-            let q_res = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/sellers"))
-            assert q_res.status == 200u16
-            assert q_res.body_text()?.contains("Nordic Supplies")
+            // ...and fails (403 Forbidden) for a different tenant ID.
+            let other_tenant = appframe.UuidV7.parse("01950000-0000-7000-8000-999999999999")?
+            let bob_send_denied_payload: Vec<SendInvoice> = [
+                SendInvoice { id: ids.invoice1_id.value, tenant_id: other_tenant },
+            ]
+            let bob_send_denied = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/invoices/send")
+                    .with_header("X-User", "bob")
+                    .with_json_body(bob_send_denied_payload),
+            )
+            assert bob_send_denied.status == 403u16
 
-            // 3. Atomic transactional batch: second request fails -> entire transaction rolls back!
-            let cust_ok: Vec<invoice_service.Customer.Insert> = [
+            // 5. POST /api/batch with transactional: true rolls back atomically on failure.
+            let rollback_customer: Vec<invoice_service.Customer.Insert> = [
                 invoice_service.Customer.Insert {
-                    tenant_id: tid,
+                    tenant_id: ids.tenant_id,
                     name: "Rollback Co",
                     email: "rb@example.test",
                     address: "Oulu",
                     business_id: "FI9999999",
                 },
             ]
-            let bad_reqs: Vec<appframe.ApiRequest> = [
-                appframe.ApiRequest.new(.Post, "/api/customers").with_json_body(cust_ok),
-                appframe.ApiRequest.new(.Post, "/api/customers").with_body(std.bytes.of_str("not-json")),
-            ]
-            let tx_fail = try appframe.call_transaction(router, move bad_reqs)
-            assert tx_fail is .Err(_)
+            let batch_envelope = appframe.BatchEnvelope {
+                transactional: true,
+                requests: [
+                    appframe.BatchSubRequest {
+                        method: "POST",
+                        path: "/api/customers",
+                        body: .Some(std.json.decode<std.json.Value>(std.json.encode(rollback_customer))?),
+                    },
+                    appframe.BatchSubRequest {
+                        method: "POST",
+                        path: "/api/customers",
+                        body: .Some(std.json.Value.Str("invalid-customer-payload")),
+                    },
+                ],
+            }
+            let batch_res = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/batch")
+                    .with_header("X-User", "alice")
+                    .with_json_body(batch_envelope),
+            )
+            assert batch_res.status >= 400u16
 
             // Verify "Rollback Co" was NOT committed!
-            let cust_after_rb = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/customers"))
-            assert cust_after_rb.status == 200u16
-            assert !cust_after_rb.body_text()?.contains("Rollback Co")
+            let customers_after = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/customers").with_header("X-User", "alice"),
+            )
+            assert customers_after.status == 200u16
+            let after_body = customers_after.body_text()?
+            assert count_json_array_items(after_body)? == 1u64
+            assert !after_body.contains("Rollback Co")
         }
     }
 }
@@ -113,7 +194,7 @@ test "backend_example streams async ClockTick events over WebSocket" {
         std.tasks.PoolTasks,
         BackendHealthOnlyDispatch,
         BackendBidiStream,
-        BackendClockStream(2i64),
+        BackendClockStream(2i64, 5i64),
     } {
         let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
         let out_ch: std.sync.Channel<appframe.ws.ServerFrame> = std.sync.Channel.new(16u64)
@@ -146,5 +227,73 @@ test "backend_example streams async ClockTick events over WebSocket" {
         }
         std.sync.Channel.release(move in_ch)
         std.sync.Channel.release(move out_ch)
+    }
+}
+
+test "backend_example WS session forwards X-User header for authenticated RPC alongside async clock stream" {
+    let router = build_backend_router()?
+
+    provide { std.sys.Host } {
+        let db = appframe.db.AnyDb.connect("sqlite::memory:")?
+        let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
+        defer {
+            std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
+                appframe.db.AnyDb.close(move inner_db)
+            }
+        }
+        let setup_handle = share_any_db(db_cell)
+        defer appframe.db.AnyDb.release_handle(move setup_handle)
+        let ids = setup_db(setup_handle)?
+        let auth = dev_authenticator(ids.user_tenant_id)
+
+        provide {
+            std.tasks.PoolTasks,
+            BackendServerDispatch(db_cell, router, auth),
+            BackendBidiStream,
+            BackendClockStream(2i64, 5i64),
+        } {
+            let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
+            let out_ch: std.sync.Channel<appframe.ws.ServerFrame> = std.sync.Channel.new(16u64)
+            let ws_headers: [appframe.ApiHeader] = [
+                appframe.ApiHeader { name: "X-User", value: "alice" },
+            ]
+
+            scope {
+                let client_task = fork {
+                    let in_sink: std.sync.Sink<str> = in_ch.sink()
+                    defer std.sync.Sink.release(move in_sink)
+                    let _ = in_sink.send("{\"kind\":\"request\",\"id\":\"r1\",\"operationId\":\"invoices.query\"}")
+                    let _ = in_sink.send("{\"kind\":\"subscribe\",\"id\":\"c1\",\"operationId\":\"clock\"}")
+
+                    let got_rpc: bool = false
+                    let ticks: u64 = 0u64
+                    let ended: bool = false
+                    while !(got_rpc && ended) {
+                        match try out_ch.recv() {
+                            .Ok(.Response { id, status, body }) => {
+                                if id == "r1" {
+                                    assert status == 200u16
+                                    assert body is .Some(v) && v.len() == 3u64
+                                    got_rpc = true
+                                }
+                            },
+                            .Ok(.Event { id, data: _ }) => {
+                                if id == "c1" { ticks = ticks + 1u64 }
+                            },
+                            .Ok(.StreamEnd { id }) => {
+                                if id == "c1" { ended = true }
+                            },
+                            .Ok(_) => (),
+                            .Err(_) => break,
+                        }
+                    }
+                    assert got_rpc && ticks == 2u64 && ended
+                }
+                appframe.ws.run_push_ws_session(router, appframe.ws.WsConfig.default(), ws_headers, in_ch, out_ch)
+                let _ = std.tasks.Task.join_ok(move client_task)
+            }
+            std.sync.Channel.release(move in_ch)
+            std.sync.Channel.release(move out_ch)
+        }
     }
 }

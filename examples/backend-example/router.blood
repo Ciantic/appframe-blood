@@ -3,27 +3,66 @@ namespace backend_example
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_BATCH: u32 = 2u32
 pub const ROUTE_CLOCK_STREAM: u32 = 3u32
+pub const ROUTE_SEND_INVOICE: u32 = 4u32
+pub const ROUTE_CUSTOMER_INVOICE_SUMMARIES: u32 = 5u32
 
-pub const SELLER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds {
-    query: 100u32,
-    insert: 101u32,
-    patch: 102u32,
-    merge: 103u32,
-    delete: 104u32,
-}
-
-pub const CUSTOMER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds {
-    query: 200u32,
-    insert: 201u32,
-    patch: 202u32,
-    merge: 203u32,
-    delete: 204u32,
-}
+pub const SELLER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(100u32)
+pub const CUSTOMER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(200u32)
+pub const INVOICE_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(300u32)
+pub const INVOICE_ROW_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(400u32)
 
 /// Event payload pushed by the async `clock` WebSocket stream.
 @derive(Eq, Show, std.Json, appframe.Schema)
 pub struct ClockTick {
     pub tick: i64,
+}
+
+/// Request item for `POST /api/invoices/send`.
+/// Uses `appframe.UuidV7` because `invoice_service.InvoiceId` and `TenantId` do not derive `Schema`.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct SendInvoice {
+    pub id: appframe.UuidV7,
+    pub tenant_id: appframe.UuidV7,
+}
+
+priv fn placeholder_sent_id() -> appframe.UuidV7 {
+    let parsed = try appframe.UuidV7.parse("01950000-0000-7000-8000-000000000000")
+    match parsed {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            placeholder_sent_id()
+        },
+    }
+}
+
+/// Handles `POST /api/invoices/send`: decodes `Vec<SendInvoice>`, checks `invoice:send`
+/// permission for each invoice's tenant (or caller scope when empty), and returns
+/// placeholder `InvoiceSentId` UUIDv7 values of the same length.
+pub fn send_invoice(
+    req: appframe.ApiRequest,
+) -> appframe.ApiResponse needs { appframe.QueryAuthorizer } fails { appframe.ApiError } {
+    let invoices = req.json<Vec<SendInvoice>>()?
+    if invoices.is_empty() {
+        if !appframe.QueryAuthorizer.allows(appframe.QueryAuthorizer.scope(), "invoice:send") {
+            fail appframe.ApiError.Forbidden
+        }
+    } else {
+        for inv in invoices {
+            let scope = appframe.QueryScope.Tenant {
+                id: std.json.Value.Str(inv.tenant_id.text()),
+            }
+            if !appframe.QueryAuthorizer.allows(scope, "invoice:send") {
+                fail appframe.ApiError.Forbidden
+            }
+        }
+    }
+    let placeholder = placeholder_sent_id()
+    let out: Vec<appframe.UuidV7> = Vec.with_capacity(invoices.len())
+    for _ in invoices {
+        out.push(placeholder)
+    }
+    appframe.ApiResponse.ok_json(out)
 }
 
 /// Composed database schema combining `user_service` and `invoice_service`.
@@ -49,7 +88,7 @@ priv fn model_mut_meta(
         batchable: true,
         transactional: true,
         database_slots: ["business"],
-        permissions: ["${root_model}:${perm}"],
+        scoped_permissions: ["${root_model}:${perm}"],
         require_auth: true,
         body_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<std.json.Value>())),
         output_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<appframe.MutationResult>())),
@@ -86,6 +125,22 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
         .with_batchable(false)
         .without_ws_rpc()
         .with_require_auth()
+    let send_invoice_meta = appframe.RouteMeta {
+        operation_id: .Some("sendInvoice"),
+        batchable: true,
+        transactional: false,
+        ws_rpc: true,
+        scoped_permissions: ["invoice:send"],
+        require_auth: true,
+        body_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<SendInvoice>())),
+        output_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<appframe.UuidV7>())),
+    }
+    let summary_meta = appframe.crud_query_meta(
+        graph,
+        "CustomerInvoiceSummary",
+        "customerInvoiceSummaries.query",
+        true,
+    )?
     let clock_meta = appframe.RouteMeta {
         operation_id: .Some("clock"),
         ws_rpc: false,
@@ -98,13 +153,18 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
     let r = appframe.ApiRouter.new()
     r = add_model_crud_routes(move r, "/api/sellers", SELLER_IDS, graph, "Seller", "sellers")?
     r = add_model_crud_routes(move r, "/api/customers", CUSTOMER_IDS, graph, "Customer", "customers")?
+    r = add_model_crud_routes(move r, "/api/invoices", INVOICE_IDS, graph, "Invoice", "invoices")?
+    r = add_model_crud_routes(move r, "/api/invoice-rows", INVOICE_ROW_IDS, graph, "InvoiceRow", "invoiceRows")?
+    r = appframe.ApiRouter.add_http(move r, ROUTE_CUSTOMER_INVOICE_SUMMARIES, .Get, "/api/customer-invoice-summaries", move summary_meta)?
+    r = appframe.ApiRouter.add_http(move r, ROUTE_SEND_INVOICE, .Post, "/api/invoices/send", move send_invoice_meta)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_HEALTH, .Get, "/health", move health_meta)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_BATCH, .Post, "/api/batch", move batch_meta)?
     r = appframe.ApiRouter.add_stream(move r, ROUTE_CLOCK_STREAM, "/ws/clock", move clock_meta)?
     r
 }
 
-/// Multi-service request dispatcher using `crud_try_dispatch` for Seller and Customer CRUD.
+/// Inner ambient-`DbSession` request dispatcher for Seller, Customer, Invoice, InvoiceRow CRUD,
+/// CustomerInvoiceSummary queries, `sendInvoice`, and `/health`.
 pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch needs {
     appframe.DbSession,
     appframe.QueryAuthorizer,
@@ -115,6 +175,12 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         if route_id == ROUTE_HEALTH {
             return appframe.ApiResponse.ok_json("ok")
+        }
+        if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
+            return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
+        }
+        if route_id == ROUTE_SEND_INVOICE {
+            return send_invoice(req)?
         }
         if appframe.crud_try_dispatch<
             invoice_service.Seller.Column,
@@ -134,12 +200,90 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
         >(route_id, CUSTOMER_IDS, req, graph, "Customer")? is .Some(res) {
             return res
         }
+        if appframe.crud_try_dispatch<
+            invoice_service.Invoice.Column,
+            invoice_service.Invoice,
+            invoice_service.Invoice.Insert,
+            invoice_service.Invoice.Patch,
+            invoice_service.Invoice.Delete,
+        >(route_id, INVOICE_IDS, req, graph, "Invoice")? is .Some(res) {
+            return res
+        }
+        if appframe.crud_try_dispatch<
+            invoice_service.InvoiceRow.Column,
+            invoice_service.InvoiceRow,
+            invoice_service.InvoiceRow.Insert,
+            invoice_service.InvoiceRow.Patch,
+            invoice_service.InvoiceRow.Delete,
+        >(route_id, INVOICE_ROW_IDS, req, graph, "InvoiceRow")? is .Some(res) {
+            return res
+        }
         fail appframe.ApiError.NotFound
     }
 }
 
-/// Async server-push stream emitting `ClockTick` events until `max_ticks` or cancellation.
-pub layer BackendClockStream(max_ticks: i64): appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
+priv fn share_any_db(db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>>) -> appframe.db.AnyDb {
+    std.sync.Shared.with_mutex(db_cell) { mut d =>
+        d.share()
+    }
+}
+
+/// Top-level per-request dispatcher providing fresh `AnySession(db)` and per-request
+/// `DevHeaderAuthenticator` authentication.
+///
+/// - `ROUTE_HEALTH` returns `200 "ok"` without authenticating or acquiring a DB session.
+/// - `ROUTE_BATCH` authenticates and opens ONE `AnySession(db)` + `DbSessionTransaction("business")`
+///   so transactional batches execute atomically on a single pinned connection.
+/// - All other routes authenticate and open a fresh per-request `AnySession(db)`.
+pub layer BackendServerDispatch(
+    db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>>,
+    router: appframe.ApiRouter,
+    auth: DevHeaderAuthenticator,
+): appframe.ApiDispatch needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == ROUTE_HEALTH {
+            return appframe.ApiResponse.ok_json("ok")
+        }
+        let session = auth.authenticate_request(req)?
+        let db = share_any_db(db_cell)
+        defer appframe.db.AnyDb.release_handle(move db)
+        let graph = invoice_service.invoice_query_graph()
+        if route_id == ROUTE_BATCH {
+            return provide {
+                appframe.db.AnySession(db),
+                appframe.DbSessionTransaction("business"),
+                user_service.SessionQueryAuth(session),
+                user_service.SessionMutationAuth(session),
+                BackendDispatch(graph),
+            } {
+                appframe.dispatch_batch_request(router, req)
+            }
+        }
+        provide {
+            appframe.db.AnySession(db),
+            user_service.SessionQueryAuth(session),
+            user_service.SessionMutationAuth(session),
+            BackendDispatch(graph),
+        } {
+            appframe.ApiDispatch.handle(route_id, req)?
+        }
+    }
+}
+
+/// Async server-push stream emitting `ClockTick` events until `max_ticks` (or indefinitely when
+/// `max_ticks <= 0`) or cancellation.
+pub layer BackendClockStream(
+    max_ticks: i64,
+    interval_ms: i64,
+): appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
     fn run_stream(
         route_id: u32,
         _req: appframe.ApiRequest,
@@ -150,9 +294,9 @@ pub layer BackendClockStream(max_ticks: i64): appframe.ApiPushStreamDispatch nee
             fail appframe.ApiError.NotFound
         }
         let n: i64 = 1i64
-        while n <= max_ticks && !cancel.is_cancelled() {
+        while (max_ticks <= 0i64 || n <= max_ticks) && !cancel.is_cancelled() {
             let _ = sink.send(appframe.StreamEvent.json(ClockTick { tick: n }))
-            let _ = try std.tasks.sleep(std.time.millis(5))
+            let _ = try std.tasks.sleep(std.time.millis(interval_ms))
             n = n + 1i64
         }
     }

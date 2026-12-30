@@ -42,7 +42,8 @@ priv fn trim_ows_slice(raw: [u8]) -> [u8] {
     raw[lo..hi]
 }
 
-priv fn extract_headers(req: http.Request) -> Vec<appframe.ApiHeader> {
+/// Extracts all HTTP headers from `req` into `appframe.ApiHeader` entries.
+pub fn extract_headers(req: http.Request) -> Vec<appframe.ApiHeader> {
     let rx: [u8] = req.rx.view_of()
     let headers: Vec<appframe.ApiHeader> = []
     let has_host: bool = false
@@ -214,8 +215,8 @@ pub fn handle_batch_http_request(
 }
 
 /// Validates `Sec-WebSocket-Key` on `req` and returns either a `101 Switching Protocols`
-/// `http.Outcome.Upgrade` or an RFC 9457 `400 Bad Request` reply.
-pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outcome {
+/// `http.Outcome.Upgrade` carrying `flight_id` or an RFC 9457 `400 Bad Request` reply.
+pub fn websocket_upgrade_outcome_with_flight(req: http.Request, flight_id: u64) -> http.Outcome {
     let key: str = match req.header("Sec-WebSocket-Key") {
         .Some(k) => k,
         .None => return http.Outcome.Reply(
@@ -232,7 +233,13 @@ pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outco
     let _ = try h.headers.set("Upgrade", "websocket")
     let _ = try h.headers.set("Connection", "Upgrade")
     let _ = try h.headers.set("Sec-WebSocket-Accept", accept)
-    http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(route_id.to_u64()) }
+    http.Outcome.Upgrade { head: move h, flight: http.FlightId.new(flight_id) }
+}
+
+/// Validates `Sec-WebSocket-Key` on `req` and returns either a `101 Switching Protocols`
+/// `http.Outcome.Upgrade` or an RFC 9457 `400 Bad Request` reply.
+pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outcome {
+    websocket_upgrade_outcome_with_flight(req, route_id.to_u64())
 }
 
 /// `http.Exchange` adapter backed by `appframe.ApiRouter` and `appframe.ApiDispatch`.

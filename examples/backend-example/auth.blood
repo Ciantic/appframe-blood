@@ -1,0 +1,84 @@
+namespace backend_example
+
+/// Development header-based authenticator mapping `x-user` (`"alice"` or `"bob"`)
+/// to pre-populated `user_service.AuthSession` values.
+///
+/// - `"alice"` holds global grants across all invoice-service resources.
+/// - `"bob"` holds the same grants scoped strictly to the configured `tenant_id`.
+pub struct DevHeaderAuthenticator {
+    pub alice: user_service.AuthSession,
+    pub bob: user_service.AuthSession,
+}
+
+priv fn unreachable_id() -> user_service.UserId {
+    assert false
+    unreachable_id()
+}
+
+priv fn parse_user_id(raw: str) -> user_service.UserId {
+    let parsed = try appframe.UuidV7.parse(raw)
+    match parsed {
+        .Ok(value) => user_service.UserId { value },
+        .Err(_) => unreachable_id(),
+    }
+}
+
+priv fn invoice_service_grants() -> Vec<str> {
+    let scopes: [str] = [
+        "invoice",
+        "customer",
+        "invoice_row",
+        "seller",
+        "customer_invoice_summary",
+        "Invoice",
+        "Customer",
+        "InvoiceRow",
+        "Seller",
+        "CustomerInvoiceSummary",
+    ]
+    let actions: [str] = ["read", "create", "update", "merge", "delete"]
+    let grants: Vec<str> = []
+    for scope in scopes {
+        for action in actions {
+            grants.push("${scope}:${action}")
+        }
+    }
+    grants.push("invoice:send")
+    grants
+}
+
+/// Constructs a `DevHeaderAuthenticator` whose tenant-scoped user (`"bob"`)
+/// is restricted to `tenant_id`.
+pub fn dev_authenticator(tenant_id: user_service.TenantId) -> DevHeaderAuthenticator {
+    let grants = invoice_service_grants()
+
+    let alice_id = parse_user_id("01950000-0000-7000-8000-00000000a001")
+    let alice = user_service.AuthSession.new(alice_id, .None)
+    for grant in grants {
+        alice = alice.with_global_grant(grant)
+    }
+
+    let bob_id = parse_user_id("01950000-0000-7000-8000-00000000b002")
+    let bob = user_service.AuthSession.new(bob_id, .Some(tenant_id))
+    for grant in grants {
+        bob = bob.with_tenant_grant(tenant_id, grant)
+    }
+
+    DevHeaderAuthenticator { alice, bob }
+}
+
+/// Authenticates an HTTP/API request by inspecting the case-insensitive `x-user` header.
+/// Fails with `ApiError.Unauthorized` when the header is missing or unknown.
+pub fn DevHeaderAuthenticator.authenticate_request(
+    auth: DevHeaderAuthenticator,
+    req: appframe.ApiRequest,
+) -> user_service.AuthSession fails { appframe.ApiError } {
+    let .Some(user) = req.header("x-user") else {
+        fail appframe.ApiError.Unauthorized
+    }
+    match user {
+        "alice" => auth.alice.clone(),
+        "bob" => auth.bob.clone(),
+        _ => fail appframe.ApiError.Unauthorized,
+    }
+}

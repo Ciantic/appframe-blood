@@ -137,14 +137,58 @@ priv fn run_ws_loop(
     http.Duplex.close(move d)
 }
 
+priv fn new_upgrade_header_store() -> std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>> {
+    std.sync.Mutex.new(Map.new<u64, Vec<appframe.ApiHeader>>())
+}
+
+priv fn store_upgrade_headers(
+    store: view std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>>,
+    flight_id: u64,
+    move headers: Vec<appframe.ApiHeader>,
+) {
+    store.with { mut pending =>
+        pending.insert(flight_id, move headers)
+    }
+}
+
+priv fn take_upgrade_headers(
+    store: view std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>>,
+    flight_id: u64,
+) -> Vec<appframe.ApiHeader> {
+    store.with { mut pending =>
+        match pending.remove(flight_id) {
+            .Some(headers) => move headers,
+            .None => [],
+        }
+    }
+}
+
+priv fn upgrade_with_headers(
+    req: http.Request,
+    next_flight: std.sync.Atomic<u64>,
+    store: view std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>>,
+) -> http.Outcome {
+    let flight_id = next_flight.fetch_add(1u64, .Relaxed) + 1u64
+    let outcome = appframe.http.websocket_upgrade_outcome_with_flight(req, flight_id)
+    if outcome is http.Outcome.Upgrade { .. } {
+        let headers = appframe.http.extract_headers(req)
+        store_upgrade_headers(store, flight_id, move headers)
+    }
+    outcome
+}
+
 /// Combined `http.Exchange` adapter serving `appframe.ApiRouter` HTTP routes via `appframe.http`
-/// and upgrading `ws_path` to the multiplexed WebSocket RPC + stream loop.
+/// and upgrading `ws_path` to the multiplexed WebSocket RPC + bidirectional stream loop,
+/// forwarding HTTP upgrade headers (such as `Authorization` or `X-User`) to the WS session.
 pub layer ApiHttpWsExchange(
     router: appframe.ApiRouter,
     ws_path: str,
     ws_route_id: u32,
     config: WsConfig,
 ): http.Exchange needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, std.sys.Net } {
+    let next_flight: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let pending_headers: std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>> = new_upgrade_header_store()
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         appframe.http.register_api_routes(router, mut b)?
         b.add(http.Method.Get, ws_path, ws_route_id, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
@@ -152,7 +196,7 @@ pub layer ApiHttpWsExchange(
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == ws_route_id {
-            return appframe.http.websocket_upgrade_outcome(req, ws_route_id)
+            return upgrade_with_headers(req, next_flight, pending_headers)
         }
         let body_bytes: [u8] = match body {
             .Empty => b"",
@@ -166,8 +210,55 @@ pub layer ApiHttpWsExchange(
         http.Outcome.Reply(appframe.http.handle_http_request(router, req, body_bytes))
     }
 
-    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        run_ws_connection(router, config, [], move detached)
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let headers = take_upgrade_headers(pending_headers, flight.raw())
+        run_ws_connection(router, config, move headers, move detached)
+        .None
+    }
+}
+
+/// Combined `http.Exchange` adapter serving `appframe.ApiRouter` HTTP routes via `appframe.http`
+/// and upgrading `ws_path` to the concurrent async server-push + multiplexed WebSocket RPC loop,
+/// forwarding HTTP upgrade headers (such as `Authorization` or `X-User`) to the WS session.
+pub layer ApiHttpWsPushExchange(
+    router: appframe.ApiRouter,
+    ws_path: str,
+    ws_route_id: u32,
+    config: WsConfig,
+): http.Exchange needs {
+    appframe.ApiDispatch,
+    appframe.ApiStreamDispatch,
+    appframe.ApiPushStreamDispatch,
+    std.tasks.Tasks,
+    std.sys.Net,
+} {
+    let next_flight: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let pending_headers: std.sync.Mutex<Map<u64, Vec<appframe.ApiHeader>>> = new_upgrade_header_store()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        appframe.http.register_api_routes(router, mut b)?
+        b.add(http.Method.Get, ws_path, ws_route_id, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ws_route_id {
+            return upgrade_with_headers(req, next_flight, pending_headers)
+        }
+        let body_bytes: [u8] = match body {
+            .Empty => b"",
+            .Buffered => req.body_bytes(),
+            .Spooled { .. } => {
+                return http.Outcome.Reply(
+                    appframe.http.error_to_http_response(appframe.ApiError.bad_request("spooled request bodies are not supported")),
+                )
+            },
+        }
+        http.Outcome.Reply(appframe.http.handle_http_request(router, req, body_bytes))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let headers = take_upgrade_headers(pending_headers, flight.raw())
+        run_ws_connection_push(router, config, headers.view_of(), move detached)
         .None
     }
 }

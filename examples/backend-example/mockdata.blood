@@ -1,0 +1,180 @@
+namespace backend_example
+
+/// Deterministic IDs inserted by `seed_mockdata()`.
+@derive(Copy, Eq, Show)
+pub struct SeedIds {
+    pub tenant_id: invoice_service.TenantId,
+    pub user_tenant_id: user_service.TenantId,
+    pub customer_id: invoice_service.CustomerId,
+    pub seller_id: invoice_service.SellerId,
+    pub invoice1_id: invoice_service.InvoiceId,
+    pub invoice2_id: invoice_service.InvoiceId,
+    pub invoice3_id: invoice_service.InvoiceId,
+}
+
+priv fn unreachable_uuid() -> appframe.UuidV7 {
+    assert false
+    unreachable_uuid()
+}
+
+priv fn parse_uuid(raw: str) -> appframe.UuidV7 {
+    let parsed = try appframe.UuidV7.parse(raw)
+    match parsed {
+        .Ok(value) => value,
+        .Err(_) => unreachable_uuid(),
+    }
+}
+
+/// Returns the deterministic seed IDs matching Rust's `example-backend`.
+pub fn default_seed_ids() -> SeedIds {
+    let tid = parse_uuid("01950000-0000-7000-8000-000000000001")
+    SeedIds {
+        tenant_id: invoice_service.TenantId { value: tid },
+        user_tenant_id: user_service.TenantId { value: tid },
+        customer_id: invoice_service.CustomerId { value: parse_uuid("01950000-0000-7000-8000-000000000010") },
+        seller_id: invoice_service.SellerId { value: parse_uuid("01950000-0000-7000-8000-000000000020") },
+        invoice1_id: invoice_service.InvoiceId { value: parse_uuid("01950000-0000-7000-8000-000000000101") },
+        invoice2_id: invoice_service.InvoiceId { value: parse_uuid("01950000-0000-7000-8000-000000000102") },
+        invoice3_id: invoice_service.InvoiceId { value: parse_uuid("01950000-0000-7000-8000-000000000103") },
+    }
+}
+
+priv fn make_row_insert(
+    id_raw: str,
+    tenant_id: invoice_service.TenantId,
+    invoice_id: invoice_service.InvoiceId,
+    description: str,
+    qty: str,
+    unit: str,
+    price: str,
+    ts: invoice_service.Timestamp,
+) -> invoice_service.InvoiceRow.Insert {
+    invoice_service.InvoiceRow.Insert {
+        id: .Some(invoice_service.InvoiceRowId { value: parse_uuid(id_raw) }),
+        tenant_id,
+        invoice_id,
+        description: .Some(description.clone()),
+        quantity: .Some(invoice_service.Quantity { value: qty.clone() }),
+        unit: .Some(unit.clone()),
+        unit_price: .Some(invoice_service.Money { value: price.clone() }),
+        tax_rate: .Some(invoice_service.TaxRate { value: "0.25" }),
+        created_at: .Some(ts.clone()),
+        updated_at: .Some(ts.clone()),
+        version: .Some(invoice_service.RowVersion { value: 0i64 }),
+    }
+}
+
+/// Validates `business_schema()` and applies its DDL to the active `DbSession`.
+pub fn init_schema() needs { appframe.DbSession } fails { appframe.DbError, appframe.SchemaError } {
+    let bound = appframe.BoundDatabase.new(business_schema()?)?
+    bound.apply_ddl()?
+}
+
+/// Seeds the deterministic demo tenant, seller, customer, invoices, and invoice rows
+/// inside a single transaction.
+pub fn seed_mockdata() -> SeedIds needs { appframe.DbSession } fails { appframe.DbError } {
+    let ids = default_seed_ids()
+    let customer_time = invoice_service.Timestamp { value: "2026-01-01T00:00:00Z" }
+    let invoice1_time = invoice_service.Timestamp { value: "2026-01-10T10:00:00Z" }
+    let invoice2_time = invoice_service.Timestamp { value: "2026-01-12T10:00:00Z" }
+    let invoice3_time = invoice_service.Timestamp { value: "2025-12-01T10:00:00Z" }
+    let deleted_time = invoice_service.Timestamp { value: "2026-01-05T00:00:00Z" }
+    let v0 = invoice_service.RowVersion { value: 0i64 }
+    let dialect = appframe.DbSession.dialect()
+
+    appframe.with_transaction(dialect == appframe.Dialect.Sqlite) {
+        let tenant_sql = match dialect {
+            .Postgres => "INSERT INTO \"tenant\" (\"id\", \"name\") VALUES ($1, $2) ON CONFLICT (\"id\") DO NOTHING",
+            .Sqlite => "INSERT INTO \"tenant\" (\"id\", \"name\") VALUES (?, ?) ON CONFLICT (\"id\") DO NOTHING",
+        }
+        let tenant_params: [appframe.SqlParam] = [
+            appframe.SqlParam { sql_type: "uuid", value: std.json.Value.Str(ids.tenant_id.value.text()) },
+            appframe.SqlParam { sql_type: "text", value: std.json.Value.Str("Acme Corp") },
+        ]
+        let _ = appframe.DbSession.exec(tenant_sql, tenant_params)?
+
+        let _ = invoice_service.Seller.insert([
+            invoice_service.Seller.Insert {
+                id: .Some(ids.seller_id),
+                tenant_id: ids.tenant_id,
+                name: "Acme Invoicing Oy",
+                business_id: "7654321-0",
+                created_at: .Some(customer_time.clone()),
+                updated_at: .Some(customer_time.clone()),
+                version: .Some(v0),
+            },
+        ]).execute()?
+
+        let _ = invoice_service.Customer.insert([
+            invoice_service.Customer.Insert {
+                id: .Some(ids.customer_id),
+                tenant_id: ids.tenant_id,
+                name: "Nordic Widgets Oy",
+                email: "billing@nordicwidgets.example",
+                address: "Mannerheimintie 1, Helsinki",
+                business_id: "1234567-8",
+                created_at: .Some(customer_time.clone()),
+                updated_at: .Some(customer_time.clone()),
+                version: .Some(v0),
+            },
+        ]).execute()?
+
+        let _ = invoice_service.Invoice.insert([
+            invoice_service.Invoice.Insert {
+                id: .Some(ids.invoice1_id),
+                tenant_id: ids.tenant_id,
+                number: .Some("INV-2026-001"),
+                customer_id: .Some(ids.customer_id),
+                seller_id: .Some(ids.seller_id),
+                notes: .Some("Standard widget order"),
+                created_at: .Some(invoice1_time.clone()),
+                updated_at: .Some(invoice1_time.clone()),
+                version: .Some(v0),
+            },
+            invoice_service.Invoice.Insert {
+                id: .Some(ids.invoice2_id),
+                tenant_id: ids.tenant_id,
+                number: .Some("INV-2026-VIP"),
+                customer_id: .Some(ids.customer_id),
+                seller_id: .Some(ids.seller_id),
+                notes: .Some("Priority VIP contract"),
+                created_at: .Some(invoice2_time.clone()),
+                updated_at: .Some(invoice2_time.clone()),
+                version: .Some(v0),
+            },
+            invoice_service.Invoice.Insert {
+                id: .Some(ids.invoice3_id),
+                tenant_id: ids.tenant_id,
+                number: .Some("INV-2025-OLD"),
+                customer_id: .Some(ids.customer_id),
+                seller_id: .Some(ids.seller_id),
+                notes: .Some("Archived invoice"),
+                created_at: .Some(invoice3_time.clone()),
+                updated_at: .Some(invoice3_time.clone()),
+                deleted_at: .Some(deleted_time.clone()),
+                version: .Some(v0),
+            },
+        ]).execute()?
+
+        let _ = invoice_service.InvoiceRow.insert([
+            make_row_insert("01950000-0000-7000-8000-000000001001", ids.tenant_id, ids.invoice1_id, "Consulting hours", "2", "h", "100", invoice1_time.clone()),
+            make_row_insert("01950000-0000-7000-8000-000000001002", ids.tenant_id, ids.invoice1_id, "Widget pack", "1", "pcs", "100", invoice1_time.clone()),
+            make_row_insert("01950000-0000-7000-8000-000000001003", ids.tenant_id, ids.invoice1_id, "Shipping fee", "1", "pcs", "50", invoice1_time.clone()),
+            make_row_insert("01950000-0000-7000-8000-000000001004", ids.tenant_id, ids.invoice2_id, "Annual enterprise license", "1", "yr", "800", invoice2_time.clone()),
+            make_row_insert("01950000-0000-7000-8000-000000001005", ids.tenant_id, ids.invoice2_id, "Dedicated onboarding", "4", "h", "100", invoice2_time.clone()),
+            make_row_insert("01950000-0000-7000-8000-000000001006", ids.tenant_id, ids.invoice3_id, "Legacy support", "1", "mo", "250", invoice3_time.clone()),
+        ]).execute()?
+
+        ids
+    }?
+}
+
+/// Initializes the database schema and seeds mock data on an `AnyDb` handle.
+pub fn setup_db(
+    db: appframe.db.AnyDb,
+) -> SeedIds needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError, appframe.SchemaError } {
+    provide { appframe.db.AnySession(db) } {
+        init_schema()?
+        seed_mockdata()?
+    }
+}
