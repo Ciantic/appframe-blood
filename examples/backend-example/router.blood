@@ -3,12 +3,6 @@ namespace backend_example
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_BATCH: u32 = 2u32
 pub const ROUTE_CLOCK_STREAM: u32 = 3u32
-pub const ROUTE_CUSTOMER_INVOICE_SUMMARIES: u32 = 5u32
-
-pub const SELLER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(100u32)
-pub const CUSTOMER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(200u32)
-pub const INVOICE_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(300u32)
-pub const INVOICE_ROW_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(400u32)
 
 /// Event payload pushed by the async `clock` WebSocket stream.
 @derive(Eq, Show, std.Json, appframe.Schema)
@@ -33,45 +27,8 @@ pub fn business_schema() -> appframe.DatabaseSchema fails { appframe.SchemaError
     ])?
 }
 
-priv fn model_mut_meta(
-    op_prefix: str,
-    root_model: str,
-    op: str,
-    perm: str,
-) -> appframe.RouteMeta {
-    appframe.RouteMeta {
-        operation_id: .Some("${op_prefix}.${op}"),
-        batchable: true,
-        transactional: true,
-        database_slots: ["business"],
-        scoped_permissions: ["${root_model}:${perm}"],
-        require_auth: true,
-        body_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<std.json.Value>())),
-        output_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<appframe.MutationResult>())),
-    }
-}
-
-priv fn add_model_crud_routes(
-    move router: appframe.ApiRouter,
-    base_path: str,
-    ids: appframe.CrudRouteIds,
-    graph: appframe.QueryGraph,
-    root_model: str,
-    op_prefix: str,
-) -> appframe.ApiRouter fails { appframe.ApiError } {
-    let q_meta = appframe.crud_query_meta(graph, root_model, "${op_prefix}.query", true)?
-    let r = router
-    r = appframe.ApiRouter.add_http(move r, ids.query, .Get, base_path, move q_meta)?
-    r = appframe.ApiRouter.add_http(move r, ids.insert, .Post, base_path, model_mut_meta(op_prefix, root_model, "insert", "create"))?
-    r = appframe.ApiRouter.add_http(move r, ids.patch, .Patch, base_path, model_mut_meta(op_prefix, root_model, "patch", "update"))?
-    r = appframe.ApiRouter.add_http(move r, ids.merge, .Put, base_path, model_mut_meta(op_prefix, root_model, "merge", "update"))?
-    r = appframe.ApiRouter.add_http(move r, ids.delete, .Delete, base_path, model_mut_meta(op_prefix, root_model, "delete", "delete"))?
-    r
-}
-
 /// Builds the multi-service HTTP + WebSocket router matching Rust's `example-backend`.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
-    let graph = invoice_service.invoice_query_graph()
     let health_meta = appframe.json_output_route_meta<str>("health", false)
         .with_batchable(false)
         .without_ws_rpc()
@@ -80,12 +37,6 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
         .with_batchable(false)
         .without_ws_rpc()
         .with_require_auth()
-    let summary_meta = appframe.crud_query_meta(
-        graph,
-        "CustomerInvoiceSummary",
-        "customerInvoiceSummaries.query",
-        true,
-    )?
     let clock_meta = appframe.RouteMeta {
         operation_id: .Some("clock"),
         ws_rpc: false,
@@ -96,11 +47,6 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
     }
 
     let r = appframe.ApiRouter.new()
-    r = add_model_crud_routes(move r, "/api/sellers", SELLER_IDS, graph, "Seller", "sellers")?
-    r = add_model_crud_routes(move r, "/api/customers", CUSTOMER_IDS, graph, "Customer", "customers")?
-    r = add_model_crud_routes(move r, "/api/invoices", INVOICE_IDS, graph, "Invoice", "invoices")?
-    r = add_model_crud_routes(move r, "/api/invoice-rows", INVOICE_ROW_IDS, graph, "InvoiceRow", "invoiceRows")?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_CUSTOMER_INVOICE_SUMMARIES, .Get, "/api/customer-invoice-summaries", move summary_meta)?
     r = register_generated_routes(move r)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_HEALTH, .Get, "/health", move health_meta)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_BATCH, .Post, "/api/batch", move batch_meta)?
@@ -121,46 +67,7 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
         if route_id == ROUTE_HEALTH {
             return appframe.ApiResponse.ok_json(health())
         }
-        if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
-            return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
-        }
-        if dispatch_generated_route(route_id, req)? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.Seller.Column,
-            invoice_service.Seller,
-            invoice_service.Seller.Insert,
-            invoice_service.Seller.Patch,
-            invoice_service.Seller.Delete,
-        >(route_id, SELLER_IDS, req, graph, "Seller")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.Customer.Column,
-            invoice_service.Customer,
-            invoice_service.Customer.Insert,
-            invoice_service.Customer.Patch,
-            invoice_service.Customer.Delete,
-        >(route_id, CUSTOMER_IDS, req, graph, "Customer")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.Invoice.Column,
-            invoice_service.Invoice,
-            invoice_service.Invoice.Insert,
-            invoice_service.Invoice.Patch,
-            invoice_service.Invoice.Delete,
-        >(route_id, INVOICE_IDS, req, graph, "Invoice")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.InvoiceRow.Column,
-            invoice_service.InvoiceRow,
-            invoice_service.InvoiceRow.Insert,
-            invoice_service.InvoiceRow.Patch,
-            invoice_service.InvoiceRow.Delete,
-        >(route_id, INVOICE_ROW_IDS, req, graph, "InvoiceRow")? is .Some(res) {
+        if dispatch_generated_route(route_id, req, graph)? is .Some(res) {
             return res
         }
         fail appframe.ApiError.NotFound

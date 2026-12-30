@@ -1,26 +1,3 @@
+/// @service_schema "invoice"
+/// @service_dep "user_service"
 namespace invoice_service
-
-pub fn invoice_schema() -> appframe.ServiceSchema {
-    appframe.ServiceSchema.new("invoice")
-        .add_dependency("user_service")
-        .add_model(Seller.meta())
-        .add_model(Customer.meta())
-        .add_model(Invoice.meta())
-        .add_model(InvoiceRow.meta())
-        .add_model(InvoiceSent.meta())
-        .add_model(InvoiceRowSent.meta())
-        .add_model(CustomerInvoiceSummary.meta())
-        .add_subquery_dep("CustomerInvoiceSummary", "invoice")
-}
-
-/// Only registered models can be reached through an exposed query.
-pub fn invoice_query_graph() -> appframe.QueryGraph {
-    appframe.QueryGraph.new()
-        .add<Seller.Column>()
-        .add<Customer.Column>()
-        .add<Invoice.Column>()
-        .add<InvoiceRow.Column>()
-        .add<InvoiceSent.Column>()
-        .add<InvoiceRowSent.Column>()
-        .add<CustomerInvoiceSummary.Column>()
-}

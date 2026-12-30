@@ -1,0 +1,68 @@
+namespace appframe_gen
+
+fn normalize_path(path: str) -> str {
+    let parts: Vec<str> = []
+    let clean = path.split("?")
+    for segment in clean[0u64].split("/") {
+        if !segment.is_empty() { parts.push(segment.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn upper_snake(name: str) -> str {
+    let out = ""
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if i > 0u64 && std.text.is_ascii_upper(b) {
+            let prev = name.byte(i - 1u64)
+            if std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev)
+                || (std.text.is_ascii_upper(prev) && i + 1u64 < name.len() && std.text.is_ascii_lower(name.byte(i + 1u64))) {
+                out.push("_")
+            }
+        }
+        out.push(name[i..i + 1u64])
+    }
+    std.text.ascii_upper_str(out)
+}
+
+fn unique(mut seen: Map<str, SourceLoc>, key: str, loc: SourceLoc) fails { GenError } {
+    if seen.lookup(key) is .Some(prev) {
+        fail GenError { primary: .Some(loc.clone()), secondary: .Some(prev.clone()), message: "duplicate $key" }
+    }
+    seen.insert(key.clone(), loc.clone())
+}
+
+fn resolve(m: Manifest, move routes: Vec<Route>) -> Vec<Route> fails { GenError } {
+    routes.sort_by(|a, b| {
+        if a.service == b.service { a.operation.cmp(b.operation) } else { a.service.cmp(b.service) }
+    })
+    let seen = Map.new<str, SourceLoc>()
+    let next = m.start.to_u64()
+    let out: Vec<Route> = []
+    for r in move routes {
+        if r.transactional && r.slot.trim().is_empty() { fail problem(r.loc, "@transactional requires database_slot") }
+        r.path = normalize_path(r.path)
+        let width = 1u64
+        if r.kind == .Crud {
+            width = 5u64
+            r.symbol = "${upper_snake(r.model)}_IDS"
+            let methods = ["Get", "Post", "Patch", "Put", "Delete"]
+            let suffixes = ["query", "insert", "patch", "merge", "delete"]
+            for i in 0u64..width {
+                unique(mut seen, "operation_id ${r.operation}.${suffixes[i]}", r.loc)?
+                unique(mut seen, "route ${methods[i]} ${r.path}", r.loc)?
+            }
+        } else {
+            let name = if r.kind == .Custom { r.handler.clone() } else { r.model.clone() }
+            r.symbol = "ROUTE_${upper_snake(name)}"
+            unique(mut seen, "operation_id ${r.operation}", r.loc)?
+            unique(mut seen, "route ${r.method} ${r.path}", r.loc)?
+        }
+        unique(mut seen, "constant ${r.symbol}", r.loc)?
+        if next + width - 1u64 > m.end.to_u64() { fail problem(r.loc, "generated ID range exhausted") }
+        r.id = next.to_u32()
+        next += width
+        out.push(move r)
+    }
+    out
+}

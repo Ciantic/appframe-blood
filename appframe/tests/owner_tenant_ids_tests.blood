@@ -1,0 +1,54 @@
+namespace appframe
+
+@derive(appframe.OwnerTenantIds)
+priv struct OwnerTestId { pub value: UuidV7 }
+
+@derive(appframe.OwnerTenantIds)
+priv struct OwnerTestItem {
+    pub id: str,
+    pub tenant_id: OwnerTestId,
+}
+
+@derive(appframe.OwnerTenantIds)
+priv struct OwnerTestGroup {
+    pub tenant_ids: Vec<str>,
+    pub label: str,
+}
+
+@derive(appframe.OwnerTenantIds)
+priv struct OwnerTestShared {
+    pub tenant_id: str,
+    @appframe.OwnerTenantIds(tenant: true)
+    pub primary: Option<str>,
+    pub tenant_ids: Vec<str>,
+    @appframe.OwnerTenantIds(tenant: true)
+    pub others: Vec<str>,
+}
+
+test "OwnerTenantIds delegates through tenant_id and single-field wrappers" {
+    let text = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let uuid = std.Uuid.parse(text)?
+    let value = UuidV7.parse(text)?
+    let tenant_id = OwnerTestId { value }
+    let item = OwnerTestItem { id: "ignored", tenant_id }
+    assert OwnerTenantIds.owner_tenant_ids<str>("abc") == ["abc"]
+    assert OwnerTenantIds.owner_tenant_ids<std.Uuid>(uuid) == [text.clone()]
+    assert OwnerTenantIds.owner_tenant_ids<UuidV7>(value) == [text.clone()]
+    assert OwnerTenantIds.owner_tenant_ids<OwnerTestId>(item.tenant_id) == [text.clone()]
+    assert OwnerTenantIds.owner_tenant_ids<OwnerTestItem>(item) == [text]
+}
+
+test "OwnerTenantIds collects tenant_ids in first-seen order and handles absent owners" {
+    let group = OwnerTestGroup { tenant_ids: ["b", "a", "b"], label: "ignored" }
+    assert OwnerTenantIds.owner_tenant_ids<OwnerTestGroup>(group) == ["b", "a"]
+    assert OwnerTenantIds.owner_tenant_ids<Option<str>>(.Some("a")) == ["a"]
+    assert OwnerTenantIds.owner_tenant_ids<Option<str>>(.None).is_empty()
+}
+
+test "OwnerTenantIds explicit fields override both default names and deduplicate across fields" {
+    let shared = OwnerTestShared {
+        tenant_id: "ignored", primary: .Some("b"),
+        tenant_ids: ["ignored"], others: ["c", "b", "a", "c"],
+    }
+    assert OwnerTenantIds.owner_tenant_ids<OwnerTestShared>(shared) == ["b", "c", "a"]
+}

@@ -23,6 +23,21 @@ test "backend_example generates TypeScript + Zod SDK for all routes" {
     assert sdk.operations_ts.contains("customerInvoiceSummaries.query")
 }
 
+test "backend_example sendInvoice requires scoped auth and participates in business transactions" {
+    let router = build_backend_router()?
+    match router.find_operation("sendInvoice") {
+        .Some(entry) => {
+            assert entry.id == ROUTE_SEND_INVOICE
+            assert entry.id == 1021u32
+            assert entry.meta.require_auth
+            assert entry.meta.scoped_permissions == ["invoice:send"]
+            assert entry.meta.transactional
+            assert entry.meta.database_slots == ["business"]
+        },
+        .None => { assert false },
+    }
+}
+
 test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, sendInvoice, and atomic batch rollback" {
     let router = build_backend_router()?
 
@@ -205,6 +220,61 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
             let after_body = customers_after.body_text()?
             assert count_json_array_items(after_body)? == 1u64
             assert !after_body.contains("Rollback Co")
+
+            // 6. A transactional send returns the same IDs as the direct request.
+            let send_batch = appframe.BatchEnvelope {
+                transactional: true,
+                requests: [
+                    appframe.BatchSubRequest {
+                        method: "POST",
+                        path: "/api/invoices/send",
+                        body: .Some(std.json.decode<std.json.Value>(std.json.encode(bob_send_ok_payload))?),
+                    },
+                ],
+            }
+            let send_res = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/batch")
+                    .with_header("X-User", "bob")
+                    .with_json_body(send_batch),
+            )
+            assert send_res.status == 200u16
+            let result = std.json.decode<appframe.BatchResult>(send_res.body_text()?)?
+            assert result.responses.len() == 1u64
+            assert result.responses[0u64].status == 200u16
+            assert result.responses[0u64].body == .Some(std.json.decode<std.json.Value>(sent_body)?)
+
+            // 7. A cross-tenant send rolls back Bob's preceding customer insert.
+            let denied_batch = appframe.BatchEnvelope {
+                transactional: true,
+                requests: [
+                    appframe.BatchSubRequest {
+                        method: "POST",
+                        path: "/api/customers",
+                        body: .Some(std.json.decode<std.json.Value>(std.json.encode(rollback_customer))?),
+                    },
+                    appframe.BatchSubRequest {
+                        method: "POST",
+                        path: "/api/invoices/send",
+                        body: .Some(std.json.decode<std.json.Value>(std.json.encode(bob_send_denied_payload))?),
+                    },
+                ],
+            }
+            let denied_res = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Post, "/api/batch")
+                    .with_header("X-User", "bob")
+                    .with_json_body(denied_batch),
+            )
+            assert denied_res.status == 403u16
+            let customers_after_denial = appframe.dispatch_http(
+                router,
+                appframe.ApiRequest.new(.Get, "/api/customers").with_header("X-User", "alice"),
+            )
+            assert customers_after_denial.status == 200u16
+            let after_denial = customers_after_denial.body_text()?
+            assert count_json_array_items(after_denial)? == 1u64
+            assert !after_denial.contains("Rollback Co")
         }
     }
 }

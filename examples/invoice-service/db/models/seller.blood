@@ -11,6 +11,8 @@ impl appframe.Schema for SellerId {
     }
 }
 
+/// @schema_model
+/// @query_model
 @derive(Eq, Show, std.Json, appframe.Table, appframe.Schema)
 @appframe.Model(
     table: "seller",
@@ -28,4 +30,22 @@ pub struct Seller {
     pub language: Option<str> = .None,
     @appframe.Model(flatten: true)
     pub audit: AuditFields,
+}
+
+impl appframe.Schema for Seller.Insert {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<Seller>(Seller.meta(), .Insert)
+    }
+}
+
+impl appframe.Schema for Seller.Patch {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<Seller>(Seller.meta(), .Patch)
+    }
+}
+
+impl appframe.Schema for Seller.Delete {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<Seller>(Seller.meta(), .Delete)
+    }
 }

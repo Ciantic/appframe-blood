@@ -24,6 +24,10 @@ pub fn UuidV7.text(id: UuidV7) -> str {
     id.value.uuid.text()
 }
 
+impl OwnerTenantIds for UuidV7 {
+    fn owner_tenant_ids(value: Self) -> Vec<str> { [value.text()] }
+}
+
 impl Show for UuidV7 {
     fn show(x: Self, mut s: str) {
         x.value.uuid.push_text(mut s)

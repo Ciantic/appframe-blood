@@ -1,16 +1,10 @@
 namespace invoice_service
 
 /// Request item for sending an invoice.
-@derive(Eq, Show, std.Json, appframe.Schema)
+@derive(Eq, Show, std.Json, appframe.Schema, appframe.OwnerTenantIds)
 pub struct SendInvoice {
     pub id: InvoiceId,
     pub tenant_id: TenantId,
-}
-
-impl appframe.OwnerTenantIds for SendInvoice {
-    fn owner_tenant_ids(value: SendInvoice) -> Vec<str> {
-        [value.tenant_id.text()]
-    }
 }
 
 priv fn placeholder_sent_id() -> InvoiceSentId {

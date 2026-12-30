@@ -11,6 +11,8 @@ impl appframe.Schema for InvoiceRowId {
     }
 }
 
+/// @schema_model
+/// @query_model
 @derive(Eq, Show, std.Json, appframe.Table, appframe.Schema)
 @appframe.Model(
     table: "invoice_row",
@@ -39,4 +41,22 @@ pub struct InvoiceRow {
     pub total_amount: Money,
     @appframe.Model(flatten: true)
     pub audit: AuditFields,
+}
+
+impl appframe.Schema for InvoiceRow.Insert {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<InvoiceRow>(InvoiceRow.meta(), .Insert)
+    }
+}
+
+impl appframe.Schema for InvoiceRow.Patch {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<InvoiceRow>(InvoiceRow.meta(), .Patch)
+    }
+}
+
+impl appframe.Schema for InvoiceRow.Delete {
+    fn schema() -> appframe.SchemaExpr {
+        mutation_schema<InvoiceRow>(InvoiceRow.meta(), .Delete)
+    }
 }

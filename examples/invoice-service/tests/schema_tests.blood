@@ -84,3 +84,27 @@ test "invoice schema validation catches missing external fk table" {
     }
     assert failed
 }
+
+test "typed mutation schemas reflect flattened audit columns, defaults and write restrictions" {
+    let insert: Vec<appframe.SchemaField> = []
+    appframe.schema_push_flattened(mut insert, appframe.Schema.schema<Seller.Insert>())
+    assert insert.len() == 10u64
+    assert insert[0u64].name == "id" && insert[0u64].optional
+    assert insert[0u64].schema == appframe.Schema.schema<Option<SellerId>>()
+    assert insert[1u64].name == "tenant_id" && !insert[1u64].optional
+    assert insert[9u64].name == "version" && insert[9u64].optional
+
+    let patch: Vec<appframe.SchemaField> = []
+    appframe.schema_push_flattened(mut patch, appframe.Schema.schema<InvoiceRow.Patch>())
+    assert patch.len() == 9u64
+    assert patch[2u64].name == "invoice_id" && patch[2u64].optional
+    assert patch[2u64].schema == appframe.Schema.schema<std.FieldPatch<InvoiceId>>()
+    for field in patch {
+        assert field.name != "net_amount" && field.name != "updated_at"
+    }
+
+    let delete_fields: Vec<appframe.SchemaField> = []
+    appframe.schema_push_flattened(mut delete_fields, appframe.Schema.schema<Customer.Delete>())
+    assert delete_fields.len() == 3u64
+    assert delete_fields[2u64].name == "version" && !delete_fields[2u64].optional
+}

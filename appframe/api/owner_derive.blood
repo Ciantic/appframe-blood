@@ -1,0 +1,76 @@
+namespace appframe
+
+/// Mark each field that contributes tenant IDs to override name-based selection.
+pub struct OwnerTenantIdsAttrs {
+    pub tenant: bool = false,
+}
+
+priv fn owner_field_ids(mut b: std.meta.Builder, trait_def: std.meta.Def, field: std.meta.Field) -> std.meta.Expr {
+    let value = std.meta.push_expr(mut b, std.meta.ExprNode.Field {
+        base: std.meta.param(mut b, 0u32), field: field.name.clone(),
+    })
+    std.meta.trait_call_typed(mut b, trait_def, "owner_tenant_ids", [field.ty], [std.meta.read_arg(value)])
+}
+
+priv fn owner_ids_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "appframe.OwnerTenantIds")?
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "OwnerTenantIds requires a struct" }
+    }
+    if fields.is_empty() {
+        fail std.meta.Refused { field: "", reason: "OwnerTenantIds requires at least one field" }
+    }
+
+    let marked: Vec<u64> = []
+    let named: Vec<u64> = []
+    for i in 0u64..fields.len() {
+        let field = fields[i]
+        if field.name == "tenant_id" || field.name == "tenant_ids" {
+            named.push(i)
+        }
+        if std.meta.attr(field.attrs, "tenant")? is .Some(attr) {
+            if attr is .Bool { value } {
+                if value { marked.push(i) }
+            }
+        }
+    }
+
+    let b = std.meta.builder(s)
+    let body = if !marked.is_empty() {
+        let empty = std.meta.declared_use(s, "appframe.empty_owner_tenant_ids")?
+        let merge = std.meta.declared_use(s, "appframe.merge_owner_tenant_ids")?
+        let ids = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: empty, type_args: [], has_member: false, member: "", args: [],
+        })
+        for i in marked {
+            let owned = owner_field_ids(mut b, s.trait_def, fields[i])
+            ids = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee: merge, type_args: [], has_member: false, member: "",
+                args: [
+                    std.meta.CallArg { convention: .Move, value: ids },
+                    std.meta.CallArg { convention: .Move, value: owned },
+                ],
+            })
+        }
+        ids
+    } else {
+        if named.len() > 1u64 {
+            fail std.meta.Refused { field: "", reason: "Both tenant_id and tenant_ids exist. Mark the intended fields with @appframe.OwnerTenantIds(tenant: true)" }
+        }
+        if named.is_empty() && fields.len() != 1u64 {
+            fail std.meta.Refused { field: "", reason: "OwnerTenantIds requires tenant_id, tenant_ids, a single-field wrapper, or @appframe.OwnerTenantIds(tenant: true)" }
+        }
+        let index = if named.is_empty() { 0u64 } else { named[0u64] }
+        owner_field_ids(mut b, s.trait_def, fields[index])
+    }
+    std.meta.emit_one(b, "owner_tenant_ids", .Default, body)
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_owner_tenant_ids(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        owner_ids_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

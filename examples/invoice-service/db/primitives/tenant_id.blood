@@ -1,6 +1,6 @@
 namespace invoice_service
 
-@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType)
+@derive(Copy, Eq, Hash, Show, std.Json, appframe.DbType, appframe.OwnerTenantIds)
 @std.Json(transparent)
 @appframe.Model(pg_type: "uuid", sqlite_type: "text", pg_default: "uuidv7()", default_fn: "uuidv7")
 pub struct TenantId { pub value: appframe.UuidV7 }

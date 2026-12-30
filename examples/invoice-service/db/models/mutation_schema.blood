@@ -1,0 +1,33 @@
+namespace invoice_service
+
+// Table forwards std.Json but not appframe.Schema to the mutation companions.
+// Project the model's wire types onto the same columns as the Table deriver.
+fn mutation_schema<T: appframe.Schema>(meta: appframe.ModelMeta, op: appframe.MutationOp) -> appframe.SchemaExpr {
+    let source: Vec<appframe.SchemaField> = []
+    appframe.schema_push_flattened(mut source, appframe.Schema.schema<T>())
+    // Seller, Customer and InvoiceRow flatten their audit fragment into the table.
+    appframe.schema_push_flattened(mut source, appframe.Schema.schema<AuditFields>())
+    let fields: Vec<appframe.SchemaField> = []
+    for c in meta.columns {
+        let key = c.primary_key || c.tenant || c.version
+        let optional = false
+        if op == .Insert {
+            if !c.is_writable() { continue }
+            optional = c.is_insert_optional(.Sqlite) || c.is_insert_optional(.Postgres)
+        } else if !key {
+            if op == .Delete || !c.is_writable() || c.created_at || c.updated_at { continue }
+            optional = true
+        }
+        for f in source {
+            if f.name == c.name {
+                let schema = f.schema.clone()
+                // Defaulted inserts use Option<T>. Editable patches use FieldPatch<T>.
+                if optional && !c.nullable { schema = appframe.SchemaExpr.nullable(move schema) }
+                if optional && op == .Patch { schema = appframe.SchemaExpr.exact_optional(move schema) }
+                fields.push(appframe.SchemaField.new(c.name, move schema, optional))
+                break
+            }
+        }
+    }
+    appframe.schema_make_obj(move fields)
+}
