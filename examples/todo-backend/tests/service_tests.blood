@@ -149,10 +149,6 @@ test "all Todo read routes enforce the supplied policy" {
             for path in ["/todos", "/todos/1", "/todos/query"] {
                 assert http.call(http.Method.Get, path).status == 403u16
             }
-            let response = handle_ws_text(r#"{"jsonrpc":"2.0","id":9,"method":"query_todos","params":{"q":"{}"}}"#) ?? ""
-            let doc = std.json.decode<std.json.Value>(response)?
-            assert doc.get_view("result").is_none()
-            assert response.contains("Forbidden")
         }
     }
 }

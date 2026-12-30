@@ -4,7 +4,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.
     let port: u16 = 8080u16
     let store = appframe.sqlite.SqliteDb.from_database(open_todo_db()?)
     defer appframe.sqlite.SqliteDb.close(move store)
-    std.sys.Stdio.write_out("listening on http://127.0.0.1:${port} (ws://127.0.0.1:${port}/ws)\n")?
+    std.sys.Stdio.write_out("listening on http://127.0.0.1:${port}\n")?
     provide { TodoReadAccess, TodoServiceLive(store), TodoExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         http.serve_exchange(port)?
     }

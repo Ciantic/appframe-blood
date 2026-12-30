@@ -8,14 +8,10 @@ curl -G http://127.0.0.1:8080/todos/query \
   --data-urlencode 'q={"select":["title"],"filters":{"done":false},"order_by":["id desc"],"limit":10}'
 ```
 
-Send the same query as a JSON-RPC text frame to `ws://127.0.0.1:8080/ws`. The `q` parameter is a string.
+HTTP returns `[{"title":"Try Blood"}]`. Both JSON and Base64-encoded JSON are accepted in `q`. Omitting `q` selects all columns and defaults to 50 rows. Use `offset` and `limit` to page through results, up to 1,000 rows per request. The original `GET /todos` operation still returns the full list.
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"query_todos","params":{"q":"{\"select\":[\"title\"],\"filters\":{\"done\":false},\"order_by\":[\"id desc\"],\"limit\":10}"}}
-```
+Sort by `id`, `title`, or `done`. Filter by equality on any column, by membership with `id__any`, or by `title__neq` and `title__like`. Invalid queries return HTTP 400.
 
-HTTP returns `[{"title":"Try Blood"}]`. WebSocket returns the same array in `result`. Both accept JSON or Base64-encoded JSON in `q`. Omitting `q` selects all columns and defaults to 50 rows. Use `offset` and `limit` to page through results, up to 1,000 rows per request. The original `GET /todos` and `list_todos` operations still return the full list.
-
-Sort by `id`, `title`, or `done`. Filter by equality on any column, by membership with `id__any`, or by `title__neq` and `title__like`. Invalid queries return HTTP 400 or a JSON-RPC error.
+For the full `appframe` CRUD + WebSocket RPC surface, see `crud_api.blood` and `tests/crud_api_tests.blood`.
 
 This demo has one public list. Its `TodoReadAccess` layer grants global `todos:read` access. Replace it with a policy based on authenticated request state before serving private data. Writes have no permission checks.

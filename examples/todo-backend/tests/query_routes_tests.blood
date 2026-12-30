@@ -6,25 +6,14 @@ priv fn http_query(q: str) -> http.Response needs { http.App } {
     http.call(http.Method.Get, path)
 }
 
-priv fn ws_query(q: str) -> std.json.Value needs { TodoService } fails { std.json.Bad, std.Malformed } {
-    let q_json = std.json.encode<str>(q)
-    let raw = handle_ws_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"query_todos\",\"params\":{\"q\":${q_json}}}") ?? ""
-    std.json.decode<std.json.Value>(raw)?
-}
-
-priv fn assert_parity(q: str, want: str) needs { TodoService, http.App } fails { std.json.Bad, std.Malformed } {
+priv fn assert_query(q: str, want: str) needs { http.App } fails { std.Malformed } {
     let res = http_query(q)
     assert res.status == 200u16
     assert std.bytes.to_str(res.body.as_bytes())? == want
-    let doc = ws_query(q)?
-    assert doc.get_view("error") is .None
-    let result = doc.get_view("result") ?? fail std.Malformed { at: 0u64 }
-    assert std.json.encode<std.json.Value>(result) == want
 }
 
-priv fn assert_invalid(q: str) needs { TodoService, http.App } fails { std.json.Bad, std.Malformed } {
+priv fn assert_invalid(q: str) needs { http.App } {
     assert http_query(q).status == 400u16
-    assert ws_query(q)?.get_view("error") is .Some(_)
 }
 
 priv fn seed_todos() needs { TodoService } fails { TodoError } {
@@ -36,7 +25,7 @@ priv fn seed_todos() needs { TodoService } fails { TodoError } {
     let _ = TodoService.update_todo(t4.id, UpdateTodo { done: .Some(true) })?
 }
 
-test "query_todos HTTP and WS parity across filter, sort, page, projection, and base64" {
+test "query_todos HTTP across filter, sort, page, projection, and base64" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
@@ -44,35 +33,31 @@ test "query_todos HTTP and WS parity across filter, sort, page, projection, and 
             seed_todos()?
             let filtered = r#"{"select":["id","title"],"filters":{"title__like":"alpha%","done":true},"order_by":["id"]}"#
             let filtered_want = r#"[{"id":2,"title":"alpha"},{"id":4,"title":"alpha two"}]"#
-            assert_parity(filtered, filtered_want)?
-            assert_parity(std.enc.base64_str(std.bytes.of_str(filtered).view_of(), .UrlNoPad), filtered_want)?
-            assert_parity(std.enc.base64_str(std.bytes.of_str(filtered).view_of(), .Standard), filtered_want)?
-            assert_parity(r#"{"select":["id"],"filters":{"id__any":[1,3],"title__neq":"beta"}}"#, r#"[{"id":3}]"#)?
-            assert_parity(r#"{"select":["id"],"order_by":["id desc"]}"#, r#"[{"id":4},{"id":3},{"id":2},{"id":1}]"#)?
-            assert_parity(r#"{"select":["title"],"order_by":["title"]}"#, r#"[{"title":"alpha"},{"title":"alpha two"},{"title":"beta"},{"title":"gamma"}]"#)?
-            assert_parity(r#"{"select":["id","done"],"order_by":["done desc","id asc"]}"#, r#"[{"id":2,"done":true},{"id":4,"done":true},{"id":1,"done":false},{"id":3,"done":false}]"#)?
-            assert_parity(r#"{"select":["id","title"],"order_by":["id"],"offset":1,"limit":2}"#, r#"[{"id":2,"title":"alpha"},{"id":3,"title":"gamma"}]"#)?
+            assert_query(filtered, filtered_want)?
+            assert_query(std.enc.base64_str(std.bytes.of_str(filtered).view_of(), .UrlNoPad), filtered_want)?
+            assert_query(std.enc.base64_str(std.bytes.of_str(filtered).view_of(), .Standard), filtered_want)?
+            assert_query(r#"{"select":["id"],"filters":{"id__any":[1,3],"title__neq":"beta"}}"#, r#"[{"id":3}]"#)?
+            assert_query(r#"{"select":["id"],"order_by":["id desc"]}"#, r#"[{"id":4},{"id":3},{"id":2},{"id":1}]"#)?
+            assert_query(r#"{"select":["title"],"order_by":["title"]}"#, r#"[{"title":"alpha"},{"title":"alpha two"},{"title":"beta"},{"title":"gamma"}]"#)?
+            assert_query(r#"{"select":["id","done"],"order_by":["done desc","id asc"]}"#, r#"[{"id":2,"done":true},{"id":4,"done":true},{"id":1,"done":false},{"id":3,"done":false}]"#)?
+            assert_query(r#"{"select":["id","title"],"order_by":["id"],"offset":1,"limit":2}"#, r#"[{"id":2,"title":"alpha"},{"id":3,"title":"gamma"}]"#)?
             let omitted = http.call(http.Method.Get, "/todos/query")
             assert omitted.status == 200u16
-            let raw = handle_ws_text(r#"{"jsonrpc":"2.0","id":1,"method":"query_todos"}"#) ?? ""
-            let ws = std.json.decode<std.json.Value>(raw)?
-            let result = ws.get_view("result") ?? fail std.Malformed { at: 0u64 }
-            assert result.encode() == std.bytes.to_str(omitted.body.as_bytes())?
             assert std.bytes.to_str(omitted.body.as_bytes())? == r#"[{"id":1,"title":"beta","done":false},{"id":2,"title":"alpha","done":true},{"id":3,"title":"gamma","done":false},{"id":4,"title":"alpha two","done":true}]"#
         }
     }
 }
 
-test "query_todos rejects invalid HTTP and WS queries" {
+test "query_todos rejects invalid HTTP queries" {
     provide { std.sys.MemFs } {
         let store = test_store()?
         defer close_test_store(move store)
         provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
-            assert_invalid("{bad")?
-            assert_invalid("not-base64!")?
-            assert_invalid(r#"{"filters":{"done":1}}"#)?
-            assert_invalid(r#"{"filters":{"unknown":1}}"#)?
-            assert_invalid(r#"{"order_by":["missing"]}"#)?
+            assert_invalid("{bad")
+            assert_invalid("not-base64!")
+            assert_invalid(r#"{"filters":{"done":1}}"#)
+            assert_invalid(r#"{"filters":{"unknown":1}}"#)
+            assert_invalid(r#"{"order_by":["missing"]}"#)
             assert http.call(http.Method.Get, "/todos/query?q=%7B%7D&q=%7B%7D").status == 400u16
         }
     }
@@ -84,7 +69,7 @@ test "Todo query route percent-decodes q exactly once" {
         defer close_test_store(move store)
         provide { TodoReadAccess, TodoServiceLive(store), TodoService.Http.App } {
             let _ = TodoService.create_todo(CreateTodo { title: "a+b%20" })?
-            assert_parity(r#"{"select":["id"],"filters":{"title":"a+b%20"}}"#, r#"[{"id":1}]"#)?
+            assert_query(r#"{"select":["id"],"filters":{"title":"a+b%20"}}"#, r#"[{"id":1}]"#)?
         }
     }
 }

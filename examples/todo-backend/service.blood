@@ -32,43 +32,34 @@ impl http.Status for TodoError {
 }
 
 /// Transport-agnostic service contract.
-/// `@derive(http.Api, ws_api.WsApi)` generates `TodoService.Http.App`, `TodoService.Http.Client`,
-/// `TodoService.Http.Url`, `TodoService.Http.Route`, `TodoService.Http.Routes`, and `TodoService.ws_dispatch`,
-/// keeping the layer itself pure Blood that backs both HTTP REST and WebSocket JSON-RPC 2.0.
-@derive(http.Api, ws_api.WsApi)
+/// `@derive(http.Api)` generates `TodoService.Http.App`, `TodoService.Http.Client`,
+/// `TodoService.Http.Url`, `TodoService.Http.Route`, and `TodoService.Http.Routes`.
+@derive(http.Api)
 @http.Api(description: "Echo and Todos API")
 pub service TodoService {
     @http.get(path: "/")
-    @ws_api.ws_op
     fn root() -> str
 
     @http.get(path: "/echo/{msg}")
-    @ws_api.ws_op
     fn echo_get(msg: str) -> str
 
     @http.get(path: "/todos")
-    @ws_api.ws_op
     fn list_todos() -> Vec<Todo> fails { TodoError }
 
     @http.get(path: "/todos/query")
     @http.query_params(q)
-    @ws_api.ws_op
     fn query_todos(q: Option<str>) -> Vec<appframe.ProjectedRow> fails { TodoError }
 
     @http.post(path: "/todos", status: 201)
-    @ws_api.ws_op
     fn create_todo(body: CreateTodo) -> Todo fails { TodoError }
 
     @http.get(path: "/todos/{id}")
-    @ws_api.ws_op
     fn get_todo(id: i64) -> Todo fails { TodoError }
 
     @http.patch(path: "/todos/{id}")
-    @ws_api.ws_op
     fn update_todo(id: i64, body: UpdateTodo) -> Todo fails { TodoError }
 
     @http.delete(path: "/todos/{id}", status: 204)
-    @ws_api.ws_op
     fn delete_todo(id: i64) -> () fails { TodoError }
 }
 

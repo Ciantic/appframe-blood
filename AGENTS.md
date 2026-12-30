@@ -7,4 +7,4 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Roadmap
 
-See [TODO.md](TODO.md) for the `appframe` goals and progress checklist (adapted from `/home/jarppa/projects/rust/app-frame/`).
+See [ROADMAP.md](ROADMAP.md) for the `appframe` architecture and progress (adapted from `/home/jarppa/projects/rust/app-frame/`).

@@ -18,7 +18,7 @@ Keep core pure-data layers strictly acyclic and capability-free (`caps: []`), wi
   - `appframe_sqlite` *(existing)*
   - `appframe_postgres` *(new, on Blood `pg`)*
   - `appframe_http` *(adapter over Blood `http`)*
-  - `appframe_ws` *(multiplexed JSON-RPC + stream transport, evolving/replacing `ws_api`)*
+  - `appframe_ws` *(multiplexed JSON-RPC + stream transport)*
 
 ---
 
@@ -44,7 +44,7 @@ Foundation layers with zero host capabilities (`caps: []`), unlocking API reques
 
 ## Phase 2: Database Completeness & PostgreSQL Runtime *(Done)*
 
-Finish the remaining `db` parity items from [TODO.md](TODO.md).
+Finish the remaining `db` parity items.
 
 - [x] **Inverse relations**: Derive inverse relations by swapping declared join keys (`RelationMeta.inverse`, declarative `[inverse = ...]` + `QueryGraph.derive_inverses`, imperative `QueryGraph.add_inverse`) and validating both endpoints
 - [x] **`appframe_postgres` package**: Live PostgreSQL `DbSession` adapter (`PgDb` / `PgSession` on Blood `pg`), parameter binding, row decoding, transactions/savepoints, and live `pg_catalog` introspection (`parse_pg_catalog` / `introspect_postgres`)
