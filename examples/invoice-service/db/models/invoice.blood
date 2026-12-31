@@ -15,8 +15,6 @@ pub fn InvoiceId.text(id: InvoiceId) -> str {
     id.value.text()
 }
 
-/// @schema_model
-/// @query_model
 @derive(Eq, Show, std.Json, appframe.Table, appframe.Schema)
 @appframe.Model(
     table: "invoice",
@@ -57,22 +55,4 @@ pub struct Invoice {
     pub deleted_at: Option<Timestamp> = .None,
     @appframe.Model(inherit_default: true)
     pub version: RowVersion,
-}
-
-impl appframe.Schema for Invoice.Insert {
-    fn schema() -> appframe.SchemaExpr {
-        mutation_schema<Invoice>(Invoice.meta(), .Insert)
-    }
-}
-
-impl appframe.Schema for Invoice.Patch {
-    fn schema() -> appframe.SchemaExpr {
-        mutation_schema<Invoice>(Invoice.meta(), .Patch)
-    }
-}
-
-impl appframe.Schema for Invoice.Delete {
-    fn schema() -> appframe.SchemaExpr {
-        mutation_schema<Invoice>(Invoice.meta(), .Delete)
-    }
 }

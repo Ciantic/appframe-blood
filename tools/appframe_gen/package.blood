@@ -1,7 +1,0 @@
-Package {
-    name: "appframe_gen"
-    version: "0.1.0"
-    entry: "appframe_gen.main"
-    deps: [Dep { name: "toml", source: .Blood }]
-    caps: [.Env, .Fs, .Stdio]
-}

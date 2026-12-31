@@ -1,50 +1,8 @@
 namespace appframe
 
 /// Declares the tenant identifiers that own a value, used for per-tenant endpoint authorization.
-@deriver(
-    derive_owner_tenant_ids,
-    attrs: OwnerTenantIdsAttrs,
-    outputs: ["default"],
-    uses: [empty_owner_tenant_ids, merge_owner_tenant_ids],
-)
 pub trait OwnerTenantIds {
     fn owner_tenant_ids(value: Self) -> Vec<str>
-}
-
-impl OwnerTenantIds for str {
-    fn owner_tenant_ids(value: Self) -> Vec<str> { [value.clone()] }
-}
-
-impl OwnerTenantIds for std.Uuid {
-    fn owner_tenant_ids(value: Self) -> Vec<str> { [value.text()] }
-}
-
-impl<T: OwnerTenantIds> OwnerTenantIds for Option<T> {
-    fn owner_tenant_ids(value: Self) -> Vec<str> {
-        match value {
-            .Some(item) => OwnerTenantIds.owner_tenant_ids<T>(item),
-            .None => [],
-        }
-    }
-}
-
-impl<T: OwnerTenantIds> OwnerTenantIds for Vec<T> {
-    fn owner_tenant_ids(value: Self) -> Vec<str> {
-        collect_owner_tenant_ids(value.view_of())
-    }
-}
-
-/// Initial accumulator for derived implementations with explicitly marked fields.
-pub fn empty_owner_tenant_ids() -> Vec<str> { [] }
-
-/// Appends previously unseen IDs in declaration order.
-pub fn merge_owner_tenant_ids(move ids: Vec<str>, move owned: Vec<str>) -> Vec<str> {
-    for tid in move owned {
-        if !ids.contains(tid) {
-            ids.push(move tid)
-        }
-    }
-    ids
 }
 
 /// Collects deduplicated owner tenant IDs across `items`, preserving first-seen order.
@@ -52,7 +10,11 @@ pub fn collect_owner_tenant_ids<T: OwnerTenantIds>(items: [T]) -> Vec<str> {
     let ids: Vec<str> = []
     for item in items {
         let owned = OwnerTenantIds.owner_tenant_ids<T>(item)
-        ids = merge_owner_tenant_ids(move ids, move owned)
+        for tid in move owned {
+            if !ids.contains(tid) {
+                ids.push(move tid)
+            }
+        }
     }
     ids
 }

@@ -1,10 +1,16 @@
 namespace invoice_service
 
 /// Request item for sending an invoice.
-@derive(Eq, Show, std.Json, appframe.Schema, appframe.OwnerTenantIds)
+@derive(Eq, Show, std.Json, appframe.Schema)
 pub struct SendInvoice {
     pub id: InvoiceId,
     pub tenant_id: TenantId,
+}
+
+impl appframe.OwnerTenantIds for SendInvoice {
+    fn owner_tenant_ids(value: SendInvoice) -> Vec<str> {
+        [value.tenant_id.text()]
+    }
 }
 
 priv fn placeholder_sent_id() -> InvoiceSentId {
@@ -18,10 +24,6 @@ priv fn placeholder_sent_id() -> InvoiceSentId {
     }
 }
 
-/// @route post "/api/invoices/send"
-/// @operation_id "sendInvoice"
-/// @tenant_permission "invoice:send"
-/// @transactional
 /// Sends a batch of invoices and returns placeholder sent IDs matching the input length.
 pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> needs { appframe.DbSession } {
     let placeholder = placeholder_sent_id()
