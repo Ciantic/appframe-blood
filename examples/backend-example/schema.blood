@@ -1,0 +1,13 @@
+namespace backend_example
+
+/// Composed database schema combining `user_service` and `invoice_service`.
+pub fn business_schema() -> appframe.DatabaseSchema fails { appframe.SchemaError } {
+    let users = appframe.ServiceSchema.new("user_service")
+        .add_model(user_service.Tenant.meta())
+        .add_model(user_service.User.meta())
+        .add_model(user_service.UserSession.meta())
+    appframe.DatabaseSchema.combine([
+        users,
+        invoice_service.invoice_schema(),
+    ])?
+}

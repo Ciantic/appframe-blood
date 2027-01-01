@@ -124,35 +124,41 @@ pub fn PgLease.in_transaction(lease: PgLease) -> bool {
     lease.conn.tx_status() != pg.TxStatus.Idle
 }
 
-priv fn new_empty_lease_slot() -> std.sync.Mutex<Option<PgLease>> {
-    std.sync.Mutex.new(.None)
+priv linear struct LeaseSlot {
+    lease: Option<PgLease>,
+    in_tx: bool,
 }
 
-priv fn new_lease_slot(move lease: PgLease) -> std.sync.Mutex<Option<PgLease>> {
-    std.sync.Mutex.new(.Some(move lease))
+priv fn new_empty_lease_slot() -> std.sync.Mutex<LeaseSlot> {
+    std.sync.Mutex.new(LeaseSlot { lease: .None, in_tx: false })
 }
 
-priv fn take_lease(slot: view std.sync.Mutex<Option<PgLease>>) -> Option<PgLease> {
-    slot.with { mut opt =>
-        std.Option.take(mut opt)
+priv fn new_lease_slot(move lease: PgLease) -> std.sync.Mutex<LeaseSlot> {
+    let in_tx = lease.conn.tx_status() != pg.TxStatus.Idle
+    std.sync.Mutex.new(LeaseSlot { lease: .Some(move lease), in_tx })
+}
+
+priv fn take_lease(slot: view std.sync.Mutex<LeaseSlot>) -> Option<PgLease> {
+    slot.with { mut s =>
+        s.in_tx = false
+        std.Option.take(mut s.lease)
     }
 }
 
-priv fn slot_in_transaction(slot: view std.sync.Mutex<Option<PgLease>>) -> bool {
-    slot.with { mut opt =>
-        match opt {
-            .None => false,
-            .Some(lease) => lease.conn.tx_status() != pg.TxStatus.Idle,
-        }
+priv fn slot_in_transaction(slot: view std.sync.Mutex<LeaseSlot>) -> bool {
+    slot.with { mut s =>
+        s.in_tx
     }
 }
 
 priv fn put_lease(
-    slot: view std.sync.Mutex<Option<PgLease>>,
+    slot: view std.sync.Mutex<LeaseSlot>,
     move lease: PgLease,
 ) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let displaced = slot.with { mut opt =>
-        std.mem.replace(mut opt, .Some(move lease))
+    let in_tx = lease.conn.tx_status() != pg.TxStatus.Idle
+    let displaced = slot.with { mut s =>
+        s.in_tx = in_tx
+        std.mem.replace(mut s.lease, .Some(move lease))
     }
     match move displaced {
         .Some(old) => PgDb.release(move old),
@@ -162,7 +168,7 @@ priv fn put_lease(
 
 priv fn with_session_conn<T: ?Discard>(
     db: PgDb,
-    slot: view std.sync.Mutex<Option<PgLease>>,
+    slot: view std.sync.Mutex<LeaseSlot>,
     body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
 ) -> T needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = match take_lease(slot) {
@@ -178,9 +184,9 @@ priv fn with_session_conn<T: ?Discard>(
 }
 
 priv fn release_session_slot(
-    move slot: std.sync.Mutex<Option<PgLease>>,
+    move slot: std.sync.Mutex<LeaseSlot>,
 ) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let maybe_lease = std.sync.Mutex.into_inner(move slot)
+    let LeaseSlot { lease: maybe_lease, in_tx: _ } = std.sync.Mutex.into_inner(move slot)
     match move maybe_lease {
         .Some(lease) => PgDb.release(move lease),
         .None => (),
@@ -188,7 +194,7 @@ priv fn release_session_slot(
 }
 
 priv fn with_owned_lease<T: ?Discard>(
-    slot: view std.sync.Mutex<Option<PgLease>>,
+    slot: view std.sync.Mutex<LeaseSlot>,
     body: |mut pg.Conn| -> Result<T, appframe.DbError> from { body },
 ) -> T needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { appframe.DbError } {
     let .Some(lease) = take_lease(slot) else {
@@ -208,7 +214,7 @@ priv fn with_owned_lease<T: ?Discard>(
 /// for the entire scope so outer and nested `with_transaction` calls always share it. When the
 /// scope exits, any uncommitted transaction is rolled back and the connection is returned to the pool.
 pub layer PgSession(db: PgDb): appframe.DbSession needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let lease_slot: std.sync.Mutex<Option<PgLease>> = new_empty_lease_slot()
+    let lease_slot: std.sync.Mutex<LeaseSlot> = new_empty_lease_slot()
     defer release_session_slot(move lease_slot)
     let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 
@@ -300,7 +306,7 @@ pub layer PgSession(db: PgDb): appframe.DbSession needs { crypto.Crypto, tls.Tls
 
 /// Provides `appframe.DbSession` over an already-acquired [[PgLease]], releasing it on exit.
 pub layer PgConnSession(move lease: PgLease): appframe.DbSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let lease_slot: std.sync.Mutex<Option<PgLease>> = new_lease_slot(move lease)
+    let lease_slot: std.sync.Mutex<LeaseSlot> = new_lease_slot(move lease)
     defer release_session_slot(move lease_slot)
     let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 

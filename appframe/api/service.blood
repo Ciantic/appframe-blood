@@ -87,3 +87,10 @@ pub fn dispatch_http_with_auth(
         err => ApiResponse.problem(err),
     }
 }
+
+/// Default for applications that only publish server-push streams.
+pub layer NoBidiStreams: ApiStreamDispatch {
+    fn handle_stream(_id: u32, _req: ApiRequest, _incoming: Vec<std.json.Value>) -> Vec<StreamEvent> fails { ApiError } {
+        []
+    }
+}

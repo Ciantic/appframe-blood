@@ -6,81 +6,27 @@ pub const ROUTE_CLOCK_STREAM: u32 = 3u32
 pub const ROUTE_SEND_INVOICE: u32 = 4u32
 pub const ROUTE_CUSTOMER_INVOICE_SUMMARIES: u32 = 5u32
 
-pub const SELLER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(100u32)
-pub const CUSTOMER_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(200u32)
-pub const INVOICE_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(300u32)
-pub const INVOICE_ROW_IDS: appframe.CrudRouteIds = appframe.CrudRouteIds.from_base(400u32)
-
-/// Event payload pushed by the async `clock` WebSocket stream.
-@derive(Eq, Show, std.Json, appframe.Schema)
-pub struct ClockTick {
-    pub tick: i64,
-}
-
 /// Pure, transport-agnostic health check payload.
 pub fn health() -> str {
     "ok"
 }
 
-/// Composed database schema combining `user_service` and `invoice_service`.
-pub fn business_schema() -> appframe.DatabaseSchema fails { appframe.SchemaError } {
-    let users = appframe.ServiceSchema.new("user_service")
-        .add_model(user_service.Tenant.meta())
-        .add_model(user_service.User.meta())
-        .add_model(user_service.UserSession.meta())
-    appframe.DatabaseSchema.combine([
-        users,
-        invoice_service.invoice_schema(),
-    ])?
-}
-
-priv fn model_mut_meta(
-    op_prefix: str,
-    root_model: str,
-    op: str,
-    perm: str,
-) -> appframe.RouteMeta {
-    appframe.RouteMeta {
-        operation_id: .Some("${op_prefix}.${op}"),
-        batchable: true,
-        transactional: true,
-        database_slots: ["business"],
-        scoped_permissions: ["${root_model}:${perm}"],
-        require_auth: true,
-        body_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<std.json.Value>())),
-        output_schema: .Some(appframe.SchemaExpr.array(appframe.Schema.schema<appframe.MutationResult>())),
-    }
-}
-
-priv fn add_model_crud_routes(
-    move router: appframe.ApiRouter,
-    base_path: str,
-    ids: appframe.CrudRouteIds,
-    graph: appframe.QueryGraph,
-    root_model: str,
-    op_prefix: str,
-) -> appframe.ApiRouter fails { appframe.ApiError } {
-    let q_meta = appframe.crud_query_meta(graph, root_model, "${op_prefix}.query", true)?
-    let r = router
-    r = appframe.ApiRouter.add_http(move r, ids.query, .Get, base_path, move q_meta)?
-    r = appframe.ApiRouter.add_http(move r, ids.insert, .Post, base_path, model_mut_meta(op_prefix, root_model, "insert", "create"))?
-    r = appframe.ApiRouter.add_http(move r, ids.patch, .Patch, base_path, model_mut_meta(op_prefix, root_model, "patch", "update"))?
-    r = appframe.ApiRouter.add_http(move r, ids.merge, .Put, base_path, model_mut_meta(op_prefix, root_model, "merge", "update"))?
-    r = appframe.ApiRouter.add_http(move r, ids.delete, .Delete, base_path, model_mut_meta(op_prefix, root_model, "delete", "delete"))?
-    r
+@derive(appframe.CrudRouter)
+@appframe.CrudRouter(slot: "business")
+pub struct InvoiceRoutes {
+    @appframe.CrudRouter(path: "/api/sellers")
+    sellers: invoice_service.Seller.Crud,
+    @appframe.CrudRouter(path: "/api/customers")
+    customers: invoice_service.Customer.Crud,
+    @appframe.CrudRouter(path: "/api/invoices")
+    invoices: invoice_service.Invoice.Crud,
+    @appframe.CrudRouter(path: "/api/invoice-rows")
+    invoiceRows: invoice_service.InvoiceRow.Crud,
 }
 
 /// Builds the multi-service HTTP + WebSocket router matching Rust's `example-backend`.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let graph = invoice_service.invoice_query_graph()
-    let health_meta = appframe.json_output_route_meta<str>("health", false)
-        .with_batchable(false)
-        .without_ws_rpc()
-    let batch_meta = appframe.RouteMeta.default()
-        .with_operation_id("batch")
-        .with_batchable(false)
-        .without_ws_rpc()
-        .with_require_auth()
     let send_invoice_meta = appframe.json_array_route_meta<invoice_service.SendInvoice, invoice_service.InvoiceSentId>("sendInvoice", true)
         .add_scoped_permission("invoice:send")
     let summary_meta = appframe.crud_query_meta(
@@ -89,30 +35,15 @@ pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } 
         "customerInvoiceSummaries.query",
         true,
     )?
-    let clock_meta = appframe.RouteMeta {
-        operation_id: .Some("clock"),
-        ws_rpc: false,
-        stream: .Some(appframe.StreamSpec {
-            kind: .ServerPush,
-            event_schema: appframe.Schema.schema<ClockTick>(),
-        }),
-    }
-
-    let r = appframe.ApiRouter.new()
-    r = add_model_crud_routes(move r, "/api/sellers", SELLER_IDS, graph, "Seller", "sellers")?
-    r = add_model_crud_routes(move r, "/api/customers", CUSTOMER_IDS, graph, "Customer", "customers")?
-    r = add_model_crud_routes(move r, "/api/invoices", INVOICE_IDS, graph, "Invoice", "invoices")?
-    r = add_model_crud_routes(move r, "/api/invoice-rows", INVOICE_ROW_IDS, graph, "InvoiceRow", "invoiceRows")?
+    let r = InvoiceRoutes.router(graph)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_CUSTOMER_INVOICE_SUMMARIES, .Get, "/api/customer-invoice-summaries", move summary_meta)?
     r = appframe.ApiRouter.add_http(move r, ROUTE_SEND_INVOICE, .Post, "/api/invoices/send", move send_invoice_meta)?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_HEALTH, .Get, "/health", move health_meta)?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_BATCH, .Post, "/api/batch", move batch_meta)?
-    r = appframe.ApiRouter.add_stream(move r, ROUTE_CLOCK_STREAM, "/ws/clock", move clock_meta)?
-    r
+    r = appframe.ApiRouter.add_health(move r, ROUTE_HEALTH)?
+    r = appframe.ApiRouter.add_batch(move r, ROUTE_BATCH)?
+    appframe.ApiRouter.add_push_stream<ClockTick>(move r, ROUTE_CLOCK_STREAM, "/ws/clock", "clock")?
 }
 
-/// Inner ambient-`DbSession` request dispatcher for Seller, Customer, Invoice, InvoiceRow CRUD,
-/// CustomerInvoiceSummary queries, `sendInvoice`, and `/health`.
+/// Authenticated operations shared by single requests and batch items.
 pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch needs {
     appframe.DbSession,
     appframe.QueryAuthorizer,
@@ -121,9 +52,6 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
     std.sys.Random,
 } {
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json(health())
-        }
         if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
             return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
         }
@@ -132,135 +60,6 @@ pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch need
             appframe.authorize_tenant_items(invoices.view_of(), "invoice:send")?
             return appframe.ApiResponse.ok_json(invoice_service.send_invoice(invoices.view_of()))
         }
-        if appframe.crud_try_dispatch<
-            invoice_service.Seller.Column,
-            invoice_service.Seller,
-            invoice_service.Seller.Insert,
-            invoice_service.Seller.Patch,
-            invoice_service.Seller.Delete,
-        >(route_id, SELLER_IDS, req, graph, "Seller")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.Customer.Column,
-            invoice_service.Customer,
-            invoice_service.Customer.Insert,
-            invoice_service.Customer.Patch,
-            invoice_service.Customer.Delete,
-        >(route_id, CUSTOMER_IDS, req, graph, "Customer")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.Invoice.Column,
-            invoice_service.Invoice,
-            invoice_service.Invoice.Insert,
-            invoice_service.Invoice.Patch,
-            invoice_service.Invoice.Delete,
-        >(route_id, INVOICE_IDS, req, graph, "Invoice")? is .Some(res) {
-            return res
-        }
-        if appframe.crud_try_dispatch<
-            invoice_service.InvoiceRow.Column,
-            invoice_service.InvoiceRow,
-            invoice_service.InvoiceRow.Insert,
-            invoice_service.InvoiceRow.Patch,
-            invoice_service.InvoiceRow.Delete,
-        >(route_id, INVOICE_ROW_IDS, req, graph, "InvoiceRow")? is .Some(res) {
-            return res
-        }
-        fail appframe.ApiError.NotFound
-    }
-}
-
-priv fn share_any_db(db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>>) -> appframe.db.AnyDb {
-    std.sync.Shared.with_mutex(db_cell) { mut d =>
-        d.share()
-    }
-}
-
-/// Top-level per-request dispatcher providing fresh `AnySession(db)` and per-request
-/// `DevHeaderAuthenticator` authentication.
-///
-/// - `ROUTE_HEALTH` returns `200 "ok"` without authenticating or acquiring a DB session.
-/// - `ROUTE_BATCH` authenticates and opens ONE `AnySession(db)` + `DbSessionTransaction("business")`
-///   so transactional batches execute atomically on a single pinned connection.
-/// - All other routes authenticate and open a fresh per-request `AnySession(db)`.
-pub layer BackendServerDispatch(
-    db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>>,
-    router: appframe.ApiRouter,
-    auth: DevHeaderAuthenticator,
-): appframe.ApiDispatch needs {
-    std.sys.Fs,
-    crypto.Crypto,
-    tls.Tls,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-} {
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json(health())
-        }
-        let session = auth.authenticate_request(req)?
-        let db = share_any_db(db_cell)
-        defer appframe.db.AnyDb.release_handle(move db)
-        let graph = invoice_service.invoice_query_graph()
-        if route_id == ROUTE_BATCH {
-            return provide {
-                appframe.db.AnySession(db),
-                appframe.DbSessionTransaction("business"),
-                user_service.SessionQueryAuth(session),
-                user_service.SessionMutationAuth(session),
-                BackendDispatch(graph),
-            } {
-                appframe.dispatch_batch_request(router, req)
-            }
-        }
-        provide {
-            appframe.db.AnySession(db),
-            user_service.SessionQueryAuth(session),
-            user_service.SessionMutationAuth(session),
-            BackendDispatch(graph),
-        } {
-            appframe.ApiDispatch.handle(route_id, req)?
-        }
-    }
-}
-
-/// Async server-push stream emitting `ClockTick` events until `max_ticks` (or indefinitely when
-/// `max_ticks <= 0`) or cancellation.
-pub layer BackendClockStream(
-    max_ticks: i64,
-    interval_ms: i64,
-): appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
-    fn run_stream(
-        route_id: u32,
-        _req: appframe.ApiRequest,
-        sink: std.sync.Sink<appframe.StreamEvent>,
-        cancel: std.tasks.CancelSource,
-    ) fails { appframe.ApiError } {
-        if route_id != ROUTE_CLOCK_STREAM {
-            fail appframe.ApiError.NotFound
-        }
-        let n: i64 = 1i64
-        while (max_ticks <= 0i64 || n <= max_ticks) && !cancel.is_cancelled() {
-            let _ = sink.send(appframe.StreamEvent.json(ClockTick { tick: n }))
-            let _ = try std.tasks.sleep(std.time.millis(interval_ms))
-            n = n + 1i64
-        }
-    }
-}
-
-/// No-op bidirectional stream handler (backend-example only exposes server-push `clock`).
-pub layer BackendBidiStream: appframe.ApiStreamDispatch {
-    fn handle_stream(
-        _route_id: u32,
-        _req: appframe.ApiRequest,
-        _incoming: Vec<std.json.Value>,
-    ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
-        []
+        InvoiceRoutes.dispatch(route_id, req, graph)?
     }
 }

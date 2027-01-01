@@ -1,0 +1,31 @@
+namespace backend_example
+
+/// Event payload pushed by the async `clock` WebSocket stream.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct ClockTick {
+    pub tick: i64,
+}
+
+/// Async server-push stream emitting `ClockTick` events until `max_ticks` (or indefinitely when
+/// `max_ticks <= 0`) or cancellation.
+pub layer BackendClockStream(
+    max_ticks: i64,
+    interval_ms: i64,
+): appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
+    fn run_stream(
+        route_id: u32,
+        _req: appframe.ApiRequest,
+        sink: std.sync.Sink<appframe.StreamEvent>,
+        cancel: std.tasks.CancelSource,
+    ) fails { appframe.ApiError } {
+        if route_id != ROUTE_CLOCK_STREAM {
+            fail appframe.ApiError.NotFound
+        }
+        let n: i64 = 1i64
+        while (max_ticks <= 0i64 || n <= max_ticks) && !cancel.is_cancelled() {
+            let _ = sink.send(appframe.StreamEvent.json(ClockTick { tick: n }))
+            let _ = try std.tasks.sleep(std.time.millis(interval_ms))
+            n = n + 1i64
+        }
+    }
+}

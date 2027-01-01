@@ -109,6 +109,7 @@ pub trait Delete {}
         "impl appframe.MutationInput for {T}.Insert",
         "impl appframe.MutationInput for {T}.Patch",
         "impl appframe.MutationInput for {T}.Delete",
+        "struct {T}.Crud",
     ],
     forward_derives: ["{T}.Select", "{T}.Insert", "{T}.Patch", "{T}.Key", "{T}.Delete"],
     uses: [
@@ -740,6 +741,18 @@ priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
     for it in move dm_emit_mutation_fns(mut b, s, plan, col_idx, insert_idx, patch_idx, delete_idx)? {
         items.push(move it)
     }
+    // Type witness read by CrudRouter. No values are constructed at runtime.
+    let model = std.meta.named_ty(mut b, s.target)
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.Crud",
+        fields: [
+            std.meta.StructField { name: "model", ty: model },
+            std.meta.StructField { name: "column", ty: std.meta.push_ty(mut b, .Emitted { item: col_idx }) },
+            std.meta.StructField { name: "insert", ty: std.meta.push_ty(mut b, .Emitted { item: insert_idx }) },
+            std.meta.StructField { name: "patch", ty: std.meta.push_ty(mut b, .Emitted { item: patch_idx }) },
+            std.meta.StructField { name: "delete", ty: std.meta.push_ty(mut b, .Emitted { item: delete_idx }) },
+        ],
+    })
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 

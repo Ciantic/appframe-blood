@@ -56,3 +56,25 @@ pub fn json_output_route_meta<Out: Schema>(
         output_schema: .Some(Schema.schema<Out>()),
     }
 }
+
+/// Public standalone JSON health check, excluded from batches and WebSocket RPC.
+pub fn ApiRouter.add_health(move r: ApiRouter, id: u32, path: str = "/health") -> ApiRouter fails { ApiError } {
+    let meta = json_output_route_meta<str>("health").with_batchable(false).without_ws_rpc()
+    ApiRouter.add_http(move r, id, .Get, path, move meta)?
+}
+
+/// Authenticated batch endpoint for use with dispatch_with_batch.
+pub fn ApiRouter.add_batch(move r: ApiRouter, id: u32, path: str = "/api/batch") -> ApiRouter fails { ApiError } {
+    let meta = RouteMeta.default().with_operation_id("batch").with_batchable(false).without_ws_rpc().with_require_auth()
+    ApiRouter.add_http(move r, id, .Post, path, move meta)?
+}
+
+pub fn ApiRouter.add_push_stream<Event: Schema>(
+    move r: ApiRouter, id: u32, path: str, operation_id: str,
+) -> ApiRouter fails { ApiError } {
+    let meta = RouteMeta {
+        operation_id: .Some(operation_id.clone()),
+        stream: .Some(StreamSpec { kind: .ServerPush, event_schema: Schema.schema<Event>() }),
+    }
+    ApiRouter.add_stream(move r, id, path, move meta)?
+}

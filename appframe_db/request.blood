@@ -1,0 +1,11 @@
+namespace appframe.db
+
+/// Borrow a fresh handle outside the mutex and release it even when dispatch fails.
+pub fn with_shared_db<T>(
+    cell: std.sync.Shared<std.sync.Mutex<AnyDb>>,
+    body: |AnyDb| -> T from { body } fails E,
+) -> T needs { std.sys.Fs, tls.Tls, std.sys.Net, std.sys.Poll } fails { E } {
+    let db = std.sync.Shared.with_mutex(cell) { mut inner => inner.share() }
+    defer AnyDb.release_handle(move db)
+    body(db)?
+}

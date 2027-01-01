@@ -121,35 +121,40 @@ priv fn release_any_gate(db: AnyDb) needs { std.sys.Fs } {
     }
 }
 
-priv fn new_empty_pg_lease_slot() -> std.sync.Mutex<Option<appframe.postgres.PgLease>> {
-    std.sync.Mutex.new(.None)
+priv linear struct PgLeaseSlot {
+    lease: Option<appframe.postgres.PgLease>,
+    in_tx: bool,
+}
+
+priv fn new_empty_pg_lease_slot() -> std.sync.Mutex<PgLeaseSlot> {
+    std.sync.Mutex.new(PgLeaseSlot { lease: .None, in_tx: false })
 }
 
 priv fn take_pg_lease(
-    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    slot: view std.sync.Mutex<PgLeaseSlot>,
 ) -> Option<appframe.postgres.PgLease> {
-    slot.with { mut opt =>
-        std.Option.take(mut opt)
+    slot.with { mut s =>
+        s.in_tx = false
+        std.Option.take(mut s.lease)
     }
 }
 
 priv fn pg_slot_in_transaction(
-    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    slot: view std.sync.Mutex<PgLeaseSlot>,
 ) -> bool {
-    slot.with { mut opt =>
-        match opt {
-            .None => false,
-            .Some(lease) => appframe.postgres.PgLease.in_transaction(lease),
-        }
+    slot.with { mut s =>
+        s.in_tx
     }
 }
 
 priv fn put_pg_lease(
-    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    slot: view std.sync.Mutex<PgLeaseSlot>,
     move lease: appframe.postgres.PgLease,
 ) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let displaced = slot.with { mut opt =>
-        std.mem.replace(mut opt, .Some(move lease))
+    let in_tx = appframe.postgres.PgLease.in_transaction(lease)
+    let displaced = slot.with { mut s =>
+        s.in_tx = in_tx
+        std.mem.replace(mut s.lease, .Some(move lease))
     }
     match move displaced {
         .Some(old) => appframe.postgres.PgDb.release(move old),
@@ -159,7 +164,7 @@ priv fn put_pg_lease(
 
 priv fn with_pg_session_lease<T: ?Discard>(
     db: appframe.postgres.PgDb,
-    slot: view std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    slot: view std.sync.Mutex<PgLeaseSlot>,
     body: |mut appframe.postgres.PgLease| -> Result<T, appframe.DbError> from { body },
 ) -> T needs { crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { appframe.DbError } {
     let lease = match take_pg_lease(slot) {
@@ -175,9 +180,9 @@ priv fn with_pg_session_lease<T: ?Discard>(
 }
 
 priv fn release_pg_session_slot(
-    move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    move slot: std.sync.Mutex<PgLeaseSlot>,
 ) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let maybe_lease = std.sync.Mutex.into_inner(move slot)
+    let PgLeaseSlot { lease: maybe_lease, in_tx: _ } = std.sync.Mutex.into_inner(move slot)
     match move maybe_lease {
         .Some(lease) => appframe.postgres.PgDb.release(move lease),
         .None => (),
@@ -186,7 +191,7 @@ priv fn release_pg_session_slot(
 
 priv fn release_any_session(
     db: AnyDb,
-    move slot: std.sync.Mutex<Option<appframe.postgres.PgLease>>,
+    move slot: std.sync.Mutex<PgLeaseSlot>,
 ) needs { std.sys.Fs, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     release_pg_session_slot(move slot)
     release_any_gate(db)
@@ -199,7 +204,7 @@ priv fn release_any_session(
 /// call, pins it for the entire scope, and releases it back to the pool on exit.
 pub layer AnySession(db: AnyDb): appframe.DbSession needs { std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let _acquired: () = acquire_any_gate(db)
-    let pg_lease_slot: std.sync.Mutex<Option<appframe.postgres.PgLease>> = new_empty_pg_lease_slot()
+    let pg_lease_slot: std.sync.Mutex<PgLeaseSlot> = new_empty_pg_lease_slot()
     defer release_any_session(db, move pg_lease_slot)
     let sp_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 

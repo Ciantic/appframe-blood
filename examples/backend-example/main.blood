@@ -151,7 +151,7 @@ pub fn main() needs {
         provide {
             std.tasks.PoolTasks,
             BackendServerDispatch(db_cell, router, auth),
-            BackendBidiStream,
+            appframe.NoBidiStreams,
             BackendClockStream(0i64, 1000i64),
             appframe.ws.ApiHttpWsPushExchange(router, "/ws", ROUTE_WS_UPGRADE, ws_config),
             http.Ticker.None,

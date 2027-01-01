@@ -52,3 +52,25 @@ Updates match all primary key, tenant and expected version fields in the same st
 `Model.merge` accepts `Model.Insert` entries. On a versioned table, omit the version for insert-only or supply it for update-only. A stale version never creates a row. On an unversioned table, a complete key triggers an update followed by an insert if no row matched. A missing generated key selects insert-only. Omitted optional fields stay unchanged on update. Use patch to explicitly clear a field.
 
 Each nonempty batch runs in one transaction, using an immediate transaction on SQLite or a savepoint inside an existing transaction. A failure during execution or decoding rolls back the batch. Transaction and savepoint callbacks return owned values. SQLite returns the values from the statement's `RETURNING` clause. Read the row again if an AFTER trigger changes it.
+
+## Scoped CRUD routes
+
+For models deriving both `std.Json` and `appframe.Table`, declare a group of authenticated routes once. Each field uses the generated `.Crud` companion to carry the model, column and input types at compile time. No instance of the group is needed.
+
+```blood
+@derive(appframe.CrudRouter)
+@appframe.CrudRouter(slot: "business")
+pub struct InvoiceRoutes {
+    @appframe.CrudRouter(path: "/api/invoices")
+    invoices: invoice_service.Invoice.Crud,
+}
+```
+
+Build with `InvoiceRoutes.router(graph)?`. In your authenticated `ApiDispatch` layer, call `InvoiceRoutes.dispatch(route_id, req, graph)?` after handling custom routes. Provide the same query graph, a database session, query and mutation authorizers, clock and random services. Unknown IDs fail with `ApiError.NotFound`.
+
+- The field name becomes the operation prefix, such as `invoices.query` or `invoices.patch`. Renaming a field changes SDK operation names.
+- Fields receive ID ranges 100–104, 200–204 and so on in declaration order. Reserve these ranges when adding custom routes. Reordering fields changes internal IDs.
+- The slot defaults to `"db"`. Use the same slot in `dispatch_with_batch` so transactional batches use the correct session.
+- The derived routes use scoped write permissions and describe mutation bodies as arrays of JSON values. Runtime decoding uses the generated input types. For custom IDs, global write permissions or explicit input schemas, use `add_crud_routes` and `crud_try_dispatch` directly.
+
+See the [backend router](../examples/backend-example/router.blood) and its [authentication and session wiring](../examples/backend-example/auth.blood).

@@ -82,3 +82,53 @@ pub fn DevHeaderAuthenticator.authenticate_request(
         _ => fail appframe.ApiError.Unauthorized,
     }
 }
+
+/// Top-level per-request dispatcher providing fresh `AnySession(db)` and per-request
+/// `DevHeaderAuthenticator` authentication.
+///
+/// - `ROUTE_HEALTH` returns `200 "ok"` without authenticating or acquiring a DB session.
+/// - `ROUTE_BATCH` authenticates and opens ONE `AnySession(db)` + `DbSessionTransaction("business")`
+///   so transactional batches execute atomically on a single pinned connection.
+/// - All other routes authenticate and open a fresh per-request `AnySession(db)`.
+pub layer BackendServerDispatch(
+    db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>>,
+    router: appframe.ApiRouter,
+    auth: DevHeaderAuthenticator,
+): appframe.ApiDispatch needs {
+    std.sys.Fs,
+    crypto.Crypto,
+    tls.Tls,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == ROUTE_HEALTH {
+            return appframe.ApiResponse.ok_json(health())
+        }
+        let session = auth.authenticate_request(req)?
+        appframe.db.with_shared_db(db_cell) { db =>
+            dispatch_authenticated(db, session, router, route_id, req)?
+        }?
+    }
+}
+
+priv fn dispatch_authenticated(
+    db: appframe.db.AnyDb, session: user_service.AuthSession,
+    router: appframe.ApiRouter, route_id: u32, req: appframe.ApiRequest,
+) -> appframe.ApiResponse needs {
+    std.sys.Fs, crypto.Crypto, tls.Tls, std.sys.Net, std.sys.Dns,
+    std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { appframe.ApiError } {
+    provide {
+        appframe.db.AnySession(db),
+        user_service.SessionQueryAuth(session),
+        user_service.SessionMutationAuth(session),
+        BackendDispatch(invoice_service.invoice_query_graph()),
+    } {
+        appframe.dispatch_with_batch(router, route_id, req, ROUTE_BATCH, "business")?
+    }
+}

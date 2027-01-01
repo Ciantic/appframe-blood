@@ -34,9 +34,7 @@ test "backend_example end-to-end BackendServerDispatch enforces auth, scoping, s
                 appframe.db.AnyDb.close(move inner_db)
             }
         }
-        let setup_handle = share_any_db(db_cell)
-        defer appframe.db.AnyDb.release_handle(move setup_handle)
-        let ids = setup_db(setup_handle)?
+        let ids = appframe.db.with_shared_db(db_cell) { db => setup_db(db)? }?
         let auth = dev_authenticator(ids.user_tenant_id)
 
         provide {
@@ -220,9 +218,7 @@ test "backend_example CRUD insert enforces per-row tenant authorization on batch
                 appframe.db.AnyDb.close(move inner_db)
             }
         }
-        let setup_handle = share_any_db(db_cell)
-        defer appframe.db.AnyDb.release_handle(move setup_handle)
-        let ids = setup_db(setup_handle)?
+        let ids = appframe.db.with_shared_db(db_cell) { db => setup_db(db)? }?
         let auth = dev_authenticator(ids.user_tenant_id)
 
         provide {
@@ -282,7 +278,7 @@ test "backend_example streams async ClockTick events over WebSocket" {
     provide {
         std.tasks.PoolTasks,
         BackendHealthOnlyDispatch,
-        BackendBidiStream,
+        appframe.NoBidiStreams,
         BackendClockStream(2i64, 5i64),
     } {
         let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
@@ -330,15 +326,13 @@ test "backend_example WS session forwards X-User header for authenticated RPC al
                 appframe.db.AnyDb.close(move inner_db)
             }
         }
-        let setup_handle = share_any_db(db_cell)
-        defer appframe.db.AnyDb.release_handle(move setup_handle)
-        let ids = setup_db(setup_handle)?
+        let ids = appframe.db.with_shared_db(db_cell) { db => setup_db(db)? }?
         let auth = dev_authenticator(ids.user_tenant_id)
 
         provide {
             std.tasks.PoolTasks,
             BackendServerDispatch(db_cell, router, auth),
-            BackendBidiStream,
+            appframe.NoBidiStreams,
             BackendClockStream(2i64, 5i64),
         } {
             let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
@@ -385,4 +379,28 @@ test "backend_example WS session forwards X-User header for authenticated RPC al
             std.sync.Channel.release(move out_ch)
         }
     }
+}
+
+test "generated CRUD routes preserve scoped mutation metadata and route IDs" {
+    let router = build_backend_router()?
+    assert router.routes.len() == 25u64
+    let base = 100u32
+    for path in ["/api/sellers", "/api/customers", "/api/invoices", "/api/invoice-rows"] {
+        let id = base
+        for method in [appframe.ApiMethod.Get, appframe.ApiMethod.Post, appframe.ApiMethod.Patch, appframe.ApiMethod.Put, appframe.ApiMethod.Delete] {
+            let .Some(route) = router.match_http(method, path) else { assert false; return }
+            assert route.id == id
+            assert route.meta.require_auth && route.meta.batchable
+            assert route.meta.transactional == (method != appframe.ApiMethod.Get)
+            if route.meta.transactional {
+                assert route.meta.database_slots.contains("business")
+                assert route.meta.scoped_permissions.len() == 1u64
+                assert route.meta.permissions.is_empty()
+            }
+            id = id + 1u32
+        }
+        base = base + 100u32
+    }
+    let .Some(merge) = router.find_operation("invoiceRows.merge") else { assert false; return }
+    assert merge.meta.scoped_permissions.contains("InvoiceRow:update")
 }

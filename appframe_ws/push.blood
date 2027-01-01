@@ -281,6 +281,13 @@ pub fn run_ws_connection_push(
     tls.Tls,
     std.sys.Net,
 } {
+    let d: http.Duplex = match http.Duplex.from_detached(move detached) {
+        .Ok(duplex) => move duplex,
+        .Err(raw) => {
+            http.DetachedConn.close(move raw)
+            return
+        },
+    }
     let in_ch: std.sync.Channel<str> = std.sync.Channel.new(64u64)
     let in_sink: std.sync.Sink<str> = in_ch.sink()
     let out_ch: std.sync.Channel<ServerFrame> = std.sync.Channel.new(64u64)
@@ -290,7 +297,6 @@ pub fn run_ws_connection_push(
             run_push_ws_session(router, config, headers, in_ch, out_ch)
         }
 
-        let d: http.Duplex = http.Duplex.from_detached(move detached)
         let rx: std.bytes.Bytes = std.bytes.Bytes.new()
         let buffered = d.buffered_view()
         if buffered.len() > 0u64 {

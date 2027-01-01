@@ -30,3 +30,16 @@ pub layer DbSessionTransaction(expected_slot: str): ApiTransaction needs { DbSes
         }
     }
 }
+
+/// Enter batch handling only at the outer request boundary. Subrequests use the
+/// same ambient dispatcher, authorizers and database session as ordinary calls.
+pub fn dispatch_with_batch(
+    router: ApiRouter, id: u32, req: ApiRequest, batch_id: u32, slot: str = "db",
+) -> ApiResponse needs { ApiDispatch, DbSession } fails { ApiError } {
+    if id == batch_id {
+        return provide { DbSessionTransaction(slot) } {
+            dispatch_batch_request(router, req)
+        }
+    }
+    ApiDispatch.handle(id, req)?
+}

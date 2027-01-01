@@ -51,7 +51,13 @@ priv fn run_ws_loop(
     move detached: http.DetachedConn,
     on_text: (str) -> Vec<str>,
 ) needs { tls.Tls, std.sys.Net } {
-    let d: http.Duplex = http.Duplex.from_detached(move detached)
+    let d: http.Duplex = match http.Duplex.from_detached(move detached) {
+        .Ok(duplex) => move duplex,
+        .Err(raw) => {
+            http.DetachedConn.close(move raw)
+            return
+        },
+    }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let buffered = d.buffered_view()
     if buffered.len() > 0u64 {
