@@ -40,6 +40,18 @@ pub struct ApiAttrs {
 )
 pub trait Api {}
 
+/// Generic per-operation metadata + runtime guard hook passed by downstream API derivers
+/// (such as `user_service.Api`) to `appframe.build_api_service_plan`.
+pub struct ApiOpHook {
+    pub op_name: str,
+    pub arg: str,
+    pub meta_fn: std.meta.Def,
+    pub check_fn: std.meta.Def,
+    pub check_slice_fn: Option<std.meta.Def> = .None,
+    pub pass_input: bool = false,
+    pub needs: Vec<std.meta.Def> = [],
+}
+
 priv enum ApiModelWitness {
     Query { column: std.meta.Ty },
     Mutation { action: str, model: std.meta.Ty, column: std.meta.Ty, input: std.meta.Ty },
@@ -150,7 +162,26 @@ priv fn api_build_graph_expr(
     expr
 }
 
-priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn api_find_hook(hooks: [ApiOpHook], op_name: str) -> Option<ApiOpHook> {
+    for h in hooks {
+        if h.op_name == op_name {
+            return .Some(h.clone())
+        }
+    }
+    .None
+}
+
+priv fn api_push_unique_def(mut defs: Vec<std.meta.Def>, def: std.meta.Def) {
+    for existing in defs {
+        if existing.id == def.id { return }
+    }
+    defs.push(def)
+}
+
+pub fn build_api_service_plan(
+    s: std.meta.Schema,
+    hooks: [ApiOpHook],
+) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let info = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
@@ -170,6 +201,7 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
     let local_graph = std.meta.push_expr(mut b, .Local { name: "graph" })
 
     let graph_cols: Vec<std.meta.Ty> = []
+    let extra_needs: Vec<std.meta.Def> = []
     let has_mutation = false
     let has_query = false
     let has_custom = false
@@ -267,28 +299,41 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
         }
         let batchable = api_attr_bool(op_args.clone(), "batchable", true)?
         let ws_rpc = api_attr_bool(op_args.clone(), "ws_rpc", true)?
+        let hook_opt = api_find_hook(hooks, op_name)
 
         let key = dm_str(mut b, sc_rename_all(op_name, "camelCase"))
         let meta_args: Vec<std.meta.CallArg> = [
             dm_read(key), dm_read(dm_bool(mut b, false)),
         ]
-        let call_args: Vec<std.meta.CallArg> = []
-        let meta = if op.sig.params.is_empty() {
+        let has_param = !op.sig.params.is_empty()
+        let is_slice = false
+        let slice_elem = operation
+        let input_ty = operation
+        let decoded_expr = key
+        let meta = if !has_param {
             dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_output_route_meta")?, [op.sig.return_type], move meta_args)
         } else {
             let param = op.sig.params[0]
             if http_method == "Get" || !(param.convention is .Read) {
                 fail dm_refuse(param.name, "expected a read-only JSON body on a non-GET route")
             }
-            let input = param.ty
-            if std.meta.ty_node(s, input) is .Slice { elem } {
-                input = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [elem] })
+            input_ty = param.ty
+            if std.meta.ty_node(s, input_ty) is .Slice { elem } {
+                is_slice = true
+                slice_elem = elem
+                input_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [elem] })
             }
-            let decoded = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiRequest.json")?, [input], [
+            let decoded = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiRequest.json")?, [input_ty], [
                 dm_read(std.meta.param(mut b, 1u32)),
             ])
-            call_args.push(dm_read(std.meta.push_expr(mut b, .Propagate { value: decoded })))
-            dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_route_meta")?, [input, op.sig.return_type], move meta_args)
+            decoded_expr = std.meta.push_expr(mut b, .Propagate { value: decoded })
+            dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_route_meta")?, [input_ty, op.sig.return_type], move meta_args)
+        }
+        if hook_opt is .Some(h) {
+            for nd in h.needs {
+                api_push_unique_def(mut extra_needs, nd)
+            }
+            meta = dm_call(mut b, h.meta_fn, [dm_move(meta), dm_read(dm_str(mut b, h.arg))])
         }
         let empty_perm = dm_str(mut b, "")
         let entry = dm_call(mut b, std.meta.declared_use(s, "appframe.operation_route")?, [
@@ -300,13 +345,49 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
         ])
         register = std.meta.push_expr(mut b, .Propagate { value: add })
 
-        let svc_result = api_service_call(mut b, s.target, op_name, move call_args)
-        let svc_value = if op.sig.fails.is_empty() {
-            svc_result
+        let op_body = if has_param {
+            let local_in = std.meta.push_expr(mut b, .Local { name: "_api_in" })
+            let svc_result = api_service_call(mut b, s.target, op_name, [dm_read(local_in)])
+            let svc_value = if op.sig.fails.is_empty() {
+                svc_result
+            } else {
+                std.meta.push_expr(mut b, .Propagate { value: svc_result })
+            }
+            let inner_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
+            if hook_opt is .Some(h) {
+                let arg_str = dm_str(mut b, h.arg)
+                let check = if h.pass_input {
+                    if is_slice {
+                        let slice_fn = h.check_slice_fn ?? h.check_fn
+                        dm_call_typed(mut b, slice_fn, [slice_elem], [dm_read(local_in), dm_read(arg_str)])
+                    } else {
+                        dm_call_typed(mut b, h.check_fn, [input_ty], [dm_read(local_in), dm_read(arg_str)])
+                    }
+                } else {
+                    dm_call(mut b, h.check_fn, [dm_read(arg_str)])
+                }
+                let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+                inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
+            }
+            std.meta.push_expr(mut b, .Let { ty: input_ty, value: decoded_expr, name: "_api_in", body: inner_body })
         } else {
-            std.meta.push_expr(mut b, .Propagate { value: svc_result })
+            let svc_result = api_service_call(mut b, s.target, op_name, [])
+            let svc_value = if op.sig.fails.is_empty() {
+                svc_result
+            } else {
+                std.meta.push_expr(mut b, .Propagate { value: svc_result })
+            }
+            let inner_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
+            if hook_opt is .Some(h) {
+                if h.pass_input {
+                    fail dm_refuse(op_name, "guard requires an input parameter")
+                }
+                let check = dm_call(mut b, h.check_fn, [dm_read(dm_str(mut b, h.arg))])
+                let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+                inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
+            }
+            inner_body
         }
-        let op_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
         let route = std.meta.param(mut b, 0u32)
         let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
         dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: op_body, else_branch: dispatch })
@@ -326,20 +407,27 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
         dispatch
     }
 
-    let needs_types: Vec<std.meta.Ty> = []
+    let need_defs: Vec<std.meta.Def> = []
     if has_custom {
-        needs_types.push(std.meta.named_ty(mut b, s.target))
+        api_push_unique_def(mut need_defs, s.target)
     }
     if has_mutation || has_query {
-        needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.DbSession")?))
+        api_push_unique_def(mut need_defs, std.meta.declared_use(s, "appframe.DbSession")?)
     }
     if has_query {
-        needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryAuthorizer")?))
+        api_push_unique_def(mut need_defs, std.meta.declared_use(s, "appframe.QueryAuthorizer")?)
     }
     if has_mutation {
         for service_name in ["appframe.MutationAuthorizer", "std.sys.Clock", "std.sys.Random"] {
-            needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, service_name)?))
+            api_push_unique_def(mut need_defs, std.meta.declared_use(s, service_name)?)
         }
+    }
+    for nd in extra_needs {
+        api_push_unique_def(mut need_defs, nd)
+    }
+    let needs_types: Vec<std.meta.Ty> = []
+    for nd in need_defs {
+        needs_types.push(std.meta.named_ty(mut b, nd))
     }
 
     let items: Vec<std.meta.Item> = [
@@ -380,5 +468,5 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
 
 @budget(max_steps: 40000000)
 pub fn derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { api_service_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+    try { build_api_service_plan(s, [])? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
