@@ -18,7 +18,7 @@ pub fn WsConfig.streams_only() -> WsConfig {
 
 /// Per-connection session state tracking active stream subscriptions and HTTP upgrade headers.
 pub struct WsSessionState {
-    pub subscriptions: Map<str, u32>,
+    pub subscriptions: Map<str, str>,
     pub requests: Map<str, appframe.ApiRequest>,
     pub headers: Vec<appframe.ApiHeader>,
 }
@@ -116,7 +116,7 @@ priv fn clone_api_request(r: appframe.ApiRequest) -> appframe.ApiRequest {
 priv fn emit_subscribe_frames(
     mut state: WsSessionState,
     move id: str,
-    route_id: u32,
+    operation_id: str,
     is_bidi: bool,
     move stored_req: appframe.ApiRequest,
     move events: Vec<appframe.StreamEvent>,
@@ -127,7 +127,7 @@ priv fn emit_subscribe_frames(
         out.push(.Event { id: id.clone(), data: stream_event_to_json(ev) })
     }
     if is_bidi {
-        state.subscriptions.insert(id.clone(), route_id)
+        state.subscriptions.insert(id.clone(), operation_id.clone())
         state.requests.insert(move id, move stored_req)
     } else {
         out.push(.StreamEnd { id })
@@ -140,7 +140,7 @@ priv fn handle_stream_message(
     id: str,
     move body: std.json.Value,
 ) -> Vec<ServerFrame> needs { appframe.ApiStreamDispatch } {
-    let .Some(route_id) = state.subscriptions.lookup(id) else {
+    let .Some(operation_id) = state.subscriptions.lookup(id) else {
         return [api_error_to_ws_frame(.Some(id.clone()), true, .NotFound)]
     }
     let stored_req: appframe.ApiRequest = match state.requests.get_view(id) {
@@ -148,7 +148,7 @@ priv fn handle_stream_message(
         .None => appframe.ApiRequest.new(.Get, ""),
     }
     let incoming: Vec<std.json.Value> = [body]
-    match try appframe.ApiStreamDispatch.handle_stream(route_id, stored_req, incoming) {
+    match try appframe.ApiStreamDispatch.handle_stream(operation_id, stored_req, incoming) {
         .Ok(events) => {
             let out: Vec<ServerFrame> = Vec.with_capacity(events.len())
             for ev in move events {
@@ -198,7 +198,7 @@ pub fn handle_client_frame(
                 return [api_error_to_ws_frame(.Some(id), false, .Forbidden)]
             }
             let req = build_api_request(method, entry.path, move params, query, state.headers.view_of(), body)
-            match try appframe.ApiDispatch.handle(entry.id, req) {
+            match try appframe.ApiDispatch.handle(operation_id, req) {
                 .Ok(res) => [.Response { id, status: res.status, body: response_body_to_json(res) }],
                 .Err(err) => [api_error_to_ws_frame(.Some(id), false, err)],
             }
@@ -224,8 +224,8 @@ pub fn handle_client_frame(
             let is_bidi = is_bidirectional_stream(entry.meta)
             let req = build_api_request(.Get, entry.path, move params, query, state.headers.view_of(), body)
             let stored_req = clone_api_request(req)
-            match try appframe.ApiStreamDispatch.handle_stream(entry.id, req, []) {
-                .Ok(events) => emit_subscribe_frames(mut state, move id, entry.id, is_bidi, move stored_req, move events),
+            match try appframe.ApiStreamDispatch.handle_stream(operation_id, req, []) {
+                .Ok(events) => emit_subscribe_frames(mut state, move id, operation_id, is_bidi, move stored_req, move events),
                 .Err(err) => [api_error_to_ws_frame(.Some(id.clone()), true, err)],
             }
         },
@@ -267,7 +267,7 @@ pub fn handle_client_frame_with_auth(
                 if entry.meta.require_auth {
                     appframe.ApiAuthenticator.authenticate(req, entry.meta)?
                 }
-                appframe.ApiDispatch.handle(entry.id, req)?
+                appframe.ApiDispatch.handle(operation_id, req)?
             }
             match result {
                 .Ok(res) => [.Response { id, status: res.status, body: response_body_to_json(res) }],
@@ -299,10 +299,10 @@ pub fn handle_client_frame_with_auth(
                 if entry.meta.require_auth {
                     appframe.ApiAuthenticator.authenticate(req, entry.meta)?
                 }
-                appframe.ApiStreamDispatch.handle_stream(entry.id, req, [])?
+                appframe.ApiStreamDispatch.handle_stream(operation_id, req, [])?
             }
             match result {
-                .Ok(events) => emit_subscribe_frames(mut state, move id, entry.id, is_bidi, move stored_req, move events),
+                .Ok(events) => emit_subscribe_frames(mut state, move id, operation_id, is_bidi, move stored_req, move events),
                 .Err(err) => [api_error_to_ws_frame(.Some(id.clone()), true, err)],
             }
         },

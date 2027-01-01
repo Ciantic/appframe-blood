@@ -1,9 +1,5 @@
 namespace http_custom_permissions
 
-pub const DOCS_ROUTE_QUERY: u32 = 1u32
-pub const DOCS_ROUTE_CREATE: u32 = 2u32
-pub const DOCS_ROUTE_AUDIT: u32 = 3u32
-
 /// Strongly-typed UUIDv7 identifier for document records.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
@@ -114,9 +110,9 @@ pub fn docs_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         .add_permission("audit:run")
 
     appframe.ApiRouter.new()
-        .add_http(DOCS_ROUTE_QUERY, .Get, "/documents", move query_meta)?
-        .add_http(DOCS_ROUTE_CREATE, .Post, "/documents", move create_meta)?
-        .add_http(DOCS_ROUTE_AUDIT, .Post, "/admin/audit", move audit_meta)?
+        .add_http(.Get, "/documents", move query_meta)?
+        .add_http(.Post, "/documents", move create_meta)?
+        .add_http(.Post, "/admin/audit", move audit_meta)?
 }
 
 /// Request dispatcher executing tenant-scoped document queries, creations, and global audits.
@@ -127,11 +123,11 @@ pub layer DocsDispatch(tenant_id: user_service.TenantId): appframe.ApiDispatch n
     std.sys.Clock,
     std.sys.Random,
 } {
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == DOCS_ROUTE_QUERY {
+    fn handle(operation_id: str, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if operation_id == "documents.query" {
             return appframe.crud_query<Document.Column>(req, docs_query_graph())?
         }
-        if route_id == DOCS_ROUTE_CREATE {
+        if operation_id == "documents.create" {
             let input = req.validated_json<CreateDocumentInput>()?
             appframe.MutationAuthorizer.authorize_mutation(
                 "documents",
@@ -146,7 +142,7 @@ pub layer DocsDispatch(tenant_id: user_service.TenantId): appframe.ApiDispatch n
             }
             return appframe.ApiResponse.created_json(doc)
         }
-        if route_id == DOCS_ROUTE_AUDIT {
+        if operation_id == "admin.audit" {
             let summary = try {
                 run_audit()?
             } catch {

@@ -381,17 +381,9 @@ test "crud_query, crud_query_public, crud_execute_mutation, and authorized mutat
 
 test "add_crud_routes registers all 5 HTTP routes with full metadata" {
     let graph = QueryGraph.new().add<CrudTestItem.Column>().add<CrudTestDefaultPerm.Column>()
-    let ids = CrudRouteIds {
-        query: 10u32,
-        insert: 11u32,
-        patch: 12u32,
-        merge: 13u32,
-        delete: 14u32,
-    }
     let router = add_crud_routes<CrudTestItemInput, CrudTestItemPatch, CrudTestItemDelete>(
         ApiRouter.new(),
         "/items",
-        ids,
         graph,
         "CrudTestItem",
         "items",
@@ -401,10 +393,10 @@ test "add_crud_routes registers all 5 HTTP routes with full metadata" {
     assert router.routes.len() == 5u64
 
     // GET /items -> items.query
-    let .Some(q_route) = router.find_by_id(10u32) else { assert false; return }
+    let .Some(q_route) = router.find_operation("items.query") else { assert false; return }
     assert q_route.kind == .Http { method: .Get }
     assert q_route.path == "/items"
-    assert q_route.meta.operation_id == .Some("items.query")
+    assert q_route.meta.operation_id == "items.query"
     assert q_route.meta.require_auth
     assert q_route.meta.batchable
     assert !q_route.meta.transactional
@@ -416,36 +408,36 @@ test "add_crud_routes registers all 5 HTTP routes with full metadata" {
     }
 
     // POST /items -> items.insert
-    let .Some(i_route) = router.find_by_id(11u32) else { assert false; return }
+    let .Some(i_route) = router.find_operation("items.insert") else { assert false; return }
     assert i_route.kind == .Http { method: .Post }
-    assert i_route.meta.operation_id == .Some("items.insert")
+    assert i_route.meta.operation_id == "items.insert"
     assert i_route.meta.require_auth
     assert i_route.meta.transactional
     assert i_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
     assert i_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
 
     // PATCH /items -> items.patch
-    let .Some(p_route) = router.find_by_id(12u32) else { assert false; return }
+    let .Some(p_route) = router.find_operation("items.patch") else { assert false; return }
     assert p_route.kind == .Http { method: .Patch }
-    assert p_route.meta.operation_id == .Some("items.patch")
+    assert p_route.meta.operation_id == "items.patch"
     assert p_route.meta.require_auth
     assert p_route.meta.transactional
     assert p_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemPatch>()))
     assert p_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
 
     // PUT /items -> items.merge
-    let .Some(m_route) = router.find_by_id(13u32) else { assert false; return }
+    let .Some(m_route) = router.find_operation("items.merge") else { assert false; return }
     assert m_route.kind == .Http { method: .Put }
-    assert m_route.meta.operation_id == .Some("items.merge")
+    assert m_route.meta.operation_id == "items.merge"
     assert m_route.meta.require_auth
     assert m_route.meta.transactional
     assert m_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
     assert m_route.meta.output_schema == .Some(SchemaExpr.array(Schema.schema<MutationResult>()))
 
     // DELETE /items -> items.delete
-    let .Some(d_route) = router.find_by_id(14u32) else { assert false; return }
+    let .Some(d_route) = router.find_operation("items.delete") else { assert false; return }
     assert d_route.kind == .Http { method: .Delete }
-    assert d_route.meta.operation_id == .Some("items.delete")
+    assert d_route.meta.operation_id == "items.delete"
     assert d_route.meta.require_auth
     assert d_route.meta.transactional
     assert d_route.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemDelete>()))
@@ -526,19 +518,19 @@ test "OwnerTenantIds, authorize_tenant_items, authorize_global_permission, and j
 
     // Route metadata helpers
     let m1 = json_route_meta<CrudTestItemInput, CrudTestItemDelete>("items.create", true)
-    assert m1.operation_id == .Some("items.create")
+    assert m1.operation_id == "items.create"
     assert m1.require_auth
     assert m1.body_schema == .Some(Schema.schema<CrudTestItemInput>())
     assert m1.output_schema == .Some(Schema.schema<CrudTestItemDelete>())
 
     let m2 = json_array_route_meta<CrudTestItemInput, CrudTestItemDelete>("items.batch")
-    assert m2.operation_id == .Some("items.batch")
+    assert m2.operation_id == "items.batch"
     assert !m2.require_auth
     assert m2.body_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemInput>()))
     assert m2.output_schema == .Some(SchemaExpr.array(Schema.schema<CrudTestItemDelete>()))
 
     let m3 = json_output_route_meta<CrudTestItemDelete>("items.summary", true)
-    assert m3.operation_id == .Some("items.summary")
+    assert m3.operation_id == "items.summary"
     assert m3.require_auth
     assert m3.body_schema.is_none()
     assert m3.output_schema == .Some(Schema.schema<CrudTestItemDelete>())
@@ -586,7 +578,7 @@ test "Mutation.tenant_ids extracts tenant column values for tenant-owned vs glob
 }
 
 test "Route rejects missing, duplicate and malformed route directives" {
-    let post = "@post /api/invoices/send id=4"
+    let post = "@post /api/invoices/send"
     let grant = "@tenant_permission invoice:send"
     assert (try operation_route_spec("$post\n$grant\n@permission docs:read")) is .Err(_)
     assert (try operation_route_spec("$post\n@tenant_permission")) is .Err(_)
@@ -595,22 +587,22 @@ test "Route rejects missing, duplicate and malformed route directives" {
     assert (try operation_route_spec(grant)) is .Err(_)
     assert (try operation_route_spec("$post\n$grant\n$grant")) is .Err(_)
     assert (try operation_route_spec("$post\n$grant\n$post")) is .Err(_)
-    assert (try operation_route_spec("$grant\n@post /send id=0")) is .Err(_)
+    assert (try operation_route_spec("$grant\n@post /send id=4")) is .Err(_)
     assert (try operation_route_spec("$grant\n@post /send id=bad")) is .Err(_)
-    assert (try operation_route_spec("$grant\n@post send id=4")) is .Err(_)
+    assert (try operation_route_spec("$grant\n@post send")) is .Err(_)
 }
 
-/// @post /count id=10
+/// @post /count
 @derive(Route)
 priv fn count_values(values: [i64]) -> i64 { values.len().to_i64() }
 
 /// @permission docs:read
-/// @put /title id=11
+/// @put /title
 @derive(Route)
 priv fn read_title(input: CrudTestItemInput) -> str { input.title.clone() }
 
 /// @tenant_permission docs:read
-/// @patch /owners id=12
+/// @patch /owners
 @derive(Route)
 priv fn count_owners(input: CrudTestOwnedResource) -> i64 { input.tenant_ids.len().to_i64() }
 

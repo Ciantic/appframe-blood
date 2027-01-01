@@ -11,10 +11,10 @@ priv fn parse_raw_request(raw: str) -> http.Request fails { appframe.ApiError } 
 
 priv fn make_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let r = appframe.ApiRouter.new()
-    r = r.add_http(1u32, .Get, "/health", appframe.RouteMeta.default())?
-    r = r.add_http(2u32, .Get, "/users/:id", appframe.RouteMeta.default().with_require_auth())?
-    r = r.add_http(3u32, .Post, "/items/{item_id}", appframe.RouteMeta.default())?
-    r = r.add_stream(4u32, "/events", appframe.RouteMeta.default())?
+    r = r.add_http(.Get, "/health", appframe.RouteMeta { operation_id: "health" })?
+    r = r.add_http(.Get, "/users/:id", appframe.RouteMeta { operation_id: "getUser" }.with_require_auth())?
+    r = r.add_http(.Post, "/items/{item_id}", appframe.RouteMeta { operation_id: "createItem" })?
+    r = r.add_stream("/events", appframe.RouteMeta { operation_id: "events" })?
     r
 }
 
@@ -30,18 +30,18 @@ priv struct ItemEcho {
 }
 
 priv layer MockDispatch: appframe.ApiDispatch {
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == 1u32 {
+    fn handle(operation_id: str, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if operation_id == "health" {
             return appframe.ApiResponse.ok_json(ItemPayload { name: "ok" })
         }
-        if route_id == 2u32 {
+        if operation_id == "getUser" {
             let id = req.param("id") ?? "missing"
             if id == "404" {
                 fail appframe.ApiError.NotFound
             }
             return appframe.ApiResponse.ok_json(ItemEcho { id, name: "user" })
         }
-        if route_id == 3u32 {
+        if operation_id == "createItem" {
             let id = req.param("item_id") ?? "missing"
             let payload = req.json<ItemPayload>()?
             if payload.name.is_empty() {

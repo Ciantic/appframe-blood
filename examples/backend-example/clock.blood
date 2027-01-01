@@ -13,12 +13,12 @@ pub layer BackendClockStream(
     interval_ms: i64,
 ): appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
     fn run_stream(
-        route_id: u32,
+        operation_id: str,
         _req: appframe.ApiRequest,
         sink: std.sync.Sink<appframe.StreamEvent>,
         cancel: std.tasks.CancelSource,
     ) fails { appframe.ApiError } {
-        if route_id != ROUTE_CLOCK_STREAM {
+        if operation_id != "clock" {
             fail appframe.ApiError.NotFound
         }
         let n: i64 = 1i64

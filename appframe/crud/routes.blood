@@ -32,7 +32,7 @@ pub fn crud_query_meta(
         }
     }
     RouteMeta {
-        operation_id: .Some(operation_id.clone()),
+        operation_id: operation_id.clone(),
         batchable: true,
         transactional: false,
         permissions,
@@ -53,7 +53,7 @@ priv fn crud_mutation_meta<T: Schema>(
     let verb = if scoped && op is .Merge { "update" } else { op.permission_verb() }
     let permission = "${model_name}:${verb}"
     RouteMeta {
-        operation_id: .Some(operation_id.clone()),
+        operation_id: operation_id.clone(),
         batchable: true,
         transactional: true,
         database_slots: [database_slot.clone()],
@@ -105,54 +105,32 @@ pub fn crud_delete_meta<D: Schema>(
     crud_mutation_meta<D>(model_name, .Delete, operation_id, require_auth, database_slot)
 }
 
-/// Route IDs assigned to the five standard CRUD HTTP endpoints.
-@derive(Copy, Eq, Show)
-pub struct CrudRouteIds {
-    pub query: u32,
-    pub insert: u32,
-    pub patch: u32,
-    pub merge: u32,
-    pub delete: u32,
-}
-
-/// Allocates 5 consecutive route IDs starting at `base`.
-pub fn CrudRouteIds.from_base(base: u32) -> CrudRouteIds {
-    CrudRouteIds {
-        query: base,
-        insert: base + 1u32,
-        patch: base + 2u32,
-        merge: base + 3u32,
-        delete: base + 4u32,
-    }
-}
-
 /// Registers `GET`, `POST`, `PATCH`, `PUT`, and `DELETE` CRUD routes at `base_path` with full metadata.
 pub fn add_crud_routes<I: Schema, P: Schema, D: Schema>(
     move router: ApiRouter,
     base_path: str,
-    ids: CrudRouteIds,
     graph: QueryGraph,
     root_model: str,
     op_prefix: str,
     require_auth: bool = true,
     database_slot: str = "db",
 ) -> ApiRouter fails { ApiError } {
-    register_crud_routes<I, P, D>(move router, base_path, ids, graph, root_model, op_prefix, require_auth, database_slot, false)?
+    register_crud_routes<I, P, D>(move router, base_path, graph, root_model, op_prefix, require_auth, database_slot, false)?
 }
 
 /// Generated CRUD routes use scoped permissions and the existing generic JSON
 /// array schema. The generated dispatcher decodes the concrete companion types.
 pub fn add_scoped_crud_routes(
-    move router: ApiRouter, base_path: str, base: u32, graph: QueryGraph,
+    move router: ApiRouter, base_path: str, graph: QueryGraph,
     root_model: str, op_prefix: str, slot: str,
 ) -> ApiRouter fails { ApiError } {
     register_crud_routes<std.json.Value, std.json.Value, std.json.Value>(
-        move router, base_path, CrudRouteIds.from_base(base), graph, root_model, op_prefix, true, slot, true,
+        move router, base_path, graph, root_model, op_prefix, true, slot, true,
     )?
 }
 
 priv fn register_crud_routes<I: Schema, P: Schema, D: Schema>(
-    move router: ApiRouter, base_path: str, ids: CrudRouteIds, graph: QueryGraph,
+    move router: ApiRouter, base_path: str, graph: QueryGraph,
     root_model: str, op_prefix: str, require_auth: bool, slot: str, scoped: bool,
 ) -> ApiRouter fails { ApiError } {
     let q_meta = crud_query_meta(graph, root_model, "${op_prefix}.query", require_auth)?
@@ -162,16 +140,15 @@ priv fn register_crud_routes<I: Schema, P: Schema, D: Schema>(
     let d_meta = crud_mutation_meta<D>(root_model, .Delete, "${op_prefix}.delete", require_auth, slot, scoped)
 
     let r = router
-    r = ApiRouter.add_http(move r, ids.query, .Get, base_path, move q_meta)?
-    r = ApiRouter.add_http(move r, ids.insert, .Post, base_path, move i_meta)?
-    r = ApiRouter.add_http(move r, ids.patch, .Patch, base_path, move p_meta)?
-    r = ApiRouter.add_http(move r, ids.merge, .Put, base_path, move m_meta)?
-    r = ApiRouter.add_http(move r, ids.delete, .Delete, base_path, move d_meta)?
+    r = ApiRouter.add_http(move r, .Get, base_path, move q_meta)?
+    r = ApiRouter.add_http(move r, .Post, base_path, move i_meta)?
+    r = ApiRouter.add_http(move r, .Patch, base_path, move p_meta)?
+    r = ApiRouter.add_http(move r, .Put, base_path, move m_meta)?
+    r = ApiRouter.add_http(move r, .Delete, base_path, move d_meta)?
     r
 }
 
-/// Dispatches `route_id` if it belongs to `ids` (`query`, `insert`, `patch`, `merge`, `delete`),
-/// returning `.None` for unrelated route IDs so callers can chain multiple models cleanly.
+/// Dispatch a CRUD operation by its SDK name, returning None for unrelated operations.
 pub fn crud_try_dispatch<
     C: Queryable,
     M,
@@ -179,40 +156,40 @@ pub fn crud_try_dispatch<
     P: std.Json + MutationInput,
     D: std.Json + MutationInput,
 >(
-    route_id: u32,
-    ids: CrudRouteIds,
+    operation_id: str,
+    prefix: str,
     req: ApiRequest,
     graph: QueryGraph,
     model: str,
     limits: QueryLimits = QueryLimits {},
     max_batch: u64 = CRUD_DEFAULT_MAX_BATCH,
 ) -> Option<ApiResponse> needs { DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
-    if route_id == ids.query {
+    if operation_id == "${prefix}.query" {
         return .Some(crud_query<C>(req, graph, limits)?)
     }
-    if route_id == ids.insert {
+    if operation_id == "${prefix}.insert" {
         return .Some(crud_insert<C, M, I>(req, model, max_batch)?)
     }
-    if route_id == ids.patch {
+    if operation_id == "${prefix}.patch" {
         return .Some(crud_patch<C, M, P>(req, model, max_batch)?)
     }
-    if route_id == ids.merge {
+    if operation_id == "${prefix}.merge" {
         return .Some(crud_merge<C, M, I>(req, model, max_batch)?)
     }
-    if route_id == ids.delete {
+    if operation_id == "${prefix}.delete" {
         return .Some(crud_delete<C, M, D>(req, model, max_batch)?)
     }
     .None
 }
 
-pub fn crud_matches(id: u32, base: u32) -> bool {
-    id >= base && id <= base + 4u32
+pub fn crud_matches(operation_id: str, prefix: str) -> bool {
+    operation_id.starts_with("${prefix}.")
 }
 
 pub fn dispatch_scoped_crud<C: Queryable, M, I: std.Json + MutationInput, P: std.Json + MutationInput, D: std.Json + MutationInput>(
-    id: u32, req: ApiRequest, graph: QueryGraph, base: u32, model: str,
+    operation_id: str, req: ApiRequest, graph: QueryGraph, prefix: str, model: str,
 ) -> ApiResponse needs { DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
-    if crud_try_dispatch<C, M, I, P, D>(id, CrudRouteIds.from_base(base), req, graph, model)? is .Some(res) {
+    if crud_try_dispatch<C, M, I, P, D>(operation_id, prefix, req, graph, model)? is .Some(res) {
         return res
     }
     fail ApiError.NotFound
@@ -220,10 +197,10 @@ pub fn dispatch_scoped_crud<C: Queryable, M, I: std.Json + MutationInput, P: std
 
 /// Register only the authenticated GET operation for a queryable model.
 pub fn add_query_route<C: Queryable>(
-    move router: ApiRouter, path: str, id: u32, graph: QueryGraph, prefix: str,
+    move router: ApiRouter, path: str, graph: QueryGraph, prefix: str,
 ) -> ApiRouter fails { ApiError } {
     let meta = crud_query_meta(graph, Queryable.model_name<C>(), "${prefix}.query", true)?
-    ApiRouter.add_http(move router, id, .Get, path, move meta)?
+    ApiRouter.add_http(move router, .Get, path, move meta)?
 }
 
 pub fn dispatch_query_route<C: Queryable>(
@@ -235,7 +212,6 @@ pub fn dispatch_query_route<C: Queryable>(
 /// An authenticated POST of a JSON array with per-tenant authorization.
 /// Registration and dispatch share both the item types and the permission.
 pub struct TenantArrayPost<In, Out> {
-    pub id: u32,
     pub path: str,
     pub operation: str,
     pub permission: str,
@@ -246,7 +222,7 @@ pub fn TenantArrayPost.route<In: Schema + std.Json + OwnerTenantIds, Out: Schema
 ) -> RouteEntry {
     let meta = json_array_route_meta<In, Out>(endpoint.operation, true)
         .add_scoped_permission(endpoint.permission)
-    RouteEntry { id: endpoint.id, kind: .Http { method: .Post }, path: endpoint.path.clone(), meta }
+    RouteEntry { kind: .Http { method: .Post }, path: endpoint.path.clone(), meta }
 }
 
 pub fn TenantArrayPost.register<In: Schema + std.Json + OwnerTenantIds, Out: Schema + std.Json>(

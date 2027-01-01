@@ -65,15 +65,20 @@ test "SendInvoice, AuditFields, and model schemas" {
     assert reg.find("Invoice") is .Some(_)
 }
 
-test "generated CRUD routes preserve scoped mutation metadata and route IDs" {
+test "generated CRUD routes preserve scoped mutation metadata and operation IDs" {
     let router = build_router()?
     assert router.routes.len() == 22u64
-    let base = 100u32
+    let prefixes = ["sellers", "customers", "invoices", "invoiceRows"]
+    let index = 0u64
     for path in ["/api/sellers", "/api/customers", "/api/invoices", "/api/invoice-rows"] {
-        let id = base
+        let prefix = prefixes[index]
         for method in [appframe.ApiMethod.Get, appframe.ApiMethod.Post, appframe.ApiMethod.Patch, appframe.ApiMethod.Put, appframe.ApiMethod.Delete] {
             let .Some(route) = router.match_http(method, path) else { assert false; return }
-            assert route.id == id
+            let suffix = match method {
+                .Get => "query", .Post => "insert", .Patch => "patch", .Put => "merge", .Delete => "delete",
+                _ => "unexpected",
+            }
+            assert route.meta.operation_id == "${prefix}.${suffix}"
             assert route.meta.require_auth && route.meta.batchable
             assert route.meta.transactional == (method != appframe.ApiMethod.Get)
             if route.meta.transactional {
@@ -81,9 +86,8 @@ test "generated CRUD routes preserve scoped mutation metadata and route IDs" {
                 assert route.meta.scoped_permissions.len() == 1u64
                 assert route.meta.permissions.is_empty()
             }
-            id = id + 1u32
         }
-        base = base + 100u32
+        index = index + 1u64
     }
     let .Some(merge) = router.find_operation("invoiceRows.merge") else { assert false; return }
     assert merge.meta.scoped_permissions.contains("InvoiceRow:update")
@@ -92,11 +96,11 @@ test "generated CRUD routes preserve scoped mutation metadata and route IDs" {
 test "invoice router includes send and read-only summaries without backend endpoints" {
     let router = build_router()?
     let .Some(send) = router.match_http(.Post, "/api/invoices/send") else { assert false; return }
-    assert send.id == 4u32 && send.id == send_invoice.route_id()
-    assert send.meta.operation_id == .Some("sendInvoice")
+    assert send.meta.operation_id == send_invoice.operation_id()
+    assert send.meta.operation_id == "sendInvoice"
     assert send.meta.require_auth && send.meta.scoped_permissions.contains("invoice:send")
     let .Some(summary) = router.match_http(.Get, "/api/customer-invoice-summaries") else { assert false; return }
-    assert summary.meta.operation_id == .Some("customerInvoiceSummaries.query")
+    assert summary.meta.operation_id == "customerInvoiceSummaries.query"
     assert summary.meta.require_auth
     assert router.match_http(.Post, "/api/customer-invoice-summaries") is .None
     assert !router.has_http_path("/health")

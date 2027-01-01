@@ -1,8 +1,5 @@
 namespace example_websocket_chat
 
-pub const CHAT_STREAM_CHAT: u32 = 1u32
-pub const CHAT_STREAM_HISTORY: u32 = 2u32
-
 /// Strongly-typed UUIDv7 identifier for persisted chat messages.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json, appframe.DbType)
 @std.Json(transparent)
@@ -77,7 +74,7 @@ pub fn chat_schema() -> appframe.ServiceSchema {
 /// Stream-only router exposing `chat` (bidirectional) and `history` (server push).
 pub fn chat_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let chat_meta = appframe.RouteMeta {
-        operation_id: .Some("chat"),
+        operation_id: "chat",
         stream: .Some(appframe.StreamSpec {
             kind: .Bidirectional,
             event_schema: appframe.Schema.schema<ChatEvent>(),
@@ -85,15 +82,15 @@ pub fn chat_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         }),
     }
     let history_meta = appframe.RouteMeta {
-        operation_id: .Some("history"),
+        operation_id: "history",
         stream: .Some(appframe.StreamSpec {
             kind: .ServerPush,
             event_schema: appframe.Schema.schema<ChatEvent>(),
         }),
     }
     appframe.ApiRouter.new()
-        .add_stream(CHAT_STREAM_CHAT, "/streams/chat", move chat_meta)?
-        .add_stream(CHAT_STREAM_HISTORY, "/streams/history", move history_meta)?
+        .add_stream("/streams/chat", move chat_meta)?
+        .add_stream("/streams/history", move history_meta)?
 }
 
 /// Persists a single chat message and returns its emitted event payload.
@@ -132,11 +129,11 @@ pub fn list_chat_history(
 /// Stream dispatcher persisting incoming `chat` messages and replaying the latest 50 on `history`.
 pub layer ChatStreamDispatch: appframe.ApiStreamDispatch needs { appframe.DbSession, std.sys.Clock, std.sys.Random } {
     fn handle_stream(
-        route_id: u32,
+        operation_id: str,
         _req: appframe.ApiRequest,
         incoming: Vec<std.json.Value>,
     ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
-        if route_id == CHAT_STREAM_CHAT {
+        if operation_id == "chat" {
             if incoming.is_empty() {
                 return []
             }
@@ -160,7 +157,7 @@ pub layer ChatStreamDispatch: appframe.ApiStreamDispatch needs { appframe.DbSess
             }
             return events
         }
-        if route_id == CHAT_STREAM_HISTORY {
+        if operation_id == "history" {
             let history = try {
                 list_chat_history()?
             } catch {

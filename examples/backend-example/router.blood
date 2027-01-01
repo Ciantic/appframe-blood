@@ -1,10 +1,7 @@
 namespace backend_example
 
-pub const ROUTE_BATCH: u32 = 2u32
-pub const ROUTE_CLOCK_STREAM: u32 = 3u32
-
 /// Pure, transport-agnostic health check payload.
-/// @get /health id=1 not_batchable no_ws
+/// @get /health not_batchable no_ws
 @derive(appframe.Route)
 pub fn health() -> str {
     "ok"
@@ -13,8 +10,8 @@ pub fn health() -> str {
 /// Compose the invoice service with the backend's public and infrastructure routes.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     invoice_service.build_router()?
-        .add_route(appframe.batch_route(ROUTE_BATCH))?
-        .add_route(appframe.push_stream_route<ClockTick>(ROUTE_CLOCK_STREAM, "/ws/clock", "clock"))?
+        .add_route(appframe.batch_route())?
+        .add_route(appframe.push_stream_route<ClockTick>("/ws/clock", "clock"))?
         .with_require_auth()
         .add_route(health.route())?
 }

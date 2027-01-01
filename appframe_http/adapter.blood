@@ -164,13 +164,15 @@ priv fn normalize_route_pattern(path: str) -> str {
     "/${std.text.join(segs, "/")}"
 }
 
-/// Registers every `RouteKind.Http` route from `router` into `b` using `route.id` and
-/// normalizing `:param` segments into `{param}` syntax.
+/// The HTTP library requires numeric slots. Reserve zero for WebSocket upgrades.
+/// AppFrame dispatch uses the matched operation name, independent of these slots.
 pub fn register_api_routes(router: appframe.ApiRouter, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let slot = 1u32
     for entry in router.routes {
         if entry.kind is .Http { method } {
             let pattern = normalize_route_pattern(entry.path)
-            b.add(to_http_method(method), pattern, entry.id)?
+            b.add(to_http_method(method), pattern, slot)?
+            slot = slot + 1u32
         }
     }
 }
@@ -238,8 +240,8 @@ pub fn websocket_upgrade_outcome_with_flight(req: http.Request, flight_id: u64) 
 
 /// Validates `Sec-WebSocket-Key` on `req` and returns either a `101 Switching Protocols`
 /// `http.Outcome.Upgrade` or an RFC 9457 `400 Bad Request` reply.
-pub fn websocket_upgrade_outcome(req: http.Request, route_id: u32) -> http.Outcome {
-    websocket_upgrade_outcome_with_flight(req, route_id.to_u64())
+pub fn websocket_upgrade_outcome(req: http.Request, flight_id: u32) -> http.Outcome {
+    websocket_upgrade_outcome_with_flight(req, flight_id.to_u64())
 }
 
 /// `http.Exchange` adapter backed by `appframe.ApiRouter` and `appframe.ApiDispatch`.

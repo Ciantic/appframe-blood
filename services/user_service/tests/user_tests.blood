@@ -1,7 +1,7 @@
 namespace user_service
 
 priv layer OkDispatch: appframe.ApiDispatch {
-    fn handle(_route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+    fn handle(_operation_id: str, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         appframe.ApiResponse.text(200u16, "ok")
     }
 }
@@ -319,15 +319,15 @@ test "SessionQueryAuth, SessionMutationAuth, and SessionRouteAuth enforce scope 
     }
 
     // SessionRouteAuth with ApiRouter + dispatch_http_with_auth: 401, 403, 200.
-    let scoped_meta = appframe.RouteMeta.default()
+    let scoped_meta = appframe.RouteMeta.default().with_operation_id("invoices")
         .with_require_auth()
         .add_scoped_permission("invoice:read")
-    let global_meta = appframe.RouteMeta.default()
+    let global_meta = appframe.RouteMeta.default().with_operation_id("admin")
         .with_require_auth()
         .add_permission("admin:access")
     let router = appframe.ApiRouter.new()
-        .add_http(1u32, .Get, "/invoices", move scoped_meta)?
-        .add_http(2u32, .Get, "/admin", move global_meta)?
+        .add_http(.Get, "/invoices", move scoped_meta)?
+        .add_http(.Get, "/admin", move global_meta)?
 
     // Unauthenticated -> 401
     let res_401 = provide { OkDispatch, SessionRouteAuth(.None) } {

@@ -55,14 +55,13 @@ Each nonempty batch runs in one transaction, using an immediate transaction on S
 
 ## Scoped CRUD routes
 
-Use `ServiceRouter.add_route` to compose model routes and custom endpoints. A `.Crud` binding registers GET, POST, PATCH, PUT and DELETE at one path. A `.Column` binding with an explicit ID registers only GET.
+Use `ServiceRouter.add_route` to compose model routes and custom endpoints. A `.Crud` binding registers GET, POST, PATCH, PUT and DELETE at one path. A `.Column` binding registers only GET.
 
 ```blood
 @derive(appframe.RouteSet)
 @appframe.RouteSet(slot: "business")
 pub struct InvoiceRoutes {
     invoices: Invoice.Crud,
-    @appframe.RouteSet(id: 5)
     customerInvoiceSummaries: CustomerInvoiceSummary.Column,
 }
 
@@ -76,22 +75,21 @@ pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
 }
 ```
 
-Each call checks for duplicate IDs, operations and routes. The resulting `ApiRouter` accepts additional endpoints through `.add_route()`, including `health_route`, `batch_route` and `push_stream_route`.
+Each call rejects empty or duplicate operation names and duplicate routes. HTTP and stream routes share one operation namespace. The resulting `ApiRouter` accepts additional endpoints through `.add_route()`, including `health_route`, `batch_route` and `push_stream_route`.
 
-In your authenticated `ApiDispatch` layer, handle custom operations first and then call `InvoiceRoutes.dispatch(route_id, req, graph)?`. Provide the same query graph, a database session, query and mutation authorizers, clock and random services. Unknown IDs fail with `ApiError.NotFound`.
+In your authenticated `ApiDispatch` layer, handle custom operations first and then call `InvoiceRoutes.dispatch(operation_id, req, graph)?`. Provide the same query graph, a database session, query and mutation authorizers, clock and random services. Unknown operations fail with `ApiError.NotFound`.
 
 - The field name becomes the operation prefix, such as `invoices.query` or `invoices.patch`. Renaming a field changes SDK operation names.
-- Choose a unique positive ID for each read-only query. The model name comes from the column type.
-- CRUD fields receive ID ranges 100–104, 200–204 and so on in declaration order. Reserve these ranges when adding custom routes. Reordering fields changes internal IDs.
+- A read-only binding such as `customerInvoiceSummaries: CustomerInvoiceSummary.Column` registers `customerInvoiceSummaries.query`. Reordering fields leaves operation names unchanged.
 - The slot defaults to `"db"`. Use the same slot in `dispatch_with_batch` so transactional batches use the correct session.
-- The derived routes use scoped write permissions and describe mutation bodies as arrays of JSON values. Runtime decoding uses the generated input types. For custom IDs, global write permissions or explicit input schemas, use `add_crud_routes` and `crud_try_dispatch` directly.
+- The derived routes use scoped write permissions and describe mutation bodies as arrays of JSON values. Runtime decoding uses the generated input types. For global write permissions or explicit input schemas, use `add_crud_routes` and `crud_try_dispatch` directly.
 
 ## HTTP routes for pure operations
 
-Use `@derive(appframe.Route)` on a pure function. The derive reads one HTTP directive from the function's `///` comments at compile time. Choose a unique positive u32 ID. The backend can apply `.with_require_auth()` to all routes registered so far and then add public endpoints such as health.
+Use `@derive(appframe.Route)` on a pure function. The derive reads one HTTP directive from the function's `///` comments at compile time. The backend can apply `.with_require_auth()` to all routes registered so far and then add public endpoints such as health.
 
 ```blood
-/// @get /health id=1 not_batchable no_ws
+/// @get /health not_batchable no_ws
 @derive(appframe.Route)
 pub fn health() -> str { "ok" }
 ```
@@ -110,25 +108,25 @@ pub struct SendInvoice {
 }
 
 /// @tenant_permission invoice:send
-/// @post /api/invoices/send id=4
+/// @post /api/invoices/send
 @derive(appframe.Route)
 pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> {
     // Business logic
 }
 ```
 
-The derive reads the input and output types from the signature and converts the function name to camelCase for the SDK operation ID. Both item types need `std.Json` and `appframe.Schema`. Deriving `appframe.OwnerTenantIds` delegates to the implementation on the `tenant_id` field’s type. Implement the trait manually for payloads with multiple owners.
+The derive reads the input and output types from the signature and converts the function name to camelCase for the operation ID. HTTP dispatch, batch dispatch, WebSocket RPC and SDK generation all use this same name. Renaming a function changes its public operation ID. Both item types need `std.Json` and `appframe.Schema`. Deriving `appframe.OwnerTenantIds` delegates to the implementation on the `tenant_id` field’s type. Implement the trait manually for payloads with multiple owners.
 
-Register `send_invoice.route()` as shown above. In the dispatcher, use the generated ID and handler to decode the array, check the permission for every tenant and serialize the result.
+Register `send_invoice.route()` as shown above. In the dispatcher, use the generated operation name and handler to decode the array, check the permission for every tenant and serialize the result.
 
 ```blood
-if route_id == send_invoice.route_id() {
+if operation_id == send_invoice.operation_id() {
     return send_invoice.handle(req)?
 }
 ```
 
 Direct calls to `send_invoice(invoices)` run only the business logic. Callers outside the router are responsible for authorization.
 
-The existing `@derive(appframe.CrudRouter)` form also supports paths directly on fields through `path` for CRUD and `get` plus `id` for read-only queries. It generates `.router(graph)?` and `.dispatch(...)` for callers that prefer automatic registration.
+The existing `@derive(appframe.CrudRouter)` form also supports paths directly on fields through `path` for CRUD and `get` for read-only queries. It generates `.router(graph)?` and `.dispatch(...)` for callers that prefer automatic registration.
 
 See the [invoice service router](../examples/invoice-service/router.blood), the [backend router](../examples/backend-example/router.blood) and its [authentication and session wiring](../examples/backend-example/auth.blood).

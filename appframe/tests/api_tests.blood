@@ -15,18 +15,18 @@ priv struct ApiTestUserOutput {
 }
 
 priv layer MockApiDispatch: ApiDispatch {
-    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
-        match route_id {
-            1u32 => {
+    fn handle(operation_id: str, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        match operation_id {
+            "get_user" => {
                 let id = req.param("id") ?? "missing"
                 ApiResponse.ok_json(ApiTestUserOutput { id, name: "Alice" })
             },
-            2u32 => {
+            "create_user" => {
                 let input = req.validated_json<ApiTestUserInput>()?
                 ApiResponse.created_json(ApiTestUserOutput { id: "new-1", name: input.name })
             },
-            3u32 => fail ApiError.internal("postgres password leaked here"),
-            4u32 => ApiResponse.ok_json(ApiTestUserOutput { id: "me", name: "Self" }),
+            "boom" => fail ApiError.internal("postgres password leaked here"),
+            "get_me" => ApiResponse.ok_json(ApiTestUserOutput { id: "me", name: "Self" }),
             _ => fail .NotFound,
         }
     }
@@ -163,10 +163,10 @@ test "ApiRequest headers, query decoding, JSON, and validated JSON" {
 
 test "ApiRouter matching, static preference, duplicates, nest, auth, and lookup" {
     let users = ApiRouter.new()
-        .add_http(1u32, .Get, "/users/{id}", RouteMeta.default().with_operation_id("get_user"))?
-        .add_http(4u32, .Get, "/users/me", RouteMeta.default().with_operation_id("get_me"))?
-        .add_http(2u32, .Post, "/users/:id/note", RouteMeta.default().add_permission("users:write"))?
-        .add_stream(10u32, "/events", RouteMeta.default().with_operation_id("user_events"))?
+        .add_http(.Get, "/users/{id}", RouteMeta.default().with_operation_id("get_user"))?
+        .add_http(.Get, "/users/me", RouteMeta.default().with_operation_id("get_me"))?
+        .add_http(.Post, "/users/:id/note", RouteMeta.default().with_operation_id("add_note").add_permission("users:write"))?
+        .add_stream("/events", RouteMeta.default().with_operation_id("user_events"))?
 
     let nested = ApiRouter.new()
         .nest("/v1/", move users)?
@@ -175,55 +175,58 @@ test "ApiRouter matching, static preference, duplicates, nest, auth, and lookup"
         assert false
         return
     }
-    assert me_match.id == 4u32
+    assert me_match.meta.operation_id == "get_me"
     assert me_match.params.len() == 0u64
 
     let .Some(id_match) = nested.match_http(.Get, "/v1/users/123?tab=profile") else {
         assert false
         return
     }
-    assert id_match.id == 1u32
+    assert id_match.meta.operation_id == "get_user"
     assert id_match.params.lookup("id") == .Some("123")
 
     let .Some(colon_match) = nested.match_http(.Post, "/v1/users/99/note") else {
         assert false
         return
     }
-    assert colon_match.id == 2u32
+    assert colon_match.meta.operation_id == "add_note"
     assert colon_match.params.lookup("id") == .Some("99")
     assert colon_match.meta.permissions == ["users:write"]
 
     assert nested.match_http(.Delete, "/v1/users/123").is_none()
 
-    match nested.find_by_id(1u32) {
+    match nested.find_operation("get_user") {
         .Some(entry) => assert entry.path == "/v1/users/{id}",
         .None => assert false,
     }
     match nested.find_operation("user_events") {
         .Some(entry) => {
-            assert entry.id == 10u32
+            assert entry.meta.operation_id == "user_events"
             assert entry.kind == .Stream
             assert !entry.meta.ws_rpc
         },
         .None => assert false,
     }
 
-    // Duplicate id, operation_id, and normalized (method, path) rejected
+    // Missing or duplicate operation_id, and normalized (method, path) rejected
     let dup_base = ApiRouter.new()
-        .add_http(1u32, .Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
-    match try dup_base.add_http(1u32, .Get, "/b", RouteMeta.default()) {
-        .Err(.Conflict { .. }) => {},
+        .add_http(.Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
+    match try dup_base.add_http(.Get, "/b", RouteMeta.default()) {
+        .Err(.BadRequest { .. }) => {},
         _ => assert false,
     }
     let dup_base2 = ApiRouter.new()
-        .add_http(1u32, .Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
-    match try dup_base2.add_http(2u32, .Post, "/b", RouteMeta.default().with_operation_id("op_a")) {
+        .add_http(.Get, "/a", RouteMeta.default().with_operation_id("op_a"))?
+    match try dup_base2.add_http(.Post, "/b", RouteMeta.default().with_operation_id("op_a")) {
         .Err(.Conflict { .. }) => {},
         _ => assert false,
     }
+    let http = ApiRouter.new().add_http(.Get, "/a", RouteMeta.default().with_operation_id("shared"))?
+    assert (try http.add_stream("/events", RouteMeta.default().with_operation_id("shared"))) is .Err(.Conflict { .. })
+    assert (try ApiRouter.new().add_stream("/events", RouteMeta.default().with_operation_id(" "))) is .Err(.BadRequest { .. })
     let dup_base3 = ApiRouter.new()
-        .add_http(1u32, .Get, "/a", RouteMeta.default())?
-    match try dup_base3.add_http(2u32, .Get, "/a/", RouteMeta.default()) {
+        .add_http(.Get, "/a", RouteMeta.default().with_operation_id("first"))?
+    match try dup_base3.add_http(.Get, "/a/", RouteMeta.default().with_operation_id("second")) {
         .Err(.Conflict { .. }) => {},
         _ => assert false,
     }
@@ -236,10 +239,10 @@ test "ApiRouter matching, static preference, duplicates, nest, auth, and lookup"
 
 test "dispatch_http and dispatch_http_with_auth" {
     let router = ApiRouter.new()
-        .add_http(1u32, .Get, "/users/{id}", RouteMeta.default())?
-        .add_http(2u32, .Post, "/users", RouteMeta.default())?
-        .add_http(3u32, .Get, "/boom", RouteMeta.default())?
-        .add_http(4u32, .Get, "/users/me", RouteMeta.default().with_require_auth())?
+        .add_http(.Get, "/users/{id}", RouteMeta.default().with_operation_id("get_user"))?
+        .add_http(.Post, "/users", RouteMeta.default().with_operation_id("create_user"))?
+        .add_http(.Get, "/boom", RouteMeta.default().with_operation_id("boom"))?
+        .add_http(.Get, "/users/me", RouteMeta.default().with_operation_id("get_me").with_require_auth())?
 
     provide { MockApiDispatch, MockBearerAuth } {
         // 200 JSON with path param

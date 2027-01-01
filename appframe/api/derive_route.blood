@@ -3,7 +3,7 @@ namespace appframe
 /// Derive registration and dispatch for a pure JSON operation.
 @deriver(
     derive_route,
-    outputs: ["fn {T}.route", "fn {T}.route_id", "fn {T}.handle"],
+    outputs: ["fn {T}.route", "fn {T}.operation_id", "fn {T}.handle"],
     uses: [std.Vec, RouteEntry, ApiMethod, ApiRequest, ApiResponse, ApiError, QueryAuthorizer,
         json_route_meta, json_output_route_meta, operation_route, ApiRequest.json, ApiResponse.ok_json,
         tenant_route_item, tenant_route_items, authorize_global_permission],
@@ -11,7 +11,6 @@ namespace appframe
 pub trait Route {}
 
 priv struct OperationRoute {
-    id: u32 = 0u32,
     method: str = "",
     path: str = "",
     permission: str = "",
@@ -43,16 +42,12 @@ priv fn operation_route_spec(doc: str) -> OperationRoute fails { std.meta.Refuse
             "@delete" => "Delete",
             _ => fail dm_refuse("", "unknown Route directive: $tag"),
         }
-        if parts.len() < 3u64 || !spec.path.is_empty() || !parts[1].starts_with("/") || !parts[2].starts_with("id=") {
-            fail dm_refuse("", "expected one HTTP route such as @post /path id=N")
+        if parts.len() < 2u64 || !spec.path.is_empty() || !parts[1].starts_with("/") {
+            fail dm_refuse("", "expected one HTTP route such as @post /path")
         }
-        let parsed: Option<u64> = try std.num.parse_u64(parts[2][3u64..parts[2].len()])
-        let .Some(id) = parsed else { fail dm_refuse("", "expected a numeric route id") }
-        if id == 0u64 || id > 4294967295u64 { fail dm_refuse("", "expected a positive u32 route id") }
-        spec.id = id.to_u32()
         spec.method = method.clone()
         spec.path = parts[1].clone()
-        for i in 3u64..parts.len() {
+        for i in 2u64..parts.len() {
             if parts[i] == "not_batchable" && spec.batchable { spec.batchable = false }
             else if parts[i] == "no_ws" && spec.ws_rpc { spec.ws_rpc = false }
             else { fail dm_refuse("", "unknown or duplicate route option: ${parts[i]}") }
@@ -77,11 +72,11 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         fail dm_refuse("", "expected a pure function taking zero or one input")
     }
     let b = std.meta.builder(s)
-    let key = std.meta.push_expr(mut b, .Lit { lit: .U32 { value: spec.id } })
+    let key = dm_str(mut b, sc_rename_all(info.name, "camelCase"))
     let permission = dm_str(mut b, spec.permission)
     let protected = !spec.permission.is_empty()
     let meta_args: Vec<std.meta.CallArg> = [
-        dm_read(dm_str(mut b, sc_rename_all(info.name, "camelCase"))), dm_read(dm_bool(mut b, protected)),
+        dm_read(key), dm_read(dm_bool(mut b, protected)),
     ]
     let args: Vec<std.meta.CallArg> = []
     let meta = if sig.params.is_empty() {
@@ -110,7 +105,7 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
     }
     let method = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiMethod")?, spec.method, [])
     let route = dm_call(mut b, std.meta.declared_use(s, "appframe.operation_route")?, [
-        dm_read(key), dm_read(method), dm_read(dm_str(mut b, spec.path)), dm_move(meta), dm_read(permission),
+        dm_read(method), dm_read(dm_str(mut b, spec.path)), dm_move(meta), dm_read(permission),
         dm_read(dm_bool(mut b, spec.tenant)), dm_read(dm_bool(mut b, spec.batchable)), dm_read(dm_bool(mut b, spec.ws_rpc)),
     ])
     let result = dm_call(mut b, s.target, move args)
@@ -131,8 +126,8 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
             return_type: std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.RouteEntry")?),
         },
         std.meta.Item.Fn {
-            name: "${info.name}.route_id", params: [], needs: [], overflow: .Default, body: key,
-            return_type: std.meta.push_ty(mut b, .Scalar { kind: .U32 }),
+            name: "${info.name}.operation_id", params: [], needs: [], overflow: .Default, body: key,
+            return_type: std.meta.push_ty(mut b, .Str),
         },
         std.meta.Item.Fn {
             name: "${info.name}.handle", params: [route_param("req", req)], overflow: .Default,

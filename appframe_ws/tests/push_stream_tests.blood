@@ -1,13 +1,9 @@
 namespace appframe.ws
 
-priv const PUSH_ROUTE_PING_HTTP: u32 = 1u32
-priv const PUSH_ROUTE_TICKS: u32 = 2u32
-priv const PUSH_ROUTE_INFINITE: u32 = 3u32
-
 priv fn push_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let ping_meta = appframe.RouteMeta.default().with_operation_id("ping.http")
     let ticks_meta = appframe.RouteMeta {
-        operation_id: .Some("clock.ticks"),
+        operation_id: "clock.ticks",
         ws_rpc: false,
         stream: .Some(appframe.StreamSpec {
             kind: .ServerPush,
@@ -15,7 +11,7 @@ priv fn push_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         }),
     }
     let inf_meta = appframe.RouteMeta {
-        operation_id: .Some("clock.forever"),
+        operation_id: "clock.forever",
         ws_rpc: false,
         stream: .Some(appframe.StreamSpec {
             kind: .ServerPush,
@@ -23,14 +19,14 @@ priv fn push_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         }),
     }
     appframe.ApiRouter.new()
-        .add_http(PUSH_ROUTE_PING_HTTP, .Get, "/ping", move ping_meta)?
-        .add_stream(PUSH_ROUTE_TICKS, "/ws/ticks", move ticks_meta)?
-        .add_stream(PUSH_ROUTE_INFINITE, "/ws/forever", move inf_meta)?
+        .add_http(.Get, "/ping", move ping_meta)?
+        .add_stream("/ws/ticks", move ticks_meta)?
+        .add_stream("/ws/forever", move inf_meta)?
 }
 
 priv layer PushTestHttpDispatch: appframe.ApiDispatch {
-    fn handle(route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == PUSH_ROUTE_PING_HTTP {
+    fn handle(operation_id: str, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if operation_id == "ping.http" {
             return appframe.ApiResponse.ok_json("pong-rpc")
         }
         fail appframe.ApiError.NotFound
@@ -39,7 +35,7 @@ priv layer PushTestHttpDispatch: appframe.ApiDispatch {
 
 priv layer PushTestBidiDispatch: appframe.ApiStreamDispatch {
     fn handle_stream(
-        _route_id: u32,
+        _operation_id: str,
         _req: appframe.ApiRequest,
         _incoming: Vec<std.json.Value>,
     ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
@@ -49,12 +45,12 @@ priv layer PushTestBidiDispatch: appframe.ApiStreamDispatch {
 
 priv layer PushTestAsyncStream: appframe.ApiPushStreamDispatch needs { std.tasks.Tasks } {
     fn run_stream(
-        route_id: u32,
+        operation_id: str,
         _req: appframe.ApiRequest,
         sink: std.sync.Sink<appframe.StreamEvent>,
         cancel: std.tasks.CancelSource,
     ) fails { appframe.ApiError } {
-        if route_id == PUSH_ROUTE_TICKS {
+        if operation_id == "clock.ticks" {
             let i: i64 = 1i64
             while i <= 3i64 {
                 if cancel.is_cancelled() {
@@ -66,7 +62,7 @@ priv layer PushTestAsyncStream: appframe.ApiPushStreamDispatch needs { std.tasks
             }
             return
         }
-        if route_id == PUSH_ROUTE_INFINITE {
+        if operation_id == "clock.forever" {
             let n: i64 = 0i64
             while !cancel.is_cancelled() {
                 n = n + 1i64

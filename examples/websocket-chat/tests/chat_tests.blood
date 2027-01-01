@@ -14,7 +14,7 @@ priv layer SeqRandom(move counter: std.sync.Atomic<u64>): std.sys.Random {
 }
 
 priv layer NoRpcDispatch: appframe.ApiDispatch {
-    fn handle(_route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+    fn handle(_operation_id: str, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         fail appframe.ApiError.NotFound
     }
 }

@@ -4,11 +4,10 @@ pub struct CrudRouterAttrs {
     pub slot: str = "db",
     pub path: str = "",
     pub get: str = "",
-    pub id: i64 = 0i64,
 }
 
 /// Use path with Model.Crud for all writes and reads, or get with Model.Column for reads only.
-/// The generated router and dispatcher share the same internal route IDs.
+/// The generated router and dispatcher share the same operation names.
 @deriver(
     derive_crud_router,
     attrs: CrudRouterAttrs,
@@ -51,38 +50,37 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
     let req = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiRequest")?)
     let response = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiResponse")?)
     let router = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiRouter")?)
-    let id = std.meta.push_ty(mut b, .Scalar { kind: .U32 })
+    let operation = std.meta.push_ty(mut b, .Str)
     let register = dm_call(mut b, std.meta.declared_use(s, "appframe.ApiRouter.new")?, [])
     let err = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiError")?, "NotFound", [])
     let dispatch = std.meta.push_expr(mut b, .Fail { value: err })
     let handles: Vec<std.meta.StructField> = []
     let values: Vec<std.meta.FieldInit> = []
-    let base: u32 = 100u32
     for field in fields {
         let path = std.meta.attr_str(field.attrs, "path", "")?
         let get = std.meta.attr_str(field.attrs, "get", "")?
-        let custom_id = std.meta.attr_int(field.attrs, "id", 0i64)?
+        let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, field.ty) else {
+            fail dm_refuse(field.name, "expected Model.Crud or Model.Column")
+        }
+        let shape = std.meta.def_info(s, def).shape
         if bindings {
             if !path.is_empty() || !get.is_empty() { fail dm_refuse(field.name, "set the path with .at()") }
             let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ModelRoute")?)
             handles.push(std.meta.StructField { name: field.name.clone(), ty })
         }
-        if !get.is_empty() || (bindings && custom_id != 0i64) {
+        if !get.is_empty() || (bindings && shape is .Enum { .. }) {
             if !bindings && (!path.is_empty() || !get.starts_with("/")) {
                 fail dm_refuse(field.name, "use get alone with an absolute query path")
             }
-            if custom_id < 1i64 || custom_id > 4294967295i64 {
-                fail dm_refuse(field.name, "get requires a positive u32 route id")
-            }
-            let key = std.meta.push_expr(mut b, .Lit { lit: .U32 { value: custom_id.to_u32() } })
+            let key = dm_str(mut b, "${field.name}.query")
             if bindings {
                 let value = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.read_model_route")?, [field.ty], [
-                    dm_read(key), dm_read(dm_str(mut b, field.name)),
+                    dm_read(dm_str(mut b, field.name)),
                 ])
                 values.push(std.meta.FieldInit { name: field.name.clone(), value })
             } else {
                 let add = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.add_query_route")?, [field.ty], [
-                    dm_move(register), dm_read(dm_str(mut b, get)), dm_read(key),
+                    dm_move(register), dm_read(dm_str(mut b, get)),
                     dm_read(std.meta.param(mut b, 0u32)), dm_read(dm_str(mut b, field.name)),
                 ])
                 register = std.meta.push_expr(mut b, .Propagate { value: add })
@@ -96,12 +94,8 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
             dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
             continue
         }
-        if custom_id != 0i64 { fail dm_refuse(field.name, "id is only supported with get") }
         if !bindings && !path.starts_with("/") { fail dm_refuse(field.name, "expected an absolute CRUD path") }
-        let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, field.ty) else {
-            fail dm_refuse(field.name, "expected a Table.Crud type")
-        }
-        let std.meta.DefShape.Struct { fields: types, .. } = std.meta.def_info(s, def).shape else {
+        let std.meta.DefShape.Struct { fields: types, .. } = shape else {
             fail dm_refuse(field.name, "expected a Table.Crud struct")
         }
         if types.len() != 5u64 || types[0].name != "model" || types[1].name != "column" ||
@@ -112,27 +106,26 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
             fail dm_refuse(field.name, "expected a named model")
         }
         let root = dm_str(mut b, std.meta.def_info(s, model).name)
-        let first = std.meta.push_expr(mut b, .Lit { lit: .U32 { value: base } })
+        let prefix = dm_str(mut b, field.name)
         if bindings {
             let value = dm_call(mut b, std.meta.declared_use(s, "appframe.scoped_model_route")?, [
-                dm_read(first), dm_read(root), dm_read(dm_str(mut b, field.name)), dm_read(dm_str(mut b, slot)),
+                dm_read(root), dm_read(prefix), dm_read(dm_str(mut b, slot)),
             ])
             values.push(std.meta.FieldInit { name: field.name.clone(), value })
         } else {
             let add = dm_call(mut b, std.meta.declared_use(s, "appframe.add_scoped_crud_routes")?, [
-                dm_move(register), dm_read(dm_str(mut b, path)), dm_read(first), dm_read(std.meta.param(mut b, 0u32)),
-                dm_read(root), dm_read(dm_str(mut b, field.name)), dm_read(dm_str(mut b, slot)),
+                dm_move(register), dm_read(dm_str(mut b, path)), dm_read(std.meta.param(mut b, 0u32)),
+                dm_read(root), dm_read(prefix), dm_read(dm_str(mut b, slot)),
             ])
             register = std.meta.push_expr(mut b, .Propagate { value: add })
         }
         let route = std.meta.param(mut b, 0u32)
-        let cond = dm_call(mut b, std.meta.declared_use(s, "appframe.crud_matches")?, [dm_read(route), dm_read(first)])
+        let cond = dm_call(mut b, std.meta.declared_use(s, "appframe.crud_matches")?, [dm_read(route), dm_read(prefix)])
         let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_scoped_crud")?,
             [types[1].ty, types[0].ty, types[2].ty, types[3].ty, types[4].ty],
-            [dm_read(route), dm_read(std.meta.param(mut b, 1u32)), dm_read(std.meta.param(mut b, 2u32)), dm_read(first), dm_read(root)])
+            [dm_read(route), dm_read(std.meta.param(mut b, 1u32)), dm_read(std.meta.param(mut b, 2u32)), dm_read(prefix), dm_read(root)])
         let result = std.meta.push_expr(mut b, .Propagate { value: call })
         dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
-        base = base + 100u32
     }
     let needs_types: Vec<std.meta.Ty> = []
     for service_name in ["appframe.DbSession", "appframe.QueryAuthorizer", "appframe.MutationAuthorizer", "std.sys.Clock", "std.sys.Random"] {
@@ -148,7 +141,7 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
     }
     items.push(std.meta.Item.Fn {
         name: "${info.name}.dispatch",
-        params: [route_param("id", id), route_param("req", req), route_param("graph", graph)],
+        params: [route_param("operation_id", operation), route_param("req", req), route_param("graph", graph)],
         return_type: response, needs: needs_types, overflow: .Default, body: dispatch,
     })
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }

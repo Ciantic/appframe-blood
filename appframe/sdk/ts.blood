@@ -776,7 +776,7 @@ priv fn emit_default_operation_op(
 }
 
 priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) -> RouteEmit {
-    let op_id = s.operation_id
+    let op_id = s.metadata.operation_id
     let local_decls: Vec<str> = []
 
     let event_ref = resolve_schema_ref(target, "${op_id}EventSchema", s.stream.event_schema)
@@ -848,7 +848,8 @@ pub fn emit_ts_operations_module_with_ext<E: TsExtension>(
 ) -> str {
     let emitted: Vec<RouteEmit> = []
     for r in spec.routes {
-        if r.metadata.operation_id is .Some(op_id) {
+        let op_id = r.metadata.operation_id
+        if !op_id.is_empty() {
             if opts.exclude_operation_ids.contains(op_id) {
                 continue
             }
@@ -876,12 +877,12 @@ pub fn emit_ts_operations_module_with_ext<E: TsExtension>(
         }
     }
     for s in spec.streams {
-        if opts.exclude_operation_ids.contains(s.operation_id) {
+        if opts.exclude_operation_ids.contains(s.metadata.operation_id) {
             continue
         }
         let emit = emit_stream_operation_op(s, opts.zod.timestamp_target)
         let code = if opts.zod.emit_js_doc {
-            let doc = sdk_meta_jsdoc("WS ${s.operation_id}", s.metadata)
+            let doc = sdk_meta_jsdoc("WS ${s.metadata.operation_id}", s.metadata)
             "${doc}\n${emit.code}"
         } else {
             emit.code

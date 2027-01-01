@@ -24,7 +24,7 @@ pub enum RouteKind {
 /// Route-level metadata inspected or updated by routers, auth, and codegen.
 @derive(Eq, Show)
 pub struct RouteMeta {
-    pub operation_id: Option<str> = .None,
+    pub operation_id: str = "",
     pub batchable: bool = true,
     pub transactional: bool = false,
     pub database_slots: Vec<str> = [],
@@ -60,7 +60,7 @@ pub fn RouteMeta.add_scoped_permission(move m: RouteMeta, perm: str) -> RouteMet
 }
 
 pub fn RouteMeta.with_operation_id(move m: RouteMeta, operation_id: str) -> RouteMeta {
-    m.operation_id = .Some(operation_id.clone())
+    m.operation_id = operation_id.clone()
     m
 }
 
@@ -94,7 +94,6 @@ pub fn RouteMeta.add_database_slot(move m: RouteMeta, slot: str) -> RouteMeta {
 /// Registered route entry stored in an `ApiRouter`.
 @derive(Eq, Show)
 pub struct RouteEntry {
-    pub id: u32,
     pub kind: RouteKind,
     pub path: str,
     pub meta: RouteMeta,
@@ -102,7 +101,6 @@ pub struct RouteEntry {
 
 /// Result of matching a request path and method against an `ApiRouter`.
 pub struct MatchedRoute {
-    pub id: u32,
     pub params: Map<str, str>,
     pub meta: RouteMeta,
 }
@@ -218,21 +216,16 @@ pub fn ApiRouter.new() -> ApiRouter {
 
 priv fn check_unique_route(
     routes: [RouteEntry],
-    id: u32,
     kind: RouteKind,
     norm_path: str,
     meta: RouteMeta,
 ) fails { ApiError } {
+    if meta.operation_id.trim().is_empty() {
+        fail ApiError.bad_request("route requires an operation_id")
+    }
     for entry in routes {
-        if entry.id == id {
-            fail ApiError.conflict("duplicate route id ${id}")
-        }
-        if meta.operation_id is .Some(op_id) {
-            if entry.meta.operation_id is .Some(existing_op) {
-                if existing_op == op_id {
-                    fail ApiError.conflict("duplicate operation_id \"${op_id}\"")
-                }
-            }
+        if entry.meta.operation_id == meta.operation_id {
+            fail ApiError.conflict("duplicate operation_id '${meta.operation_id}'")
         }
         if entry.kind == kind && entry.path == norm_path {
             match kind {
@@ -246,37 +239,35 @@ priv fn check_unique_route(
 /// Register a complete endpoint using the same validation as the low-level builders.
 pub fn ApiRouter.add_route(move r: ApiRouter, move route: RouteEntry) -> ApiRouter fails { ApiError } {
     match route.kind {
-        .Http { method } => ApiRouter.add_http(move r, route.id, method, route.path, move route.meta)?,
-        .Stream => ApiRouter.add_stream(move r, route.id, route.path, move route.meta)?,
+        .Http { method } => ApiRouter.add_http(move r, method, route.path, move route.meta)?,
+        .Stream => ApiRouter.add_stream(move r, route.path, move route.meta)?,
     }
 }
 
 pub fn ApiRouter.add_http(
     move r: ApiRouter,
-    id: u32,
     method: ApiMethod,
     path: str,
     move meta: RouteMeta,
 ) -> ApiRouter fails { ApiError } {
     let norm = normalize_path(path)
     let kind = RouteKind.Http { method }
-    check_unique_route(r.routes.view_of(), id, kind, norm, meta)?
+    check_unique_route(r.routes.view_of(), kind, norm, meta)?
     let routes = move r.routes
-    routes.push(RouteEntry { id, kind, path: norm, meta })
+    routes.push(RouteEntry { kind, path: norm, meta })
     ApiRouter { routes }
 }
 
 pub fn ApiRouter.add_stream(
     move r: ApiRouter,
-    id: u32,
     path: str,
     move meta: RouteMeta,
 ) -> ApiRouter fails { ApiError } {
     let norm = normalize_path(path)
     let stream_meta = meta.without_ws_rpc()
-    check_unique_route(r.routes.view_of(), id, .Stream, norm, stream_meta)?
+    check_unique_route(r.routes.view_of(), .Stream, norm, stream_meta)?
     let routes = move r.routes
-    routes.push(RouteEntry { id, kind: .Stream, path: norm, meta: stream_meta })
+    routes.push(RouteEntry { kind: .Stream, path: norm, meta: stream_meta })
     ApiRouter { routes }
 }
 
@@ -289,8 +280,8 @@ pub fn ApiRouter.nest(
     for entry in move child.routes {
         let joined = join_paths(prefix, entry.path)
         acc = match entry.kind {
-            .Http { method } => ApiRouter.add_http(move acc, entry.id, method, joined, move entry.meta)?,
-            .Stream => ApiRouter.add_stream(move acc, entry.id, joined, move entry.meta)?,
+            .Http { method } => ApiRouter.add_http(move acc, method, joined, move entry.meta)?,
+            .Stream => ApiRouter.add_stream(move acc, joined, move entry.meta)?,
         }
     }
     acc
@@ -300,7 +291,6 @@ pub fn ApiRouter.with_require_auth(move r: ApiRouter) -> ApiRouter {
     let out: Vec<RouteEntry> = []
     for entry in move r.routes {
         out.push(RouteEntry {
-            id: entry.id,
             kind: entry.kind,
             path: move entry.path,
             meta: entry.meta.with_require_auth(),
@@ -328,7 +318,6 @@ pub fn ApiRouter.match_http(r: ApiRouter, method: ApiMethod, path: str) -> Optio
                 if take {
                     best_flags = .Some(flags)
                     best_match = .Some(MatchedRoute {
-                        id: entry.id,
                         params,
                         meta: entry.meta.clone(),
                     })
@@ -353,24 +342,11 @@ pub fn ApiRouter.has_http_path(r: ApiRouter, path: str) -> bool {
     false
 }
 
-pub fn ApiRouter.find_by_id(r: ApiRouter, id: u32) -> Option<view RouteEntry> from { r } {
-    let i: u64 = 0u64
-    while i < r.routes.len() {
-        if r.routes[i].id == id {
-            return .Some(r.routes[i])
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
 pub fn ApiRouter.find_operation(r: ApiRouter, operation_id: str) -> Option<view RouteEntry> from { r } {
     let i: u64 = 0u64
     while i < r.routes.len() {
-        if r.routes[i].meta.operation_id is .Some(op_id) {
-            if op_id == operation_id {
-                return .Some(r.routes[i])
-            }
+        if r.routes[i].meta.operation_id == operation_id {
+            return .Some(r.routes[i])
         }
         i = i + 1u64
     }

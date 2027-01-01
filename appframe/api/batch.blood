@@ -89,7 +89,7 @@ pub fn call_batch(
     if requests.is_empty() {
         fail ApiError.bad_request("empty batch")
     }
-    let resolved: Vec<(u32, ApiRequest)> = Vec.with_capacity(requests.len())
+    let resolved: Vec<(str, ApiRequest)> = Vec.with_capacity(requests.len())
     for req in move requests {
         let .Some(matched) = router.match_http(req.method, req.path) else {
             if router.has_http_path(req.path) {
@@ -108,13 +108,13 @@ pub fn call_batch(
             headers: move req.headers,
             body: move req.body,
         }
-        resolved.push((matched.id, move routed))
+        resolved.push((move matched.meta.operation_id, move routed))
     }
     let out: Vec<ApiResponse> = Vec.with_capacity(resolved.len())
     for item in move resolved {
-        let (route_id, routed_req) = move item
+        let (operation_id, routed_req) = move item
         let res = try {
-            ApiDispatch.handle(route_id, routed_req)?
+            ApiDispatch.handle(operation_id, routed_req)?
         } catch {
             err => ApiResponse.problem(err),
         }
@@ -137,7 +137,7 @@ pub fn call_transaction(
         fail ApiError.bad_request("empty transaction")
     }
     let chosen_slot: Option<str> = .None
-    let resolved: Vec<(u32, ApiRequest)> = Vec.with_capacity(requests.len())
+    let resolved: Vec<(str, ApiRequest)> = Vec.with_capacity(requests.len())
     for req in move requests {
         let .Some(matched) = router.match_http(req.method, req.path) else {
             if router.has_http_path(req.path) {
@@ -166,7 +166,7 @@ pub fn call_transaction(
             headers: move req.headers,
             body: move req.body,
         }
-        resolved.push((matched.id, move routed))
+        resolved.push((move matched.meta.operation_id, move routed))
     }
     let .Some(slot) = chosen_slot else {
         fail ApiError.bad_request("empty transaction")
@@ -175,9 +175,9 @@ pub fn call_transaction(
     ApiTransaction.begin(slot)?
     let out: Vec<ApiResponse> = Vec.with_capacity(resolved.len())
     for item in move resolved {
-        let (route_id, routed_req) = move item
+        let (operation_id, routed_req) = move item
         let res = try {
-            ApiDispatch.handle(route_id, routed_req)?
+            ApiDispatch.handle(operation_id, routed_req)?
         } catch {
             err => {
                 ApiTransaction.rollback()

@@ -22,51 +22,46 @@ priv fn make_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     let r = appframe.ApiRouter.new()
 
     r = r.add_http(
-        1u32,
         .Post,
         "/items/{id}",
         appframe.RouteMeta.default().with_operation_id("create_item"),
     )?
 
     r = r.add_http(
-        2u32,
         .Get,
         "/http-only",
         appframe.RouteMeta.default().with_operation_id("http_only").without_ws_rpc(),
     )?
 
     r = r.add_http(
-        3u32,
         .Get,
         "/validate",
         appframe.RouteMeta.default().with_operation_id("validate_fail"),
     )?
 
     r = r.add_http(
-        4u32,
         .Get,
         "/boom",
         appframe.RouteMeta.default().with_operation_id("boom"),
     )?
 
     r = r.add_http(
-        5u32,
         .Get,
         "/secret",
         appframe.RouteMeta.default().with_operation_id("secret").with_require_auth(),
     )?
 
     let push_meta = appframe.RouteMeta {
-        operation_id: .Some("push_events"),
+        operation_id: "push_events",
         stream: .Some(appframe.StreamSpec {
             kind: .ServerPush,
             event_schema: .Unknown,
         }),
     }
-    r = r.add_stream(10u32, "/streams/push", move push_meta)?
+    r = r.add_stream("/streams/push", move push_meta)?
 
     let bidi_meta = appframe.RouteMeta {
-        operation_id: .Some("chat"),
+        operation_id: "chat",
         require_auth: true,
         stream: .Some(appframe.StreamSpec {
             kind: .Bidirectional,
@@ -74,20 +69,20 @@ priv fn make_test_router() -> appframe.ApiRouter fails { appframe.ApiError } {
             client_message_schema: .Some(.Unknown),
         }),
     }
-    r = r.add_stream(11u32, "/streams/chat", move bidi_meta)?
+    r = r.add_stream("/streams/chat", move bidi_meta)?
 
     r
 }
 
 priv layer MockDispatch: appframe.ApiDispatch {
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == 1u32 {
+    fn handle(operation_id: str, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if operation_id == "create_item" {
             let id = req.param("id") ?? "missing"
             let payload = req.json<EchoPayload>()?
             let q = req.query_param("mode") ?? ""
             return appframe.ApiResponse.ok_json(EchoResult { id, message: payload.message, q })
         }
-        if route_id == 3u32 {
+        if operation_id == "validate_fail" {
             let errs = appframe.ValidationErrors.new()
             errs.push(appframe.ValidationError {
                 field: .Some("email"),
@@ -96,10 +91,10 @@ priv layer MockDispatch: appframe.ApiDispatch {
             })
             fail appframe.ApiError.validation(move errs)
         }
-        if route_id == 4u32 {
+        if operation_id == "boom" {
             fail appframe.ApiError.internal("super-secret-db-password")
         }
-        if route_id == 5u32 {
+        if operation_id == "secret" {
             return appframe.ApiResponse.ok_json(EchoPayload { message: "granted" })
         }
         fail appframe.ApiError.NotFound
@@ -108,18 +103,18 @@ priv layer MockDispatch: appframe.ApiDispatch {
 
 priv layer MockStreamDispatch: appframe.ApiStreamDispatch {
     fn handle_stream(
-        route_id: u32,
+        operation_id: str,
         req: appframe.ApiRequest,
         incoming: Vec<std.json.Value>,
     ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
-        if route_id == 10u32 {
+        if operation_id == "push_events" {
             let topic = req.param("topic") ?? "all"
             return [
                 appframe.StreamEvent.json(EventMsg { seq: 1u64, text: "first:${topic}" }),
                 appframe.StreamEvent.json(EventMsg { seq: 2u64, text: "second:${topic}" }),
             ]
         }
-        if route_id == 11u32 {
+        if operation_id == "chat" {
             if incoming.is_empty() {
                 let room = req.param("room") ?? "lobby"
                 return [appframe.StreamEvent.json(EventMsg { seq: 0u64, text: "joined:${room}" })]

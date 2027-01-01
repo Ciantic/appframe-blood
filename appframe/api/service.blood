@@ -2,7 +2,7 @@ namespace appframe
 
 /// Effectful dispatch handler for matched HTTP routes.
 pub service ApiDispatch {
-    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError }
+    fn handle(operation_id: str, req: ApiRequest) -> ApiResponse fails { ApiError }
 }
 
 /// Effectful authenticator invoked for routes with `meta.require_auth == true`.
@@ -13,7 +13,7 @@ pub service ApiAuthenticator {
 /// Effectful dispatch handler for stream routes.
 pub service ApiStreamDispatch {
     fn handle_stream(
-        route_id: u32,
+        operation_id: str,
         req: ApiRequest,
         incoming: Vec<std.json.Value>,
     ) -> Vec<StreamEvent> fails { ApiError }
@@ -33,7 +33,7 @@ pub shareable service ApiPushStreamDispatch {
     }
 
     fn run_stream(
-        route_id: u32,
+        operation_id: str,
         req: ApiRequest,
         sink: std.sync.Sink<StreamEvent>,
         cancel: std.tasks.CancelSource,
@@ -58,7 +58,7 @@ pub fn dispatch_http(router: ApiRouter, move req: ApiRequest) -> ApiResponse nee
         body: move req.body,
     }
     try {
-        ApiDispatch.handle(matched.id, routed)?
+        ApiDispatch.handle(matched.meta.operation_id, routed)?
     } catch {
         err => ApiResponse.problem(err),
     }
@@ -88,7 +88,7 @@ pub fn dispatch_http_with_auth(
         if matched.meta.require_auth {
             ApiAuthenticator.authenticate(routed, matched.meta)?
         }
-        ApiDispatch.handle(matched.id, routed)?
+        ApiDispatch.handle(matched.meta.operation_id, routed)?
     } catch {
         err => ApiResponse.problem(err),
     }
@@ -96,7 +96,7 @@ pub fn dispatch_http_with_auth(
 
 /// Default for applications that only publish server-push streams.
 pub layer NoBidiStreams: ApiStreamDispatch {
-    fn handle_stream(_id: u32, _req: ApiRequest, _incoming: Vec<std.json.Value>) -> Vec<StreamEvent> fails { ApiError } {
+    fn handle_stream(_operation_id: str, _req: ApiRequest, _incoming: Vec<std.json.Value>) -> Vec<StreamEvent> fails { ApiError } {
         []
     }
 }

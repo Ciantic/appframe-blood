@@ -6,7 +6,7 @@ priv linear struct ActivePushSub {
 }
 
 priv linear struct PushTaskStart {
-    pub route_id: u32,
+    pub operation_id: str,
     pub sub_id: str,
     pub req: appframe.ApiRequest,
     pub cancel: std.tasks.CancelSource,
@@ -17,7 +17,7 @@ priv linear struct PushTaskStart {
 /// as `ServerFrame.Event`, and emits `ServerFrame.StreamEnd` (or `ServerFrame.StreamError`)
 /// when the producer finishes.
 priv fn run_single_push_stream(
-    route_id: u32,
+    operation_id: str,
     sub_id: str,
     req: appframe.ApiRequest,
     out_sink: std.sync.Sink<ServerFrame>,
@@ -33,7 +33,7 @@ priv fn run_single_push_stream(
             let prod_cancel = cancel.share()
             defer std.tasks.CancelSource.close(move prod_cancel)
             try {
-                appframe.ApiPushStreamDispatch.run_stream(route_id, req, ev_sink, prod_cancel)?
+                appframe.ApiPushStreamDispatch.run_stream(operation_id, req, ev_sink, prod_cancel)?
             } catch {
                 err => {
                     err_box.with { mut slot =>
@@ -188,21 +188,20 @@ pub fn run_push_ws_session(
                     }
                     // Only an accepted subscription can replace an existing one.
                     let _ = cancel_push_sub_by_id(mut active_push, id)
-                    let route_id = entry.id
                     let _ = out_sink.send(.Subscribed { id: id.clone() })
                     let cs = std.tasks.CancelSource.new()
                     let task_cs = cs.share()
                     let sub_id = id.clone()
                     active_push.push(ActivePushSub { id, cancel: move cs })
                     match start_ch.send(PushTaskStart {
-                        route_id,
+                        operation_id,
                         sub_id: move sub_id,
                         req: move req,
                         cancel: move task_cs,
                     }) {
                         .Ok(()) => (),
                         .Err(.Closed { item }) | .Err(.Full { item }) => {
-                            let PushTaskStart { route_id: _, sub_id: _, req: _, cancel } = move item
+                            let PushTaskStart { operation_id: _, sub_id: _, req: _, cancel } = move item
                             std.tasks.CancelSource.close(move cancel)
                         },
                     }
@@ -211,7 +210,7 @@ pub fn run_push_ws_session(
                         defer std.sync.Sink.release(move task_sink)
                         match try start_ch.recv() {
                             .Ok(start) => {
-                                let PushTaskStart { route_id: s_rid, sub_id: s_id, req: s_req, cancel: c } = move start
+                                let PushTaskStart { operation_id: s_rid, sub_id: s_id, req: s_req, cancel: c } = move start
                                 defer std.tasks.CancelSource.close(move c)
                                 run_single_push_stream(s_rid, s_id, s_req, task_sink, c)
                             },
@@ -241,7 +240,7 @@ pub fn run_push_ws_session(
         }
     }
     std.sync.Channel.close_drain(move start_ch) { move item =>
-        let PushTaskStart { route_id: _, sub_id: _, req: _, cancel } = move item
+        let PushTaskStart { operation_id: _, sub_id: _, req: _, cancel } = move item
         std.tasks.CancelSource.close(move cancel)
     }
 }

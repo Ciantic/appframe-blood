@@ -189,7 +189,6 @@ priv fn upgrade_with_headers(
 pub layer ApiHttpWsExchange(
     router: appframe.ApiRouter,
     ws_path: str,
-    ws_route_id: u32,
     config: WsConfig,
 ): http.Exchange needs { appframe.ApiDispatch, appframe.ApiStreamDispatch, tls.Tls, std.sys.Net } {
     let next_flight: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -197,11 +196,11 @@ pub layer ApiHttpWsExchange(
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         appframe.http.register_api_routes(router, mut b)?
-        b.add(http.Method.Get, ws_path, ws_route_id, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, ws_path, 0u32, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ws_route_id {
+        if meta.route_id == 0u32 {
             return upgrade_with_headers(req, next_flight, pending_headers)
         }
         let body_bytes: [u8] = match body {
@@ -229,7 +228,6 @@ pub layer ApiHttpWsExchange(
 pub layer ApiHttpWsPushExchange(
     router: appframe.ApiRouter,
     ws_path: str,
-    ws_route_id: u32,
     config: WsConfig,
 ): http.Exchange needs {
     appframe.ApiDispatch,
@@ -244,11 +242,11 @@ pub layer ApiHttpWsPushExchange(
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         appframe.http.register_api_routes(router, mut b)?
-        b.add(http.Method.Get, ws_path, ws_route_id, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, ws_path, 0u32, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ws_route_id {
+        if meta.route_id == 0u32 {
             return upgrade_with_headers(req, next_flight, pending_headers)
         }
         let body_bytes: [u8] = match body {

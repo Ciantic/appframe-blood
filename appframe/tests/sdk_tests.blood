@@ -41,7 +41,7 @@ test "ApiSpec.from_router extracts HTTP routes, stream routes, and registers all
     let elem_tag_schema = SchemaExpr.named("SdkTagElem", .Uuid, .None)
 
     let http_meta = RouteMeta {
-        operation_id: .Some("list_users"),
+        operation_id: "list_users",
         query_schema: .Some(filter_schema),
         body_schema: .Some(create_body),
         output_schema: .Some(user_schema),
@@ -79,7 +79,7 @@ test "ApiSpec.from_router extracts HTTP routes, stream routes, and registers all
     }
 
     let stream_meta = RouteMeta {
-        operation_id: .Some("user_events"),
+        operation_id: "user_events",
         stream: .Some(StreamSpec {
             kind: .Bidirectional,
             event_schema,
@@ -88,10 +88,10 @@ test "ApiSpec.from_router extracts HTTP routes, stream routes, and registers all
     }
 
     let router = ApiRouter.new()
-        .add_http(1u32, .Post, "/users", move http_meta)?
-        .add_stream(2u32, "/events", move stream_meta)?
+        .add_http(.Post, "/users", move http_meta)?
+        .add_stream("/events", move stream_meta)?
         // Stream route without StreamSpec or operation_id is skipped from spec.streams.
-        .add_stream(3u32, "/raw-stream", RouteMeta.default())?
+        .add_stream("/raw-stream", RouteMeta.default().with_operation_id("rawStream"))?
 
     let spec = ApiSpec.from_router(router)?
     assert spec.routes.len() == 1u64
@@ -99,7 +99,7 @@ test "ApiSpec.from_router extracts HTTP routes, stream routes, and registers all
     assert spec.routes[0].path == "/users"
     assert spec.routes[0].ws_rpc
     assert spec.streams.len() == 1u64
-    assert spec.streams[0].operation_id == "user_events"
+    assert spec.streams[0].metadata.operation_id == "user_events"
     assert spec.streams[0].path == "/events"
     assert spec.streams[0].stream.kind == .Bidirectional
 
@@ -139,7 +139,6 @@ test "ApiSpec rejects duplicate operation_id, duplicate error code, schema confl
 
     // Duplicate operation_id across HTTP route and stream route
     assert (try ApiSpec.add_stream_spec(mut spec1, StreamRouteSpec {
-        operation_id: "op_dup",
         path: "/ws",
         stream: StreamSpec { kind: .ServerPush, event_schema: .String },
         metadata: RouteMeta.default().with_operation_id("op_dup"),
@@ -153,10 +152,10 @@ test "ApiSpec rejects duplicate operation_id, duplicate error code, schema confl
 
     // Duplicate error code within a single route via from_router
     let dup_err_router = ApiRouter.new().add_http(
-        1u32,
         .Get,
         "/bad",
         RouteMeta {
+            operation_id: "bad",
             errors: [
                 ErrorSpec {
                     schema: .String,
@@ -176,18 +175,17 @@ test "ApiSpec rejects duplicate operation_id, duplicate error code, schema confl
 
     // Schema conflict via from_router
     let conflict_router = ApiRouter.new()
-        .add_http(1u32, .Get, "/one", RouteMeta { output_schema: .Some(SchemaExpr.named("Clash", .String, .None)) })?
-        .add_http(2u32, .Get, "/two", RouteMeta { output_schema: .Some(SchemaExpr.named("Clash", .Int, .None)) })?
+        .add_http(.Get, "/one", RouteMeta { operation_id: "one", output_schema: .Some(SchemaExpr.named("Clash", .String, .None)) })?
+        .add_http(.Get, "/two", RouteMeta { operation_id: "two", output_schema: .Some(SchemaExpr.named("Clash", .Int, .None)) })?
     assert (try ApiSpec.from_router(conflict_router)) is .Err(.SchemaConflict {
         error: .NameConflict { name: "Clash", .. },
     })
 
     // Unresolved RecursiveRef caught by validate_refs in from_router
     let unresolved_router = ApiRouter.new().add_http(
-        1u32,
         .Get,
         "/tree",
-        RouteMeta { output_schema: .Some(SchemaExpr.named("BadNode", SchemaExpr.recursive_ref("Ghost"), .None)) },
+        RouteMeta { operation_id: "tree", output_schema: .Some(SchemaExpr.named("BadNode", SchemaExpr.recursive_ref("Ghost"), .None)) },
     )?
     assert (try ApiSpec.from_router(unresolved_router)) is .Err(.SchemaConflict {
         error: .UnresolvedRef { name: "Ghost", referenced_by: "BadNode" },
@@ -201,14 +199,13 @@ test "ApiSpec.merge combines routes, streams, and registries" {
         path: "/a",
         ws_rpc: true,
         metadata: RouteMeta {
-            operation_id: .Some("get_a"),
+            operation_id: "get_a",
             output_schema: .Some(SchemaExpr.named("ModelA", .String, .None)),
         },
     })?
 
     let b = ApiSpec.empty()
     ApiSpec.add_stream_spec(mut b, StreamRouteSpec {
-        operation_id: "stream_b",
         path: "/b",
         stream: StreamSpec { kind: .ServerPush, event_schema: SchemaExpr.named("EventB", .Int, .None) },
         metadata: RouteMeta.default().with_operation_id("stream_b"),
@@ -521,7 +518,7 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
     }
 
     let query_meta = RouteMeta {
-        operation_id: .Some("queryOrders"),
+        operation_id: "queryOrders",
         require_auth: true,
         permissions: ["orders:read"],
         query_route: .Some(QueryRouteSpec {
@@ -537,7 +534,7 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
     }
 
     let create_meta = RouteMeta {
-        operation_id: .Some("createOrder"),
+        operation_id: "createOrder",
         ws_rpc: false,
         require_auth: true,
         permissions: ["orders:write"],
@@ -554,12 +551,12 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
     }
 
     let batch_meta = RouteMeta {
-        operation_id: .Some("batch"),
+        operation_id: "batch",
         output_schema: .Some(.Unknown),
     }
 
     let push_meta = RouteMeta {
-        operation_id: .Some("watchOrders"),
+        operation_id: "watchOrders",
         require_auth: true,
         permissions: ["orders:read"],
         stream: .Some(StreamSpec {
@@ -569,7 +566,7 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
     }
 
     let bidi_meta = RouteMeta {
-        operation_id: .Some("orderChat"),
+        operation_id: "orderChat",
         stream: .Some(StreamSpec {
             kind: .Bidirectional,
             event_schema: chat_event_schema,
@@ -578,11 +575,11 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
     }
 
     let router = ApiRouter.new()
-        .add_http(1u32, .Post, "/orders/query", move query_meta)?
-        .add_http(2u32, .Post, "/orders", move create_meta)?
-        .add_http(3u32, .Post, "/batch", move batch_meta)?
-        .add_stream(4u32, "/orders/watch", move push_meta)?
-        .add_stream(5u32, "/orders/chat", move bidi_meta)?
+        .add_http(.Post, "/orders/query", move query_meta)?
+        .add_http(.Post, "/orders", move create_meta)?
+        .add_http(.Post, "/batch", move batch_meta)?
+        .add_stream("/orders/watch", move push_meta)?
+        .add_stream("/orders/chat", move bidi_meta)?
 
     let opts = TsOptions {
         zod: EmitOptions { emit_wire_types: true },
@@ -674,11 +671,10 @@ test "emit_ts_from_router generates full types, schemas, operations, and index m
 
 test "write_ts writes all four SDK modules using MemFs" {
     let router = ApiRouter.new().add_http(
-        1u32,
         .Get,
         "/health",
         RouteMeta {
-            operation_id: .Some("healthCheck"),
+            operation_id: "healthCheck",
             output_schema: .Some(SchemaExpr.named("Health", SchemaExpr.obj([SchemaField.new("ok", .Boolean, false)], .None), .None)),
         },
     )?

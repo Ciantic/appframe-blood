@@ -30,7 +30,6 @@ pub struct RouteSpec {
 /// State-erased snapshot of a pure WebSocket/stream route.
 @derive(Eq, Show)
 pub struct StreamRouteSpec {
-    pub operation_id: str,
     pub path: str,
     pub stream: StreamSpec,
     pub metadata: RouteMeta,
@@ -121,20 +120,18 @@ priv fn check_duplicate_op_id(
     second_path: str,
 ) fails { ApiSpecError } {
     for r in spec.routes {
-        if r.metadata.operation_id is .Some(existing_op) {
-            if existing_op == op_id {
-                fail ApiSpecError.DuplicateOperationId {
-                    operation_id: op_id.clone(),
-                    first_method: r.method.clone(),
-                    first_path: r.path.clone(),
-                    second_method: second_method.clone(),
-                    second_path: second_path.clone(),
-                }
+        if r.metadata.operation_id == op_id {
+            fail ApiSpecError.DuplicateOperationId {
+                operation_id: op_id.clone(),
+                first_method: r.method.clone(),
+                first_path: r.path.clone(),
+                second_method: second_method.clone(),
+                second_path: second_path.clone(),
             }
         }
     }
     for s in spec.streams {
-        if s.operation_id == op_id {
+        if s.metadata.operation_id == op_id {
             fail ApiSpecError.DuplicateOperationId {
                 operation_id: op_id.clone(),
                 first_method: "WS",
@@ -148,8 +145,8 @@ priv fn check_duplicate_op_id(
 
 /// Adds a single `RouteSpec`, checking for duplicate `operation_id`s, error codes, and schema conflicts.
 pub fn ApiSpec.add_route_spec(mut spec: ApiSpec, move route: RouteSpec) fails { ApiSpecError } {
-    if route.metadata.operation_id is .Some(op_id) {
-        check_duplicate_op_id(spec, op_id, route.method, route.path)?
+    if !route.metadata.operation_id.is_empty() {
+        check_duplicate_op_id(spec, route.metadata.operation_id, route.method, route.path)?
     }
     check_duplicate_error_codes(route.metadata, route.method, route.path)?
     register_route_meta_schemas(mut spec.registry, route.metadata)?
@@ -158,7 +155,7 @@ pub fn ApiSpec.add_route_spec(mut spec: ApiSpec, move route: RouteSpec) fails { 
 
 /// Adds a single `StreamRouteSpec`, checking for duplicate `operation_id`s, error codes, and schema conflicts.
 pub fn ApiSpec.add_stream_spec(mut spec: ApiSpec, move stream_route: StreamRouteSpec) fails { ApiSpecError } {
-    check_duplicate_op_id(spec, stream_route.operation_id, "WS", stream_route.path)?
+    check_duplicate_op_id(spec, stream_route.metadata.operation_id, "WS", stream_route.path)?
     check_duplicate_error_codes(stream_route.metadata, "WS", stream_route.path)?
     register_route_meta_schemas(mut spec.registry, stream_route.metadata)?
     register_schema_into_spec(mut spec.registry, stream_route.stream.event_schema)?
@@ -184,18 +181,15 @@ pub fn ApiSpec.add_router(mut spec: ApiSpec, router: ApiRouter) fails { ApiSpecE
                 )?
             },
             .Stream => {
-                if entry.meta.operation_id is .Some(op_id) {
-                    if entry.meta.stream is .Some(stream) {
-                        ApiSpec.add_stream_spec(
-                            mut spec,
-                            StreamRouteSpec {
-                                operation_id: op_id.clone(),
-                                path: entry.path.clone(),
-                                stream: stream.clone(),
-                                metadata: entry.meta.clone(),
-                            },
-                        )?
-                    }
+                if entry.meta.stream is .Some(stream) {
+                    ApiSpec.add_stream_spec(
+                        mut spec,
+                        StreamRouteSpec {
+                            path: entry.path.clone(),
+                            stream: stream.clone(),
+                            metadata: entry.meta.clone(),
+                        },
+                    )?
                 }
             },
         }

@@ -1,10 +1,5 @@
 namespace appframe
 
-priv const GAP_ROUTE_ITEMS_GET: u32 = 101u32
-priv const GAP_ROUTE_ITEMS_POST: u32 = 102u32
-priv const GAP_ROUTE_ITEMS_SLOT_B: u32 = 103u32
-priv const GAP_ROUTE_HEALTH: u32 = 104u32
-
 priv fn gap_test_router() -> ApiRouter fails { ApiError } {
     let get_meta = RouteMeta.default()
         .with_operation_id("items.list")
@@ -23,22 +18,22 @@ priv fn gap_test_router() -> ApiRouter fails { ApiError } {
         .without_ws_rpc()
 
     ApiRouter.new()
-        .add_http(GAP_ROUTE_ITEMS_GET, .Get, "/api/items", move get_meta)?
-        .add_http(GAP_ROUTE_ITEMS_POST, .Post, "/api/items", move post_meta)?
-        .add_http(GAP_ROUTE_ITEMS_SLOT_B, .Post, "/api/audit", move slot_b_meta)?
-        .add_http(GAP_ROUTE_HEALTH, .Get, "/health", move health_meta)?
+        .add_http(.Get, "/api/items", move get_meta)?
+        .add_http(.Post, "/api/items", move post_meta)?
+        .add_http(.Post, "/api/audit", move slot_b_meta)?
+        .add_http(.Get, "/health", move health_meta)?
 }
 
 priv layer GapBaseDispatch(fail_on_body: str): ApiDispatch {
-    fn handle(route_id: u32, req: ApiRequest) -> ApiResponse fails { ApiError } {
-        if route_id == GAP_ROUTE_HEALTH {
+    fn handle(operation_id: str, req: ApiRequest) -> ApiResponse fails { ApiError } {
+        if operation_id == "health" {
             return ApiResponse.ok_json("ok")
         }
-        if route_id == GAP_ROUTE_ITEMS_GET {
+        if operation_id == "items.list" {
             let items: Vec<str> = ["a", "b"]
             return ApiResponse.ok_json(items)
         }
-        if route_id == GAP_ROUTE_ITEMS_POST || route_id == GAP_ROUTE_ITEMS_SLOT_B {
+        if operation_id == "items.create" || operation_id == "audit.create" {
             let body_str = std.text.from_utf8_lossy(req.body.view_of())
             if !fail_on_body.is_empty() && body_str.contains(fail_on_body) {
                 fail ApiError.conflict("forced failure")

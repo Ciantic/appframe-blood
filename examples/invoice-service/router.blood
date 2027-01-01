@@ -19,7 +19,6 @@ priv struct InvoiceRoutes {
     customers: Customer.Crud,
     invoices: Invoice.Crud,
     invoiceRows: InvoiceRow.Crud,
-    @appframe.RouteSet(id: 5)
     customerInvoiceSummaries: CustomerInvoiceSummary.Column,
 }
 
@@ -33,10 +32,10 @@ pub layer InvoiceDispatch: appframe.ApiDispatch needs {
 } {
     let graph: appframe.QueryGraph = invoice_query_graph()
 
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == send_invoice.route_id() {
+    fn handle(operation_id: str, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if operation_id == send_invoice.operation_id() {
             return send_invoice.handle(req)?
         }
-        InvoiceRoutes.dispatch(route_id, req, graph)?
+        InvoiceRoutes.dispatch(operation_id, req, graph)?
     }
 }

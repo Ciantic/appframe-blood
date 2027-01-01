@@ -2,7 +2,7 @@ namespace example_web_server
 
 priv layer NoCrudStreams: appframe.ApiStreamDispatch {
     fn handle_stream(
-        _route_id: u32,
+        _operation_id: str,
         _req: appframe.ApiRequest,
         _incoming: Vec<std.json.Value>,
     ) -> Vec<appframe.StreamEvent> fails { appframe.ApiError } {
