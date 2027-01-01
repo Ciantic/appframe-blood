@@ -55,7 +55,7 @@ Each nonempty batch runs in one transaction, using an immediate transaction on S
 
 ## Scoped CRUD routes
 
-Use `ServiceRouter.add_route` to compose model routes and custom endpoints. A `.Crud` binding registers GET, POST, PATCH, PUT and DELETE at one path. A `.Column` binding registers only GET.
+Use `ServiceRouter.add_route` to compose model routes and custom endpoints. A `.Crud` binding registers GET, POST, PATCH, PUT and DELETE at one path. A `.Column` binding registers only GET. A `{fn}.Route` witness includes a custom `@derive(appframe.Route)` operation in both the route set and its derived `ApiDispatch` layer.
 
 ```blood
 @derive(appframe.RouteSet)
@@ -63,6 +63,7 @@ Use `ServiceRouter.add_route` to compose model routes and custom endpoints. A `.
 pub struct InvoiceRoutes {
     invoices: Invoice.Crud,
     customerInvoiceSummaries: CustomerInvoiceSummary.Column,
+    sendInvoice: send_invoice.Route,
 }
 
 pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
@@ -70,14 +71,14 @@ pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
     appframe.ServiceRouter.new(invoice_query_graph())
         .add_route(routes.invoices.at("/api/invoices"))?
         .add_route(routes.customerInvoiceSummaries.at("/api/customer-invoice-summaries"))?
-        .add_route(send_invoice.route())?
+        .add_route(routes.sendInvoice)?
         .build()
 }
 ```
 
 Each call rejects empty or duplicate operation names and duplicate routes. HTTP and stream routes share one operation namespace. The resulting `ApiRouter` accepts additional endpoints through `.add_route()`, including `health_route`, `batch_route` and `push_stream_route`.
 
-In your authenticated `ApiDispatch` layer, handle custom operations first and then call `InvoiceRoutes.dispatch(operation_id, req, graph)?`. Provide the same query graph, a database session, query and mutation authorizers, clock and random services. Unknown operations fail with `ApiError.NotFound`.
+`@derive(appframe.RouteSet)` (and `@derive(appframe.CrudRouter)`) automatically generates `layer {T}.Dispatch(graph: appframe.QueryGraph): appframe.ApiDispatch` alongside `{T}.dispatch(operation_id, req, graph)`. Provide `InvoiceRoutes.Dispatch(invoice_query_graph())` together with a database session, query and mutation authorizers, clock and random services — no hand-written `ApiDispatch` layer is needed. Unknown operations fail with `ApiError.NotFound`.
 
 - The field name becomes the operation prefix, such as `invoices.query` or `invoices.patch`. Renaming a field changes SDK operation names.
 - A read-only binding such as `customerInvoiceSummaries: CustomerInvoiceSummary.Column` registers `customerInvoiceSummaries.query`. Reordering fields leaves operation names unchanged.
@@ -117,16 +118,10 @@ pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> {
 
 The derive reads the input and output types from the signature and converts the function name to camelCase for the operation ID. HTTP dispatch, batch dispatch, WebSocket RPC and SDK generation all use this same name. Renaming a function changes its public operation ID. Both item types need `std.Json` and `appframe.Schema`. Deriving `appframe.OwnerTenantIds` delegates to the implementation on the `tenant_id` field’s type. Implement the trait manually for payloads with multiple owners.
 
-Register `send_invoice.route()` as shown above. In the dispatcher, use the generated operation name and handler to decode the array, check the permission for every tenant and serialize the result.
-
-```blood
-if operation_id == send_invoice.operation_id() {
-    return send_invoice.handle(req)?
-}
-```
+Add `sendInvoice: send_invoice.Route` to your `@derive(appframe.RouteSet)` or `@derive(appframe.CrudRouter)` struct so it is registered and dispatched automatically through the derived `{T}.Dispatch(graph)` layer. For standalone endpoints outside a `RouteSet`, you can still register `send_invoice.route()` and call `send_invoice.operation_id()` / `send_invoice.handle(req)` directly.
 
 Direct calls to `send_invoice(invoices)` run only the business logic. Callers outside the router are responsible for authorization.
 
-The existing `@derive(appframe.CrudRouter)` form also supports paths directly on fields through `path` for CRUD and `get` for read-only queries. It generates `.router(graph)?` and `.dispatch(...)` for callers that prefer automatic registration.
+The existing `@derive(appframe.CrudRouter)` form also supports paths directly on fields through `path` for CRUD, `get` for read-only queries, and `{fn}.Route` for custom endpoints. It generates `.router(graph)?`, `.dispatch(...)`, and `layer {T}.Dispatch(graph)` for callers that prefer automatic registration.
 
 See the [invoice service router](../examples/invoice-service/router.blood), the [backend router](../examples/backend-example/router.blood) and its [authentication and session wiring](../examples/backend-example/auth.blood).

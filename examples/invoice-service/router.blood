@@ -8,34 +8,17 @@ pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         .add_route(routes.invoices.at("/api/invoices"))?
         .add_route(routes.invoiceRows.at("/api/invoice-rows"))?
         .add_route(routes.customerInvoiceSummaries.at("/api/customer-invoice-summaries"))?
-        .add_route(send_invoice.route())?
+        .add_route(routes.sendInvoice)?
         .build()
 }
 
 @derive(appframe.RouteSet)
 @appframe.RouteSet(slot: "business")
-priv struct InvoiceRoutes {
+pub struct InvoiceRoutes {
     sellers: Seller.Crud,
     customers: Customer.Crud,
     invoices: Invoice.Crud,
     invoiceRows: InvoiceRow.Crud,
     customerInvoiceSummaries: CustomerInvoiceSummary.Column,
-}
-
-/// Authenticated operations shared by single requests and batch items.
-pub layer InvoiceDispatch: appframe.ApiDispatch needs {
-    appframe.DbSession,
-    appframe.QueryAuthorizer,
-    appframe.MutationAuthorizer,
-    std.sys.Clock,
-    std.sys.Random,
-} {
-    let graph: appframe.QueryGraph = invoice_query_graph()
-
-    fn handle(operation_id: str, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if operation_id == send_invoice.operation_id() {
-            return send_invoice.handle(req)?
-        }
-        InvoiceRoutes.dispatch(operation_id, req, graph)?
-    }
+    sendInvoice: send_invoice.Route,
 }

@@ -6,31 +6,36 @@ pub struct CrudRouterAttrs {
     pub get: str = "",
 }
 
-/// Use path with Model.Crud for all writes and reads, or get with Model.Column for reads only.
-/// The generated router and dispatcher share the same operation names.
+/// Use path with Model.Crud for all writes and reads, get with Model.Column for reads only,
+/// or a `{fn}.Route` witness for custom `@derive(appframe.Route)` operations.
+/// The generated router, dispatcher, and `ApiDispatch` layer share the same operation names.
 @deriver(
     derive_crud_router,
     attrs: CrudRouterAttrs,
-    outputs: ["fn {T}.router", "fn {T}.dispatch"],
+    outputs: ["fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch"],
     uses: [
-        ApiRouter, ApiRouter.new, ApiRequest, ApiResponse, ApiError, QueryGraph,
+        ApiRouter, ApiRouter.new, ApiRouter.add_route, ApiDispatch, ApiRequest, ApiResponse, ApiError,
+        RouteEntry, QueryGraph,
         DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random,
         add_query_route, dispatch_query_route,
         add_scoped_crud_routes, crud_matches, dispatch_scoped_crud,
+        route_endpoint_entry, route_endpoint_operation_id, dispatch_route_endpoint,
     ],
 )
 pub trait CrudRouter {}
 
-/// Generate named route bindings for ServiceRouter and matching typed dispatch.
+/// Generate named route bindings for ServiceRouter, matching typed dispatch, and an `ApiDispatch` layer.
 @deriver(
     derive_route_set,
     attrs: CrudRouterAttrs,
-    outputs: ["struct {T}.Routes", "fn {T}.routes", "fn {T}.dispatch"],
+    outputs: ["struct {T}.Routes", "fn {T}.routes", "fn {T}.dispatch", "layer {T}.Dispatch"],
     uses: [
-        ApiRouter, ApiRouter.new, ApiRequest, ApiResponse, ApiError, QueryGraph,
+        ApiRouter, ApiRouter.new, ApiDispatch, ApiRequest, ApiResponse, ApiError,
+        RouteEntry, QueryGraph,
         DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random,
         ModelRoute, scoped_model_route, read_model_route, dispatch_query_route,
         crud_matches, dispatch_scoped_crud,
+        route_endpoint_entry, route_endpoint_operation_id, dispatch_route_endpoint,
     ],
 )
 pub trait RouteSet {}
@@ -54,21 +59,54 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
     let register = dm_call(mut b, std.meta.declared_use(s, "appframe.ApiRouter.new")?, [])
     let err = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiError")?, "NotFound", [])
     let dispatch = std.meta.push_expr(mut b, .Fail { value: err })
+    let layer_dispatch = std.meta.push_expr(mut b, .Fail { value: err })
+    let layer_graph = std.meta.push_expr(mut b, .Local { name: "graph" })
     let handles: Vec<std.meta.StructField> = []
     let values: Vec<std.meta.FieldInit> = []
+    let has_crud = false
+    let has_query = false
+    let has_custom = false
     for field in fields {
         let path = std.meta.attr_str(field.attrs, "path", "")?
         let get = std.meta.attr_str(field.attrs, "get", "")?
         let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, field.ty) else {
-            fail dm_refuse(field.name, "expected Model.Crud or Model.Column")
+            fail dm_refuse(field.name, "expected Model.Crud, Model.Column, or fn.Route")
         }
         let shape = std.meta.def_info(s, def).shape
+        if shape is .Struct { fields: empty_fields, .. } && empty_fields.is_empty() {
+            has_custom = true
+            if !path.is_empty() || !get.is_empty() {
+                fail dm_refuse(field.name, "custom Route endpoints declare their own path")
+            }
+            let entry = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.route_endpoint_entry")?, [field.ty], [])
+            if bindings {
+                let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.RouteEntry")?)
+                handles.push(std.meta.StructField { name: field.name.clone(), ty })
+                values.push(std.meta.FieldInit { name: field.name.clone(), value: entry })
+            } else {
+                let add = dm_call(mut b, std.meta.declared_use(s, "appframe.ApiRouter.add_route")?, [
+                    dm_move(register), dm_move(entry),
+                ])
+                register = std.meta.push_expr(mut b, .Propagate { value: add })
+            }
+            let key = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.route_endpoint_operation_id")?, [field.ty], [])
+            let route = std.meta.param(mut b, 0u32)
+            let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
+            let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_route_endpoint")?, [field.ty], [
+                dm_read(std.meta.param(mut b, 1u32)),
+            ])
+            let result = std.meta.push_expr(mut b, .Propagate { value: call })
+            dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
+            layer_dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: layer_dispatch })
+            continue
+        }
         if bindings {
             if !path.is_empty() || !get.is_empty() { fail dm_refuse(field.name, "set the path with .at()") }
             let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ModelRoute")?)
             handles.push(std.meta.StructField { name: field.name.clone(), ty })
         }
         if !get.is_empty() || (bindings && shape is .Enum { .. }) {
+            has_query = true
             if !bindings && (!path.is_empty() || !get.starts_with("/")) {
                 fail dm_refuse(field.name, "use get alone with an absolute query path")
             }
@@ -92,8 +130,14 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
             ])
             let result = std.meta.push_expr(mut b, .Propagate { value: call })
             dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
+            let layer_call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_query_route")?, [field.ty], [
+                dm_read(std.meta.param(mut b, 1u32)), dm_read(layer_graph),
+            ])
+            let layer_result = std.meta.push_expr(mut b, .Propagate { value: layer_call })
+            layer_dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: layer_result, else_branch: layer_dispatch })
             continue
         }
+        has_crud = true
         if !bindings && !path.starts_with("/") { fail dm_refuse(field.name, "expected an absolute CRUD path") }
         let std.meta.DefShape.Struct { fields: types, .. } = shape else {
             fail dm_refuse(field.name, "expected a Table.Crud struct")
@@ -126,10 +170,23 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
             [dm_read(route), dm_read(std.meta.param(mut b, 1u32)), dm_read(std.meta.param(mut b, 2u32)), dm_read(prefix), dm_read(root)])
         let result = std.meta.push_expr(mut b, .Propagate { value: call })
         dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
+        let layer_call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_scoped_crud")?,
+            [types[1].ty, types[0].ty, types[2].ty, types[3].ty, types[4].ty],
+            [dm_read(route), dm_read(std.meta.param(mut b, 1u32)), dm_read(layer_graph), dm_read(prefix), dm_read(root)])
+        let layer_result = std.meta.push_expr(mut b, .Propagate { value: layer_call })
+        layer_dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: layer_result, else_branch: layer_dispatch })
     }
     let needs_types: Vec<std.meta.Ty> = []
-    for service_name in ["appframe.DbSession", "appframe.QueryAuthorizer", "appframe.MutationAuthorizer", "std.sys.Clock", "std.sys.Random"] {
-        needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, service_name)?))
+    if has_crud || has_query {
+        needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.DbSession")?))
+    }
+    if has_crud || has_query || has_custom {
+        needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryAuthorizer")?))
+    }
+    if has_crud {
+        for service_name in ["appframe.MutationAuthorizer", "std.sys.Clock", "std.sys.Random"] {
+            needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, service_name)?))
+        }
     }
     let items: Vec<std.meta.Item> = if bindings {
         dq_handles(mut b, info.name, "Routes", "routes", 0u64, move handles, move values)
@@ -142,7 +199,14 @@ priv fn crud_router_plan(s: std.meta.Schema, bindings: bool) -> std.meta.DeriveP
     items.push(std.meta.Item.Fn {
         name: "${info.name}.dispatch",
         params: [route_param("operation_id", operation), route_param("req", req), route_param("graph", graph)],
-        return_type: response, needs: needs_types, overflow: .Default, body: dispatch,
+        return_type: response, needs: needs_types.clone(), overflow: .Default, body: dispatch,
+    })
+    items.push(std.meta.Item.Layer {
+        name: "${info.name}.Dispatch",
+        params: [route_param("graph", graph)],
+        needs: needs_types,
+        ops: [std.meta.ImplFn { name: "handle", overflow: .Default, body: layer_dispatch }],
+        target: .Some(std.meta.declared_use(s, "appframe.ApiDispatch")?),
     })
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }

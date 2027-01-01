@@ -3,10 +3,17 @@ namespace appframe
 /// Derive registration and dispatch for a pure JSON operation.
 @deriver(
     derive_route,
-    outputs: ["fn {T}.route", "fn {T}.operation_id", "fn {T}.handle"],
-    uses: [std.Vec, RouteEntry, ApiMethod, ApiRequest, ApiResponse, ApiError, QueryAuthorizer,
+    outputs: [
+        "struct {T}.Route",
+        "impl appframe.RouteEndpoint for {T}.Route",
+        "fn {T}.route",
+        "fn {T}.operation_id",
+        "fn {T}.handle",
+    ],
+    uses: [std.Vec, RouteEntry, RouteEndpoint, ApiMethod, ApiRequest, ApiResponse, ApiError, QueryAuthorizer,
         json_route_meta, json_output_route_meta, operation_route, ApiRequest.json, ApiResponse.ok_json,
-        tenant_route_item, tenant_route_items, authorize_global_permission],
+        tenant_route_item, tenant_route_items, authorize_global_permission,
+        route_owner_item_ids, route_owner_items_ids, route_no_owner_ids],
 )
 pub trait Route {}
 
@@ -79,6 +86,10 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         dm_read(key), dm_read(dm_bool(mut b, protected)),
     ]
     let args: Vec<std.meta.CallArg> = []
+    let pure_args: Vec<std.meta.CallArg> = []
+    let owner_ids_body = dm_call(mut b, std.meta.declared_use(s, "appframe.route_no_owner_ids")?, [
+        dm_read(std.meta.param(mut b, 0u32)),
+    ])
     let meta = if sig.params.is_empty() {
         if spec.tenant { fail dm_refuse("", "tenant permission requires an input with owner tenant IDs") }
         dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_output_route_meta")?, [sig.return_type], move meta_args)
@@ -91,16 +102,32 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         let decoder = "appframe.ApiRequest.json"
         let decode_ty = input
         let decode_args: Vec<std.meta.CallArg> = [dm_read(std.meta.param(mut b, 0u32))]
+        let is_slice = false
+        let slice_elem = input
         if std.meta.ty_node(s, input) is .Slice { elem } {
+            is_slice = true
+            slice_elem = elem
             input = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [elem] })
             if spec.tenant { decoder = "appframe.tenant_route_items"; decode_ty = elem }
             else { decode_ty = input }
         } else if spec.tenant {
             decoder = "appframe.tenant_route_item"
         }
-        if spec.tenant { decode_args.push(dm_read(permission)) }
+        if spec.tenant {
+            decode_args.push(dm_read(permission))
+            let owner_fn = if is_slice { "appframe.route_owner_items_ids" } else { "appframe.route_owner_item_ids" }
+            let owner_ty = if is_slice { slice_elem } else { input }
+            let owner_call = dm_call_typed(mut b, std.meta.declared_use(s, owner_fn)?, [owner_ty], [
+                dm_read(std.meta.param(mut b, 0u32)),
+            ])
+            owner_ids_body = std.meta.push_expr(mut b, .Propagate { value: owner_call })
+        }
         let decoded = dm_call_typed(mut b, std.meta.declared_use(s, decoder)?, [decode_ty], move decode_args)
         args.push(dm_read(std.meta.push_expr(mut b, .Propagate { value: decoded })))
+        let pure_decoded = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiRequest.json")?, [input], [
+            dm_read(std.meta.param(mut b, 0u32)),
+        ])
+        pure_args.push(dm_read(std.meta.push_expr(mut b, .Propagate { value: pure_decoded })))
         dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_route_meta")?, [input, sig.return_type], move meta_args)
     }
     let method = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiMethod")?, spec.method, [])
@@ -110,6 +137,8 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
     ])
     let result = dm_call(mut b, s.target, move args)
     let body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [sig.return_type], [dm_read(result)])
+    let pure_result = dm_call(mut b, s.target, move pure_args)
+    let pure_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [sig.return_type], [dm_read(pure_result)])
     let services: Vec<std.meta.Ty> = []
     if protected {
         services.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryAuthorizer")?))
@@ -120,7 +149,21 @@ priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { 
         }
     }
     let req = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiRequest")?)
+    let witness_ty = std.meta.push_ty(mut b, .Emitted { item: 0u64 })
     let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "${info.name}.Route", fields: [] },
+        std.meta.Item.Impl {
+            trait_def: std.meta.declared_use(s, "appframe.RouteEndpoint")?,
+            self_type: witness_ty,
+            fns: [
+                std.meta.ImplFn { name: "route", overflow: .Default, body: route },
+                std.meta.ImplFn { name: "operation_id", overflow: .Default, body: key },
+                std.meta.ImplFn { name: "permission", overflow: .Default, body: permission },
+                std.meta.ImplFn { name: "is_tenant_permission", overflow: .Default, body: dm_bool(mut b, spec.tenant) },
+                std.meta.ImplFn { name: "owner_ids", overflow: .Default, body: owner_ids_body },
+                std.meta.ImplFn { name: "execute", overflow: .Default, body: pure_body },
+            ],
+        },
         std.meta.Item.Fn {
             name: "${info.name}.route", params: [], needs: [], overflow: .Default, body: route,
             return_type: std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.RouteEntry")?),

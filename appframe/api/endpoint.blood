@@ -136,3 +136,50 @@ pub fn tenant_route_items<T: std.Json + OwnerTenantIds>(req: ApiRequest, permiss
     authorize_tenant_items<T>(items.view_of(), permission)?
     items
 }
+
+/// Pure witness trait implemented by `@derive(appframe.Route)` on `{fn}.Route` so
+/// `RouteSet` and `CrudRouter` can register and dispatch custom operations automatically.
+pub trait RouteEndpoint {
+    fn route() -> RouteEntry
+    fn operation_id() -> str
+    fn permission() -> str
+    fn is_tenant_permission() -> bool
+    fn owner_ids(req: ApiRequest) -> Vec<str> fails { ApiError }
+    fn execute(req: ApiRequest) -> ApiResponse fails { ApiError }
+}
+
+pub fn route_endpoint_entry<E: RouteEndpoint>() -> RouteEntry {
+    RouteEndpoint.route<E>()
+}
+
+pub fn route_endpoint_operation_id<E: RouteEndpoint>() -> str {
+    RouteEndpoint.operation_id<E>()
+}
+
+pub fn route_owner_item_ids<T: std.Json + OwnerTenantIds>(req: ApiRequest) -> Vec<str> fails { ApiError } {
+    let item = req.json<T>()?
+    OwnerTenantIds.owner_tenant_ids<T>(item)
+}
+
+pub fn route_owner_items_ids<T: std.Json + OwnerTenantIds>(req: ApiRequest) -> Vec<str> fails { ApiError } {
+    let items = req.json<Vec<T>>()?
+    collect_owner_tenant_ids<T>(items.view_of())
+}
+
+pub fn route_no_owner_ids(_req: ApiRequest) -> Vec<str> {
+    []
+}
+
+pub fn dispatch_route_endpoint<E: RouteEndpoint>(req: ApiRequest) -> ApiResponse
+    needs { QueryAuthorizer } fails { ApiError } {
+    let perm = RouteEndpoint.permission<E>()
+    if !perm.is_empty() {
+        if RouteEndpoint.is_tenant_permission<E>() {
+            let owners = RouteEndpoint.owner_ids<E>(req)?
+            authorize_owner_ids(owners, perm)?
+        } else {
+            authorize_global_permission(perm)?
+        }
+    }
+    RouteEndpoint.execute<E>(req)?
+}

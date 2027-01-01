@@ -638,3 +638,42 @@ test "Route checks global and tenant permissions independently of the HTTP metho
         assert read_title.handle(title)?.body_text()? == "\"Test\""
     }
 }
+
+@derive(CrudRouter)
+priv struct CustomOpCrudRouter {
+    countValues: count_values.Route,
+    readTitle: read_title.Route,
+    countOwners: count_owners.Route,
+}
+
+test "CrudRouter derives Dispatch layer and registers custom Route witnesses" {
+    let graph = QueryGraph.new()
+    let router = CustomOpCrudRouter.router(graph)?
+    assert router.match_http(.Post, "/count") is .Some(_)
+    assert router.match_http(.Put, "/title") is .Some(_)
+    assert router.match_http(.Patch, "/owners") is .Some(_)
+
+    let values: Vec<i64> = [10i64, 20i64, 30i64]
+    let count_req = ApiRequest.new(.Post, "/count").with_json_body(values)
+    let title_req = ApiRequest.new(.Put, "/title").with_json_body(CrudTestItemInput { title: "Derived" })
+    let own_ok = ApiRequest.new(.Patch, "/owners").with_json_body(CrudTestOwnedResource { tenant_ids: ["t-1"] })
+    let own_bad = ApiRequest.new(.Patch, "/owners").with_json_body(CrudTestOwnedResource { tenant_ids: ["t-1", "t-2"] })
+
+    provide {
+        SingleTenantQueryAuth("t-1"),
+        CustomOpCrudRouter.Dispatch(graph),
+    } {
+        assert dispatch_http(router, move count_req).body_text()? == "3"
+        assert dispatch_http(router, title_req.clone()).status == 403u16
+        assert dispatch_http(router, move own_ok).body_text()? == "1"
+        assert dispatch_http(router, move own_bad).status == 403u16
+        assert dispatch_http(router, ApiRequest.new(.Get, "/missing")).status == 404u16
+    }
+
+    provide {
+        AllowAllQueryAuth,
+        CustomOpCrudRouter.Dispatch(graph),
+    } {
+        assert dispatch_http(router, move title_req).body_text()? == "\"Derived\""
+    }
+}
