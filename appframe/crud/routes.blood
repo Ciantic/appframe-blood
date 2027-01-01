@@ -195,18 +195,70 @@ pub fn dispatch_scoped_crud<C: Queryable, M, I: std.Json + MutationInput, P: std
     fail ApiError.NotFound
 }
 
-/// Register only the authenticated GET operation for a queryable model.
+/// Register only the authenticated query operation for a queryable model.
 pub fn add_query_route<C: Queryable>(
-    move router: ApiRouter, path: str, graph: QueryGraph, prefix: str,
+    move router: ApiRouter, path: str, graph: QueryGraph, prefix: str, method: ApiMethod = .Get,
 ) -> ApiRouter fails { ApiError } {
     let meta = crud_query_meta(graph, Queryable.model_name<C>(), "${prefix}.query", true)?
-    ApiRouter.add_http(move router, .Get, path, move meta)?
+    ApiRouter.add_http(move router, method, path, move meta)?
 }
 
 pub fn dispatch_query_route<C: Queryable>(
     req: ApiRequest, graph: QueryGraph,
 ) -> ApiResponse needs { DbSession, QueryAuthorizer } fails { ApiError } {
     crud_query<C>(req, graph)?
+}
+
+pub fn add_scoped_insert_route(
+    move router: ApiRouter, path: str, root_model: str, op_prefix: str, slot: str, method: ApiMethod = .Post,
+) -> ApiRouter fails { ApiError } {
+    let meta = crud_mutation_meta<std.json.Value>(root_model, .Insert, "${op_prefix}.insert", true, slot, true)
+    ApiRouter.add_http(move router, method, path, move meta)?
+}
+
+pub fn add_scoped_patch_route(
+    move router: ApiRouter, path: str, root_model: str, op_prefix: str, slot: str, method: ApiMethod = .Patch,
+) -> ApiRouter fails { ApiError } {
+    let meta = crud_mutation_meta<std.json.Value>(root_model, .Patch, "${op_prefix}.patch", true, slot, true)
+    ApiRouter.add_http(move router, method, path, move meta)?
+}
+
+pub fn add_scoped_merge_route(
+    move router: ApiRouter, path: str, root_model: str, op_prefix: str, slot: str, method: ApiMethod = .Put,
+) -> ApiRouter fails { ApiError } {
+    let meta = crud_mutation_meta<std.json.Value>(root_model, .Merge, "${op_prefix}.merge", true, slot, true)
+    ApiRouter.add_http(move router, method, path, move meta)?
+}
+
+pub fn add_scoped_delete_route(
+    move router: ApiRouter, path: str, root_model: str, op_prefix: str, slot: str, method: ApiMethod = .Delete,
+) -> ApiRouter fails { ApiError } {
+    let meta = crud_mutation_meta<std.json.Value>(root_model, .Delete, "${op_prefix}.delete", true, slot, true)
+    ApiRouter.add_http(move router, method, path, move meta)?
+}
+
+pub fn dispatch_scoped_insert<C: Queryable, M, I: std.Json + MutationInput>(
+    req: ApiRequest, model: str,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    crud_insert<C, M, I>(req, model)?
+}
+
+pub fn dispatch_scoped_patch<C: Queryable, M, P: std.Json + MutationInput>(
+    req: ApiRequest, model: str,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    crud_patch<C, M, P>(req, model)?
+}
+
+pub fn dispatch_scoped_merge<C: Queryable, M, I: std.Json + MutationInput>(
+    req: ApiRequest, model: str,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    crud_merge<C, M, I>(req, model)?
+}
+
+pub fn dispatch_scoped_delete<C: Queryable, M, D: std.Json + MutationInput>(
+    req: ApiRequest, model: str,
+) -> ApiResponse needs { DbSession, MutationAuthorizer, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    crud_delete<C, M, D>(req, model)?
 }
 
 /// An authenticated POST of a JSON array with per-tenant authorization.

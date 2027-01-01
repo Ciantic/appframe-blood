@@ -3,16 +3,12 @@ namespace appframe
 /// Attributes accepted by `@appframe.Api(...)` on a `service` and its operations.
 pub struct ApiAttrs {
     pub slot: str = "db",
-    pub crud: str = "",
-    pub query: str = "",
     pub include: bool = false,
     pub get: str = "",
     pub post: str = "",
     pub put: str = "",
     pub patch: str = "",
     pub delete: str = "",
-    pub permission: str = "",
-    pub tenant_permission: str = "",
     pub batchable: bool = true,
     pub ws_rpc: bool = true,
 }
@@ -20,12 +16,11 @@ pub struct ApiAttrs {
 /// Derive a `QueryGraph` (`{T}.graph()`), `ApiRouter` (`{T}.router()`), and `ApiDispatch` layer
 /// (`{T}.Dispatch`) directly from a Blood `service`.
 ///
-/// Operations on the service can be:
-/// - `@appframe.Api(crud: "/api/items") fn items(_: Item.Crud) {}` (full scoped CRUD)
-/// - `@appframe.Api(query: "/api/view") fn view(_: View.Column) {}` (read-only query)
-/// - `@appframe.Api(include: true) fn child(_: Child.Column) {}` (non-routed join target)
-/// - `@appframe.Api(post: "/api/action", tenant_permission: "...") fn action(input: ...) -> ...`
-///   (dispatched directly to the `service` op, so its `layer` can use any `needs`)
+/// Every route op declares an HTTP verb + path (`get`, `post`, `patch`, `put`, `delete`):
+/// - Built-in model route witnesses (`Model.QueryRoute`, `Model.InsertRoute`,
+///   `Model.PatchRoute`, `Model.MergeRoute`, `Model.DeleteRoute`) wire scoped CRUD/query handlers.
+/// - `@appframe.Api(include: true) fn child(_: Child.Column) {}` adds a non-routed join target.
+/// - Any other signature is a custom HTTP op dispatched directly to the `service`.
 @deriver(
     derive_api,
     attrs: ApiAttrs,
@@ -37,17 +32,23 @@ pub struct ApiAttrs {
         QueryGraph, QueryGraph.new, QueryGraph.add_unique,
         DbSession, QueryAuthorizer, MutationAuthorizer, std.sys.Clock, std.sys.Random,
         add_query_route, dispatch_query_route,
-        add_scoped_crud_routes, crud_matches, dispatch_scoped_crud,
+        add_scoped_insert_route, add_scoped_patch_route, add_scoped_merge_route, add_scoped_delete_route,
+        dispatch_scoped_insert, dispatch_scoped_patch, dispatch_scoped_merge, dispatch_scoped_delete,
         json_route_meta, json_output_route_meta, operation_route,
         ApiRequest.json, ApiResponse.ok_json,
-        tenant_route_item, tenant_route_items, authorize_global_permission,
     ],
 )
 pub trait Api {}
 
-priv fn api_collect_args(attrs: [std.meta.Attr]) -> Vec<std.meta.AttrArg> {
+priv enum ApiModelWitness {
+    Query { column: std.meta.Ty },
+    Mutation { action: str, model: std.meta.Ty, column: std.meta.Ty, input: std.meta.Ty },
+}
+
+priv fn api_collect_args(attrs: [std.meta.Attr], owner: std.meta.Def) -> Vec<std.meta.AttrArg> {
     let out: Vec<std.meta.AttrArg> = []
     for attr in attrs {
+        if attr.by.id != owner.id { continue }
         for arg in attr.args {
             out.push(arg.clone())
         }
@@ -61,6 +62,38 @@ priv fn api_attr_bool(args: Vec<std.meta.AttrArg>, key: str, default: bool) -> b
         .Some(_) => fail dm_refuse(key, "expected a bool"),
         .None => default,
     }
+}
+
+priv fn api_model_witness(s: std.meta.Schema, ty: std.meta.Ty) -> Option<ApiModelWitness> {
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, ty) else { return .None }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return .None }
+    if fields.len() == 1u64 && fields[0].name == "query_column" {
+        return .Some(.Query { column: fields[0].ty })
+    }
+    if fields.len() == 3u64 && fields[0].name == "model" && fields[1].name == "column" {
+        let action = fields[2].name
+        if action == "insert" || action == "patch" || action == "merge" || action == "delete" {
+            return .Some(.Mutation {
+                action: action.clone(),
+                model: fields[0].ty,
+                column: fields[1].ty,
+                input: fields[2].ty,
+            })
+        }
+    }
+    .None
+}
+
+priv fn api_crud_prefix(op_name: str, action: str) -> str {
+    let suffix = "_${action}"
+    if op_name.len() > suffix.len() && op_name.ends_with(suffix) {
+        return op_name[0..(op_name.len() - suffix.len())].clone()
+    }
+    let prefix = "${action}_"
+    if op_name.len() > prefix.len() && op_name.starts_with(prefix) {
+        return op_name[prefix.len()..op_name.len()].clone()
+    }
+    op_name.clone()
 }
 
 priv fn api_http_binding(
@@ -80,7 +113,7 @@ priv fn api_http_binding(
         let p = std.meta.attr_str(args.clone(), key, "")?
         if !p.is_empty() {
             if !method.is_empty() {
-                fail dm_refuse(op_name, "specify at most one HTTP method attribute")
+                fail dm_refuse(op_name, "specify at most one HTTP verb attribute")
             }
             method = variant.clone()
             path = p
@@ -123,7 +156,7 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
     let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
         fail dm_refuse("", "appframe.Api requires a service")
     }
-    let svc_args = api_collect_args(attrs.view_of())
+    let svc_args = api_collect_args(attrs.view_of(), s.trait_def)
     let slot = std.meta.attr_str(svc_args, "slot", "db")?
 
     let graph_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryGraph")?)
@@ -137,28 +170,20 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
     let local_graph = std.meta.push_expr(mut b, .Local { name: "graph" })
 
     let graph_cols: Vec<std.meta.Ty> = []
-    let has_crud = false
+    let has_mutation = false
     let has_query = false
     let has_custom = false
-    let has_custom_auth = false
 
     for op in ops {
         let op_name = op.sig.name
-        let op_args = api_collect_args(op.attrs.view_of())
-        let crud_path = std.meta.attr_str(op_args.clone(), "crud", "")?
-        let query_path = std.meta.attr_str(op_args.clone(), "query", "")?
+        let op_args = api_collect_args(op.attrs.view_of(), s.trait_def)
         let include_only = api_attr_bool(op_args.clone(), "include", false)?
         let (http_method, http_path) = api_http_binding(op_name, op_args.clone())?
 
-        let kind_count = (if !crud_path.is_empty() { 1u64 } else { 0u64 })
-            + (if !query_path.is_empty() { 1u64 } else { 0u64 })
-            + (if include_only { 1u64 } else { 0u64 })
-            + (if !http_method.is_empty() { 1u64 } else { 0u64 })
-        if kind_count != 1u64 {
-            fail dm_refuse(op_name, "each Api service op needs exactly one of crud, query, include, get, post, put, patch, or delete")
-        }
-
         if include_only {
+            if !http_method.is_empty() {
+                fail dm_refuse(op_name, "include op cannot also declare an HTTP verb")
+            }
             if op.sig.params.len() != 1u64 {
                 fail dm_refuse(op_name, "include op expects a single Model.Column parameter")
             }
@@ -166,103 +191,89 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
             continue
         }
 
-        if !crud_path.is_empty() {
-            has_crud = true
-            if !crud_path.starts_with("/") {
-                fail dm_refuse(op_name, "expected an absolute CRUD path")
-            }
-            if op.sig.params.len() != 1u64 {
-                fail dm_refuse(op_name, "crud op expects a single Model.Crud parameter")
-            }
-            let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, op.sig.params[0].ty) else {
-                fail dm_refuse(op_name, "expected a Model.Crud struct parameter")
-            }
-            let std.meta.DefShape.Struct { fields: types, .. } = std.meta.def_info(s, def).shape else {
-                fail dm_refuse(op_name, "expected a Table.Crud struct")
-            }
-            if types.len() != 5u64 || types[0].name != "model" || types[1].name != "column" ||
-                types[2].name != "insert" || types[3].name != "patch" || types[4].name != "delete" {
-                fail dm_refuse(op_name, "expected the generated Table.Crud fields")
-            }
-            let std.meta.TyNode.Named { def: model, .. } = std.meta.ty_node(s, types[0].ty) else {
-                fail dm_refuse(op_name, "expected a named model")
-            }
-            graph_cols.push(types[1].ty)
-            let root = dm_str(mut b, std.meta.def_info(s, model).name)
-            let prefix = dm_str(mut b, op_name)
-            let add = dm_call(mut b, std.meta.declared_use(s, "appframe.add_scoped_crud_routes")?, [
-                dm_move(register), dm_read(dm_str(mut b, crud_path)), dm_read(local_graph),
-                dm_read(root), dm_read(prefix), dm_read(dm_str(mut b, slot)),
-            ])
-            register = std.meta.push_expr(mut b, .Propagate { value: add })
-
-            let route = std.meta.param(mut b, 0u32)
-            let cond = dm_call(mut b, std.meta.declared_use(s, "appframe.crud_matches")?, [dm_read(route), dm_read(prefix)])
-            let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_scoped_crud")?,
-                [types[1].ty, types[0].ty, types[2].ty, types[3].ty, types[4].ty],
-                [dm_read(route), dm_read(std.meta.param(mut b, 1u32)), dm_read(local_graph), dm_read(prefix), dm_read(root)])
-            let result = std.meta.push_expr(mut b, .Propagate { value: call })
-            dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
-            continue
+        if http_method.is_empty() || !http_path.starts_with("/") {
+            fail dm_refuse(op_name, "each Api op needs one HTTP verb with an absolute path (get, post, patch, put, or delete)")
         }
+        let method_expr = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiMethod")?, http_method, [])
 
-        if !query_path.is_empty() {
-            has_query = true
-            if !query_path.starts_with("/") {
-                fail dm_refuse(op_name, "expected an absolute query path")
-            }
-            if op.sig.params.len() != 1u64 {
-                fail dm_refuse(op_name, "query op expects a single Model.Column parameter")
-            }
-            let col_ty = op.sig.params[0].ty
-            graph_cols.push(col_ty)
-            let add = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.add_query_route")?, [col_ty], [
-                dm_move(register), dm_read(dm_str(mut b, query_path)),
-                dm_read(local_graph), dm_read(dm_str(mut b, op_name)),
-            ])
-            register = std.meta.push_expr(mut b, .Propagate { value: add })
+        // Built-in model route witness: Model.QueryRoute / InsertRoute / PatchRoute / MergeRoute / DeleteRoute.
+        if op.sig.params.len() == 1u64 {
+            match api_model_witness(s, op.sig.params[0].ty) {
+                .Some(.Query { column }) => {
+                    has_query = true
+                    graph_cols.push(column)
+                    let prefix_str = api_crud_prefix(op_name, "query")
+                    let add = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.add_query_route")?, [column], [
+                        dm_move(register), dm_read(dm_str(mut b, http_path)),
+                        dm_read(local_graph), dm_read(dm_str(mut b, prefix_str)), dm_read(method_expr),
+                    ])
+                    register = std.meta.push_expr(mut b, .Propagate { value: add })
 
-            let key = dm_str(mut b, "${op_name}.query")
-            let route = std.meta.param(mut b, 0u32)
-            let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
-            let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_query_route")?, [col_ty], [
-                dm_read(std.meta.param(mut b, 1u32)), dm_read(local_graph),
-            ])
-            let result = std.meta.push_expr(mut b, .Propagate { value: call })
-            dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
-            continue
+                    let key = dm_str(mut b, "${prefix_str}.query")
+                    let route = std.meta.param(mut b, 0u32)
+                    let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
+                    let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_query_route")?, [column], [
+                        dm_read(std.meta.param(mut b, 1u32)), dm_read(local_graph),
+                    ])
+                    let result = std.meta.push_expr(mut b, .Propagate { value: call })
+                    dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
+                    continue
+                },
+                .Some(.Mutation { action, model, column, input }) => {
+                    has_mutation = true
+                    let std.meta.TyNode.Named { def: model_def, .. } = std.meta.ty_node(s, model) else {
+                        fail dm_refuse(op_name, "expected a named model")
+                    }
+                    graph_cols.push(column)
+                    let root = dm_str(mut b, std.meta.def_info(s, model_def).name)
+                    let prefix_str = api_crud_prefix(op_name, action)
+                    let prefix = dm_str(mut b, prefix_str)
+                    let add_fn_name = match action {
+                        "insert" => "appframe.add_scoped_insert_route",
+                        "patch" => "appframe.add_scoped_patch_route",
+                        "merge" => "appframe.add_scoped_merge_route",
+                        _ => "appframe.add_scoped_delete_route",
+                    }
+                    let add = dm_call(mut b, std.meta.declared_use(s, add_fn_name)?, [
+                        dm_move(register), dm_read(dm_str(mut b, http_path)),
+                        dm_read(root), dm_read(prefix), dm_read(dm_str(mut b, slot)), dm_read(method_expr),
+                    ])
+                    register = std.meta.push_expr(mut b, .Propagate { value: add })
+
+                    let dispatch_fn_name = match action {
+                        "insert" => "appframe.dispatch_scoped_insert",
+                        "patch" => "appframe.dispatch_scoped_patch",
+                        "merge" => "appframe.dispatch_scoped_merge",
+                        _ => "appframe.dispatch_scoped_delete",
+                    }
+                    let key = dm_str(mut b, "${prefix_str}.${action}")
+                    let route = std.meta.param(mut b, 0u32)
+                    let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
+                    let call = dm_call_typed(mut b, std.meta.declared_use(s, dispatch_fn_name)?,
+                        [column, model, input],
+                        [dm_read(std.meta.param(mut b, 1u32)), dm_read(root)])
+                    let result = std.meta.push_expr(mut b, .Propagate { value: call })
+                    dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: result, else_branch: dispatch })
+                    continue
+                },
+                .None => {},
+            }
         }
 
         // Custom HTTP operation dispatched directly to this service (`s.target.<op_name>(...)`).
         has_custom = true
-        if !http_path.starts_with("/") {
-            fail dm_refuse(op_name, "expected an absolute HTTP path")
-        }
         if op.sig.params.len() > 1u64 {
             fail dm_refuse(op_name, "expected zero or one JSON body parameter")
         }
-        let global_perm = std.meta.attr_str(op_args.clone(), "permission", "")?
-        let tenant_perm = std.meta.attr_str(op_args.clone(), "tenant_permission", "")?
-        if !global_perm.is_empty() && !tenant_perm.is_empty() {
-            fail dm_refuse(op_name, "choose at most one of permission or tenant_permission")
-        }
-        let is_tenant = !tenant_perm.is_empty()
-        let perm_str = if is_tenant { tenant_perm } else { global_perm }
-        let protected = !perm_str.is_empty()
-        if protected { has_custom_auth = true }
         let batchable = api_attr_bool(op_args.clone(), "batchable", true)?
         let ws_rpc = api_attr_bool(op_args.clone(), "ws_rpc", true)?
 
         let key = dm_str(mut b, sc_rename_all(op_name, "camelCase"))
-        let permission = dm_str(mut b, perm_str)
         let meta_args: Vec<std.meta.CallArg> = [
-            dm_read(key), dm_read(dm_bool(mut b, protected)),
+            dm_read(key), dm_read(dm_bool(mut b, false)),
         ]
         let call_args: Vec<std.meta.CallArg> = []
         let meta = if op.sig.params.is_empty() {
-            if is_tenant {
-                fail dm_refuse(op_name, "tenant_permission requires a JSON body with owner tenant IDs")
-            }
             dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_output_route_meta")?, [op.sig.return_type], move meta_args)
         } else {
             let param = op.sig.params[0]
@@ -270,25 +281,19 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
                 fail dm_refuse(param.name, "expected a read-only JSON body on a non-GET route")
             }
             let input = param.ty
-            let decoder = "appframe.ApiRequest.json"
-            let decode_ty = input
-            let decode_args: Vec<std.meta.CallArg> = [dm_read(std.meta.param(mut b, 1u32))]
             if std.meta.ty_node(s, input) is .Slice { elem } {
                 input = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [elem] })
-                if is_tenant { decoder = "appframe.tenant_route_items"; decode_ty = elem }
-                else { decode_ty = input }
-            } else if is_tenant {
-                decoder = "appframe.tenant_route_item"
             }
-            if is_tenant { decode_args.push(dm_read(permission)) }
-            let decoded = dm_call_typed(mut b, std.meta.declared_use(s, decoder)?, [decode_ty], move decode_args)
+            let decoded = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiRequest.json")?, [input], [
+                dm_read(std.meta.param(mut b, 1u32)),
+            ])
             call_args.push(dm_read(std.meta.push_expr(mut b, .Propagate { value: decoded })))
             dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_route_meta")?, [input, op.sig.return_type], move meta_args)
         }
-        let method_expr = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiMethod")?, http_method, [])
+        let empty_perm = dm_str(mut b, "")
         let entry = dm_call(mut b, std.meta.declared_use(s, "appframe.operation_route")?, [
-            dm_read(method_expr), dm_read(dm_str(mut b, http_path)), dm_move(meta), dm_read(permission),
-            dm_read(dm_bool(mut b, is_tenant)), dm_read(dm_bool(mut b, batchable)), dm_read(dm_bool(mut b, ws_rpc)),
+            dm_read(method_expr), dm_read(dm_str(mut b, http_path)), dm_move(meta), dm_read(empty_perm),
+            dm_read(dm_bool(mut b, false)), dm_read(dm_bool(mut b, batchable)), dm_read(dm_bool(mut b, ws_rpc)),
         ])
         let add = dm_call(mut b, std.meta.declared_use(s, "appframe.ApiRouter.add_route")?, [
             dm_move(register), dm_move(entry),
@@ -302,24 +307,19 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
             std.meta.push_expr(mut b, .Propagate { value: svc_result })
         }
         let op_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
-        if protected && !is_tenant {
-            let check = dm_call(mut b, std.meta.declared_use(s, "appframe.authorize_global_permission")?, [dm_read(permission)])
-            let guard = std.meta.push_expr(mut b, .Propagate { value: check })
-            op_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: op_body })
-        }
         let route = std.meta.param(mut b, 0u32)
         let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
         dispatch = std.meta.push_expr(mut b, .If { cond, then_branch: op_body, else_branch: dispatch })
     }
 
     let graph_body = api_build_graph_expr(mut b, s, graph_cols.view_of())?
-    let router_body = if has_crud || has_query {
+    let router_body = if has_query {
         let g = api_build_graph_expr(mut b, s, graph_cols.view_of())?
         std.meta.push_expr(mut b, .Let { ty: graph_ty, value: g, name: "graph", body: register })
     } else {
         register
     }
-    let dispatch_body = if has_crud || has_query {
+    let dispatch_body = if has_query {
         let g = api_build_graph_expr(mut b, s, graph_cols.view_of())?
         std.meta.push_expr(mut b, .Let { ty: graph_ty, value: g, name: "graph", body: dispatch })
     } else {
@@ -330,13 +330,13 @@ priv fn api_service_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.
     if has_custom {
         needs_types.push(std.meta.named_ty(mut b, s.target))
     }
-    if has_crud || has_query {
+    if has_mutation || has_query {
         needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.DbSession")?))
     }
-    if has_crud || has_query || has_custom_auth {
+    if has_query {
         needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryAuthorizer")?))
     }
-    if has_crud {
+    if has_mutation {
         for service_name in ["appframe.MutationAuthorizer", "std.sys.Clock", "std.sys.Random"] {
             needs_types.push(std.meta.named_ty(mut b, std.meta.declared_use(s, service_name)?))
         }

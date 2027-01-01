@@ -352,3 +352,29 @@ pub fn ApiRouter.find_operation(r: ApiRouter, operation_id: str) -> Option<view 
     }
     .None
 }
+
+/// Transforms the `RouteMeta` of the route matching `operation_id` in place.
+pub fn ApiRouter.update_meta(
+    move r: ApiRouter,
+    operation_id: str,
+    f: RouteMeta -> RouteMeta,
+) -> ApiRouter fails { ApiError } {
+    let out: Vec<RouteEntry> = []
+    let found = false
+    for entry in move r.routes {
+        if entry.meta.operation_id == operation_id {
+            found = true
+            out.push(RouteEntry {
+                kind: entry.kind,
+                path: move entry.path,
+                meta: f(entry.meta),
+            })
+        } else {
+            out.push(move entry)
+        }
+    }
+    if !found {
+        fail ApiError.NotFound
+    }
+    ApiRouter { routes: out }
+}

@@ -680,8 +680,8 @@ test "CrudRouter derives Dispatch layer and registers custom Route witnesses" {
 
 @derive(Api)
 priv service SampleServiceApi {
-    @Api(post: "/sample/echo", permission: "docs:read")
-    fn echo_title(input: CrudTestItemInput) -> str
+    @Api(post: "/sample/echo")
+    fn echo_title(input: CrudTestItemInput) -> str fails { ApiError }
 
     @Api(post: "/sample/count")
     fn count_items(values: [i64]) -> i64 {
@@ -689,15 +689,18 @@ priv service SampleServiceApi {
     }
 }
 
-priv layer SampleServiceLive(prefix: str): SampleServiceApi {
-    fn echo_title(input: CrudTestItemInput) -> str {
+priv layer SampleServiceLive(prefix: str): SampleServiceApi needs { QueryAuthorizer } {
+    fn echo_title(input: CrudTestItemInput) -> str fails { ApiError } {
+        authorize_global_permission("docs:read")?
         "${prefix}:${input.title}"
     }
 }
 
 test "Api service derive generates zero-arg router and Dispatch layer with stateful service ops" {
     let router = SampleServiceApi.router()?
-    assert router.match_http(.Post, "/sample/echo") is .Some(_)
+        .update_meta("echoTitle") { m => m.clone().with_require_auth().add_permission("docs:read") }?
+    let .Some(echo_route) = router.match_http(.Post, "/sample/echo") else { assert false; return }
+    assert echo_route.meta.require_auth && echo_route.meta.permissions == ["docs:read"]
     assert router.match_http(.Post, "/sample/count") is .Some(_)
 
     let values: Vec<i64> = [1i64, 2i64, 3i64, 4i64]

@@ -30,6 +30,31 @@ pub fn Permission.tenant_user(
     .TenantUser { tenant_id, user_id, scope: scope.clone(), action: action.clone() }
 }
 
+/// Marks a route's metadata as requiring authentication and a tenant-scoped permission.
+pub fn with_tenant_permission(move meta: appframe.RouteMeta, permission: str) -> appframe.RouteMeta {
+    meta.with_require_auth().add_scoped_permission(permission)
+}
+
+/// Marks a route's metadata as requiring authentication and a global permission.
+pub fn with_global_permission(move meta: appframe.RouteMeta, permission: str) -> appframe.RouteMeta {
+    meta.with_require_auth().add_permission(permission)
+}
+
+/// Enforces a tenant-scoped permission across all owner tenant IDs in `items`.
+pub fn require_tenant_permission<T: appframe.OwnerTenantIds>(
+    items: [T],
+    permission: str,
+) needs { appframe.QueryAuthorizer } fails { appframe.ApiError } {
+    appframe.authorize_tenant_items<T>(items, permission)?
+}
+
+/// Enforces a global permission for the current request.
+pub fn require_global_permission(
+    permission: str,
+) needs { appframe.QueryAuthorizer } fails { appframe.ApiError } {
+    appframe.authorize_global_permission(permission)?
+}
+
 /// Splits a `"scope:action"` grant string on the first `:`.
 /// Returns `.None` if `:` is absent or either side is empty.
 pub fn Permission.parse_grant(s: str) -> Option<(str, str)> {

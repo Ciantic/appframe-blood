@@ -2,7 +2,8 @@ Package {
     name: "invoice_service"
     version: "0.1.0"
     deps: [
-        Dep { name: "appframe", source: .Path { path: "../../appframe" } }
+        Dep { name: "appframe", source: .Path { path: "../../appframe" } },
+        Dep { name: "user_service", source: .Path { path: "../../services/user_service" } },
     ]
     test_deps: [
         Dep { name: "appframe.sqlite", source: .Path { path: "../../appframe_sqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] }

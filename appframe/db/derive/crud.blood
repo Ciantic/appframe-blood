@@ -30,6 +30,7 @@ namespace appframe
         "fn {T}.fields",
         "struct {T}.Relations",
         "fn {T}.relations",
+        "struct {T}.QueryRoute",
     ],
     forward_derives: ["{T}.Select"],
     uses: [
@@ -98,6 +99,7 @@ pub trait Delete {}
         "fn {T}.fields",
         "struct {T}.Relations",
         "fn {T}.relations",
+        "struct {T}.QueryRoute",
         "struct {T}.Insert",
         "struct {T}.Patch",
         "struct {T}.Key",
@@ -110,6 +112,10 @@ pub trait Delete {}
         "impl appframe.MutationInput for {T}.Patch",
         "impl appframe.MutationInput for {T}.Delete",
         "struct {T}.Crud",
+        "struct {T}.InsertRoute",
+        "struct {T}.PatchRoute",
+        "struct {T}.MergeRoute",
+        "struct {T}.DeleteRoute",
     ],
     forward_derives: ["{T}.Select", "{T}.Insert", "{T}.Patch", "{T}.Key", "{T}.Delete"],
     uses: [
@@ -423,6 +429,10 @@ priv fn dm_emit_query_items(
     ]
     let index = base_idx + items.len()
     for item in move dq_fields(mut b, s, plan, col_ty, index)? { items.push(move item) }
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.QueryRoute",
+        fields: [std.meta.StructField { name: "query_column", ty: col_ty }],
+    })
     items
 }
 
@@ -741,16 +751,52 @@ priv fn dtbl_build_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
     for it in move dm_emit_mutation_fns(mut b, s, plan, col_idx, insert_idx, patch_idx, delete_idx)? {
         items.push(move it)
     }
-    // Type witness read by CrudRouter. No values are constructed at runtime.
+    // Type witnesses read by CrudRouter / RouteSet / Api. No values are constructed at runtime.
     let model = std.meta.named_ty(mut b, s.target)
+    let col_ty = std.meta.push_ty(mut b, .Emitted { item: col_idx })
+    let ins_ty = std.meta.push_ty(mut b, .Emitted { item: insert_idx })
+    let pat_ty = std.meta.push_ty(mut b, .Emitted { item: patch_idx })
+    let del_ty = std.meta.push_ty(mut b, .Emitted { item: delete_idx })
     items.push(std.meta.Item.Struct {
         name: "${plan.short_name}.Crud",
         fields: [
             std.meta.StructField { name: "model", ty: model },
-            std.meta.StructField { name: "column", ty: std.meta.push_ty(mut b, .Emitted { item: col_idx }) },
-            std.meta.StructField { name: "insert", ty: std.meta.push_ty(mut b, .Emitted { item: insert_idx }) },
-            std.meta.StructField { name: "patch", ty: std.meta.push_ty(mut b, .Emitted { item: patch_idx }) },
-            std.meta.StructField { name: "delete", ty: std.meta.push_ty(mut b, .Emitted { item: delete_idx }) },
+            std.meta.StructField { name: "column", ty: col_ty },
+            std.meta.StructField { name: "insert", ty: ins_ty },
+            std.meta.StructField { name: "patch", ty: pat_ty },
+            std.meta.StructField { name: "delete", ty: del_ty },
+        ],
+    })
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.InsertRoute",
+        fields: [
+            std.meta.StructField { name: "model", ty: model },
+            std.meta.StructField { name: "column", ty: col_ty },
+            std.meta.StructField { name: "insert", ty: ins_ty },
+        ],
+    })
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.PatchRoute",
+        fields: [
+            std.meta.StructField { name: "model", ty: model },
+            std.meta.StructField { name: "column", ty: col_ty },
+            std.meta.StructField { name: "patch", ty: pat_ty },
+        ],
+    })
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.MergeRoute",
+        fields: [
+            std.meta.StructField { name: "model", ty: model },
+            std.meta.StructField { name: "column", ty: col_ty },
+            std.meta.StructField { name: "merge", ty: ins_ty },
+        ],
+    })
+    items.push(std.meta.Item.Struct {
+        name: "${plan.short_name}.DeleteRoute",
+        fields: [
+            std.meta.StructField { name: "model", ty: model },
+            std.meta.StructField { name: "column", ty: col_ty },
+            std.meta.StructField { name: "delete", ty: del_ty },
         ],
     })
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
