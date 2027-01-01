@@ -8,7 +8,7 @@ pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
         .add_route(routes.invoices.at("/api/invoices"))?
         .add_route(routes.invoiceRows.at("/api/invoice-rows"))?
         .add_route(routes.customerInvoiceSummaries.at("/api/customer-invoice-summaries"))?
-        .add_route(SEND_INVOICE.route())?
+        .add_route(send_invoice.route())?
         .build()
 }
 
@@ -34,8 +34,8 @@ pub layer InvoiceDispatch: appframe.ApiDispatch needs {
     let graph: appframe.QueryGraph = invoice_query_graph()
 
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == SEND_INVOICE.id {
-            return SEND_INVOICE.handle(req, send_invoice)?
+        if route_id == send_invoice.route_id() {
+            return send_invoice.handle(req)?
         }
         InvoiceRoutes.dispatch(route_id, req, graph)?
     }

@@ -265,9 +265,9 @@ test "backend_example CRUD insert enforces per-row tenant authorization on batch
 }
 
 priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
-    fn handle(route_id: u32, _req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json(health())
+    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
+        if route_id == health.route_id() {
+            return health.handle(req)
         }
         fail appframe.ApiError.NotFound
     }
@@ -276,7 +276,7 @@ priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
 test "backend protects every route except health" {
     let router = build_backend_router()?
     for entry in router.routes {
-        assert entry.meta.require_auth == (entry.id != ROUTE_HEALTH)
+        assert entry.meta.require_auth == (entry.id != health.route_id())
     }
 }
 

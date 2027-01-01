@@ -44,6 +44,7 @@ pub struct CrudTestTenantItem {
     pub title: str,
 }
 
+@derive(std.Json, Schema)
 priv struct CrudTestOwnedResource {
     pub tenant_ids: Vec<str>,
 }
@@ -582,4 +583,66 @@ test "Mutation.tenant_ids extracts tenant column values for tenant-owned vs glob
         std.json.Value.Str("t-1"),
         std.json.Value.Str("t-2"),
     ]))
+}
+
+test "Route rejects missing, duplicate and malformed route directives" {
+    let post = "@post /api/invoices/send id=4"
+    let grant = "@tenant_permission invoice:send"
+    assert (try operation_route_spec("$post\n$grant\n@permission docs:read")) is .Err(_)
+    assert (try operation_route_spec("$post\n@tenant_permission")) is .Err(_)
+    assert (try operation_route_spec("$post\n@tenat_permission docs:read")) is .Err(_)
+    assert (try operation_route_spec("$post no_ws no_ws")) is .Err(_)
+    assert (try operation_route_spec(grant)) is .Err(_)
+    assert (try operation_route_spec("$post\n$grant\n$grant")) is .Err(_)
+    assert (try operation_route_spec("$post\n$grant\n$post")) is .Err(_)
+    assert (try operation_route_spec("$grant\n@post /send id=0")) is .Err(_)
+    assert (try operation_route_spec("$grant\n@post /send id=bad")) is .Err(_)
+    assert (try operation_route_spec("$grant\n@post send id=4")) is .Err(_)
+}
+
+/// @post /count id=10
+@derive(Route)
+priv fn count_values(values: [i64]) -> i64 { values.len().to_i64() }
+
+/// @permission docs:read
+/// @put /title id=11
+@derive(Route)
+priv fn read_title(input: CrudTestItemInput) -> str { input.title.clone() }
+
+/// @tenant_permission docs:read
+/// @patch /owners id=12
+@derive(Route)
+priv fn count_owners(input: CrudTestOwnedResource) -> i64 { input.tenant_ids.len().to_i64() }
+
+test "Route handles unscoped JSON without an authorizer and preserves backend auth policy" {
+    let entry = count_values.route()
+    assert !entry.meta.require_auth && entry.meta.scoped_permissions.is_empty()
+    assert entry.meta.body_schema == .Some(SchemaExpr.array(Schema.schema<i64>()))
+    let values: Vec<i64> = [2i64, 3i64]
+    let req = ApiRequest.new(.Post, "/count").with_json_body(values)
+    assert count_values.handle(req)?.body_text()? == "2"
+    assert (try count_values.handle(ApiRequest.new(.Post, "/count"))) is .Err(_)
+    let router = ApiRouter.new().add_route(entry)?.with_require_auth()
+    assert router.routes[0].meta.require_auth
+}
+
+test "Route checks global and tenant permissions independently of the HTTP method" {
+    let global = read_title.route()
+    assert global.kind == .Http { method: .Put }
+    assert global.meta.require_auth && global.meta.permissions == ["docs:read"]
+    assert global.meta.scoped_permissions.is_empty()
+    let scoped = count_owners.route()
+    assert scoped.kind == .Http { method: .Patch }
+    assert scoped.meta.require_auth && scoped.meta.scoped_permissions == ["docs:read"]
+    let title = ApiRequest.new(.Put, "/title").with_json_body(CrudTestItemInput { title: "Test" })
+    let one = ApiRequest.new(.Patch, "/owners").with_json_body(CrudTestOwnedResource { tenant_ids: ["t-1"] })
+    let two = ApiRequest.new(.Patch, "/owners").with_json_body(CrudTestOwnedResource { tenant_ids: ["t-1", "t-2"] })
+    provide { SingleTenantQueryAuth("t-1") } {
+        assert (try read_title.handle(title)) is .Err(.Forbidden)
+        assert count_owners.handle(one)?.body_text()? == "1"
+        assert (try count_owners.handle(two)) is .Err(.Forbidden)
+    }
+    provide { AllowAllQueryAuth } {
+        assert read_title.handle(title)?.body_text()? == "\"Test\""
+    }
 }

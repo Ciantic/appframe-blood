@@ -1,0 +1,144 @@
+namespace appframe
+
+/// Derive registration and dispatch for a pure JSON operation.
+@deriver(
+    derive_route,
+    outputs: ["fn {T}.route", "fn {T}.route_id", "fn {T}.handle"],
+    uses: [std.Vec, RouteEntry, ApiMethod, ApiRequest, ApiResponse, ApiError, QueryAuthorizer,
+        json_route_meta, json_output_route_meta, operation_route, ApiRequest.json, ApiResponse.ok_json,
+        tenant_route_item, tenant_route_items, authorize_global_permission],
+)
+pub trait Route {}
+
+priv struct OperationRoute {
+    id: u32 = 0u32,
+    method: str = "",
+    path: str = "",
+    permission: str = "",
+    tenant: bool = false,
+    batchable: bool = true,
+    ws_rpc: bool = true,
+}
+
+priv fn operation_route_spec(doc: str) -> OperationRoute fails { std.meta.Refused } {
+    let spec = OperationRoute {}
+    for line in doc.lines() {
+        let text = line.trim()
+        if !text.starts_with("@") { continue }
+        let parts = text.split(" ")
+        let tag = parts[0]
+        if tag == "@tenant_permission" || tag == "@permission" {
+            if parts.len() != 2u64 || !spec.permission.is_empty() || parts[1].trim().is_empty() {
+                fail dm_refuse("", "expected a single permission directive with a nonempty permission")
+            }
+            spec.permission = parts[1].clone()
+            spec.tenant = tag == "@tenant_permission"
+            continue
+        }
+        let method = match tag {
+            "@get" => "Get",
+            "@post" => "Post",
+            "@put" => "Put",
+            "@patch" => "Patch",
+            "@delete" => "Delete",
+            _ => fail dm_refuse("", "unknown Route directive: $tag"),
+        }
+        if parts.len() < 3u64 || !spec.path.is_empty() || !parts[1].starts_with("/") || !parts[2].starts_with("id=") {
+            fail dm_refuse("", "expected one HTTP route such as @post /path id=N")
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(parts[2][3u64..parts[2].len()])
+        let .Some(id) = parsed else { fail dm_refuse("", "expected a numeric route id") }
+        if id == 0u64 || id > 4294967295u64 { fail dm_refuse("", "expected a positive u32 route id") }
+        spec.id = id.to_u32()
+        spec.method = method.clone()
+        spec.path = parts[1].clone()
+        for i in 3u64..parts.len() {
+            if parts[i] == "not_batchable" && spec.batchable { spec.batchable = false }
+            else if parts[i] == "no_ws" && spec.ws_rpc { spec.ws_rpc = false }
+            else { fail dm_refuse("", "unknown or duplicate route option: ${parts[i]}") }
+        }
+    }
+    if spec.path.is_empty() { fail dm_refuse("", "missing HTTP route directive") }
+    spec
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_route(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { operation_route_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn operation_route_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, doc } = info.shape else {
+        fail dm_refuse("", "Route requires a function")
+    }
+    let spec = operation_route_spec(doc)?
+    if sig.params.len() > 1u64 || !sig.needs.is_empty() || !sig.fails.is_empty() {
+        fail dm_refuse("", "expected a pure function taking zero or one input")
+    }
+    let b = std.meta.builder(s)
+    let key = std.meta.push_expr(mut b, .Lit { lit: .U32 { value: spec.id } })
+    let permission = dm_str(mut b, spec.permission)
+    let protected = !spec.permission.is_empty()
+    let meta_args: Vec<std.meta.CallArg> = [
+        dm_read(dm_str(mut b, sc_rename_all(info.name, "camelCase"))), dm_read(dm_bool(mut b, protected)),
+    ]
+    let args: Vec<std.meta.CallArg> = []
+    let meta = if sig.params.is_empty() {
+        if spec.tenant { fail dm_refuse("", "tenant permission requires an input with owner tenant IDs") }
+        dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_output_route_meta")?, [sig.return_type], move meta_args)
+    } else {
+        let param = sig.params[0]
+        if spec.method == "Get" || !(param.convention is .Read) {
+            fail dm_refuse(param.name, "expected a read-only JSON body on a non-GET route")
+        }
+        let input = param.ty
+        let decoder = "appframe.ApiRequest.json"
+        let decode_ty = input
+        let decode_args: Vec<std.meta.CallArg> = [dm_read(std.meta.param(mut b, 0u32))]
+        if std.meta.ty_node(s, input) is .Slice { elem } {
+            input = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [elem] })
+            if spec.tenant { decoder = "appframe.tenant_route_items"; decode_ty = elem }
+            else { decode_ty = input }
+        } else if spec.tenant {
+            decoder = "appframe.tenant_route_item"
+        }
+        if spec.tenant { decode_args.push(dm_read(permission)) }
+        let decoded = dm_call_typed(mut b, std.meta.declared_use(s, decoder)?, [decode_ty], move decode_args)
+        args.push(dm_read(std.meta.push_expr(mut b, .Propagate { value: decoded })))
+        dm_call_typed(mut b, std.meta.declared_use(s, "appframe.json_route_meta")?, [input, sig.return_type], move meta_args)
+    }
+    let method = dm_enum(mut b, std.meta.declared_use(s, "appframe.ApiMethod")?, spec.method, [])
+    let route = dm_call(mut b, std.meta.declared_use(s, "appframe.operation_route")?, [
+        dm_read(key), dm_read(method), dm_read(dm_str(mut b, spec.path)), dm_move(meta), dm_read(permission),
+        dm_read(dm_bool(mut b, spec.tenant)), dm_read(dm_bool(mut b, spec.batchable)), dm_read(dm_bool(mut b, spec.ws_rpc)),
+    ])
+    let result = dm_call(mut b, s.target, move args)
+    let body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [sig.return_type], [dm_read(result)])
+    let services: Vec<std.meta.Ty> = []
+    if protected {
+        services.push(std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.QueryAuthorizer")?))
+        if !spec.tenant {
+            let check = dm_call(mut b, std.meta.declared_use(s, "appframe.authorize_global_permission")?, [dm_read(permission)])
+            let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+            body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: body })
+        }
+    }
+    let req = std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiRequest")?)
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Fn {
+            name: "${info.name}.route", params: [], needs: [], overflow: .Default, body: route,
+            return_type: std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.RouteEntry")?),
+        },
+        std.meta.Item.Fn {
+            name: "${info.name}.route_id", params: [], needs: [], overflow: .Default, body: key,
+            return_type: std.meta.push_ty(mut b, .Scalar { kind: .U32 }),
+        },
+        std.meta.Item.Fn {
+            name: "${info.name}.handle", params: [route_param("req", req)], overflow: .Default,
+            needs: services, return_type: std.meta.named_ty(mut b, std.meta.declared_use(s, "appframe.ApiResponse")?),
+            body,
+        },
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}

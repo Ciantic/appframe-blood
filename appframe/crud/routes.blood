@@ -259,7 +259,6 @@ pub fn TenantArrayPost.handle<In: std.Json + OwnerTenantIds, Out: std.Json>(
     endpoint: TenantArrayPost<In, Out>, req: ApiRequest,
     operation: |[In]| -> Vec<Out> from { operation },
 ) -> ApiResponse needs { QueryAuthorizer } fails { ApiError } {
-    let items = req.json<Vec<In>>()?
-    authorize_tenant_items(items.view_of(), endpoint.permission)?
+    let items = tenant_route_items<In>(req, endpoint.permission)?
     ApiResponse.ok_json(operation(items.view_of()))
 }

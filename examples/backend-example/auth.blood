@@ -86,7 +86,7 @@ pub fn DevHeaderAuthenticator.authenticate_request(
 /// Top-level per-request dispatcher providing fresh `AnySession(db)` and per-request
 /// `DevHeaderAuthenticator` authentication.
 ///
-/// - `ROUTE_HEALTH` returns `200 "ok"` without authenticating or acquiring a DB session.
+/// - `health.route_id()` returns `200 "ok"` without authenticating or acquiring a DB session.
 /// - `ROUTE_BATCH` authenticates and opens ONE `AnySession(db)` + `DbSessionTransaction("business")`
 ///   so transactional batches execute atomically on a single pinned connection.
 /// - All other routes authenticate and open a fresh per-request `AnySession(db)`.
@@ -108,7 +108,7 @@ pub layer BackendServerDispatch(
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
         let .Some(route) = router.find_by_id(route_id) else { fail appframe.ApiError.NotFound }
         if !route.meta.require_auth {
-            if route_id == ROUTE_HEALTH { return appframe.ApiResponse.ok_json(health()) }
+            if route_id == health.route_id() { return health.handle(req) }
             fail appframe.ApiError.NotFound
         }
         let session = auth.authenticate_request(req)?

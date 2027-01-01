@@ -62,13 +62,10 @@ pub fn authorize_tenant_items<T: OwnerTenantIds>(
     items: [T],
     permission: str,
 ) needs { QueryAuthorizer } fails { ApiError } {
-    if items.is_empty() {
-        if !QueryAuthorizer.allows(QueryAuthorizer.scope(), permission) {
-            fail .Forbidden
-        }
-        return
-    }
-    let tenant_ids = collect_owner_tenant_ids<T>(items)
+    authorize_owner_ids(collect_owner_tenant_ids<T>(items), permission)?
+}
+
+priv fn authorize_owner_ids(move tenant_ids: Vec<str>, permission: str) needs { QueryAuthorizer } fails { ApiError } {
     if tenant_ids.is_empty() {
         if !QueryAuthorizer.allows(QueryAuthorizer.scope(), permission) {
             fail .Forbidden

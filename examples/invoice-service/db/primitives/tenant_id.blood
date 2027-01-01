@@ -14,3 +14,9 @@ impl appframe.Schema for TenantId {
 pub fn TenantId.text(id: TenantId) -> str {
     id.value.text()
 }
+
+impl appframe.OwnerTenantIds for TenantId {
+    fn owner_tenant_ids(value: TenantId) -> Vec<str> {
+        [value.text()]
+    }
+}

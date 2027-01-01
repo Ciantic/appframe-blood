@@ -1,6 +1,8 @@
 namespace appframe
 
 /// Declares the tenant identifiers that own a value, used for per-tenant endpoint authorization.
+/// Deriving delegates to the payload's tenant_id field.
+@deriver(derive_owner_tenant_ids, uses: [tenant_owner_ids])
 pub trait OwnerTenantIds {
     fn owner_tenant_ids(value: Self) -> Vec<str>
 }
@@ -89,4 +91,48 @@ pub fn ApiRouter.add_push_stream<Event: Schema>(
     move r: ApiRouter, id: u32, path: str, operation_id: str,
 ) -> ApiRouter fails { ApiError } {
     ApiRouter.add_route(move r, push_stream_route<Event>(id, path, operation_id))?
+}
+
+pub fn tenant_owner_ids<T: OwnerTenantIds>(id: T) -> Vec<str> {
+    OwnerTenantIds.owner_tenant_ids<T>(id)
+}
+
+pub fn derive_owner_tenant_ids(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "OwnerTenantIds requires a struct" }
+    }
+    for field in fields {
+        if field.name != "tenant_id" { continue }
+        let b = std.meta.builder(s)
+        let tenant = std.meta.push_expr(mut b, .Field { field: "tenant_id", base: std.meta.param(mut b, 0u32) })
+        let body = dm_call_typed(mut b, s.uses[0], [field.ty], [dm_read(tenant)])
+        return std.meta.emit_one(b, "owner_tenant_ids", .Default, body)
+    }
+    .Refuse { field: "", reason: "OwnerTenantIds requires a tenant_id field" }
+}
+
+/// Shared metadata for derived HTTP operations. Backend middleware may also require authentication.
+pub fn operation_route(
+    id: u32, method: ApiMethod, path: str, move meta: RouteMeta, permission: str,
+    tenant: bool, batchable: bool, ws_rpc: bool,
+) -> RouteEntry {
+    meta.batchable = batchable
+    meta.ws_rpc = ws_rpc
+    if tenant { meta = meta.add_scoped_permission(permission) }
+    else if !permission.is_empty() { meta = meta.add_permission(permission) }
+    RouteEntry { id, kind: .Http { method }, path: path.clone(), meta }
+}
+
+pub fn tenant_route_item<T: std.Json + OwnerTenantIds>(req: ApiRequest, permission: str) -> T
+    needs { QueryAuthorizer } fails { ApiError } {
+    let item = req.json<T>()?
+    authorize_owner_ids(OwnerTenantIds.owner_tenant_ids<T>(item), permission)?
+    item
+}
+
+pub fn tenant_route_items<T: std.Json + OwnerTenantIds>(req: ApiRequest, permission: str) -> Vec<T>
+    needs { QueryAuthorizer } fails { ApiError } {
+    let items = req.json<Vec<T>>()?
+    authorize_tenant_items<T>(items.view_of(), permission)?
+    items
 }
