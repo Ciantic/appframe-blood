@@ -109,7 +109,13 @@ pub layer BackendServerDispatch(
         let .Some(route) = router.find_operation(operation_id) else { fail appframe.ApiError.NotFound }
         if !route.meta.require_auth {
             if operation_id == health.operation_id() { return health.handle(req) }
-            fail appframe.ApiError.NotFound
+            return provide {
+                appframe.EmptyDispatch,
+                user_service.UserApiLive,
+                user_service.UserApi.Mount,
+            } {
+                appframe.ApiDispatch.handle(operation_id, req)?
+            }
         }
         let session = auth.authenticate_request(req)?
         appframe.db.with_shared_db(db_cell) { db =>
@@ -129,8 +135,11 @@ priv fn dispatch_authenticated(
         appframe.db.AnySession(db),
         user_service.SessionQueryAuth(session),
         user_service.SessionMutationAuth(session),
+        appframe.EmptyDispatch,
+        user_service.UserApiLive,
+        user_service.UserApi.Mount,
         invoice_service.InvoiceApiLive,
-        invoice_service.InvoiceApi.Dispatch,
+        invoice_service.InvoiceApi.Mount,
     } {
         appframe.dispatch_with_batch(router, operation_id, req, "business")?
     }

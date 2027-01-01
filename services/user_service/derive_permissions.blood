@@ -14,7 +14,7 @@ pub trait global_permission {}
 @deriver(
     derive_user_api,
     attrs: appframe.ApiAttrs,
-    outputs: ["fn {T}.graph", "fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch"],
+    outputs: ["fn {T}.graph", "fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch", "layer {T}.Mount"],
     uses: [
         std.Vec,
         appframe.ApiRouter, appframe.ApiRouter.new, appframe.ApiRouter.add_route, appframe.ApiDispatch,

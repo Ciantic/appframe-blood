@@ -7,11 +7,13 @@ pub fn health() -> str {
     "ok"
 }
 
-/// Compose the invoice service with the backend's public and infrastructure routes.
+/// Compose the invoice and user services with the backend's public and infrastructure routes.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
-    invoice_service.build_router()?
+    appframe.ApiRouter.new()
         .add_route(appframe.batch_route())?
         .add_route(appframe.push_stream_route<ClockTick>("/ws/clock", "clock"))?
         .with_require_auth()
+        .merge(invoice_service.build_router()?)?
+        .merge(user_service.build_router()?)?
         .add_route(health.route())?
 }

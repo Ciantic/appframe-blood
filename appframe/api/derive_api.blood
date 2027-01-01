@@ -9,6 +9,7 @@ pub struct ApiAttrs {
     pub put: str = "",
     pub patch: str = "",
     pub delete: str = "",
+    pub require_auth: bool = true,
     pub batchable: bool = true,
     pub ws_rpc: bool = true,
 }
@@ -24,7 +25,7 @@ pub struct ApiAttrs {
 @deriver(
     derive_api,
     attrs: ApiAttrs,
-    outputs: ["fn {T}.graph", "fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch"],
+    outputs: ["fn {T}.graph", "fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch", "layer {T}.Mount"],
     uses: [
         std.Vec,
         ApiRouter, ApiRouter.new, ApiRouter.add_route, ApiDispatch,
@@ -201,6 +202,7 @@ pub fn build_api_service_plan(
     let local_graph = std.meta.push_expr(mut b, .Local { name: "graph" })
 
     let graph_cols: Vec<std.meta.Ty> = []
+    let op_keys: Vec<str> = []
     let extra_needs: Vec<std.meta.Def> = []
     let has_mutation = false
     let has_query = false
@@ -241,7 +243,9 @@ pub fn build_api_service_plan(
                     ])
                     register = std.meta.push_expr(mut b, .Propagate { value: add })
 
-                    let key = dm_str(mut b, "${prefix_str}.query")
+                    let key_str = "${prefix_str}.query"
+                    op_keys.push(key_str.clone())
+                    let key = dm_str(mut b, key_str)
                     let route = std.meta.param(mut b, 0u32)
                     let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
                     let call = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.dispatch_query_route")?, [column], [
@@ -278,7 +282,9 @@ pub fn build_api_service_plan(
                         "merge" => "appframe.dispatch_scoped_merge",
                         _ => "appframe.dispatch_scoped_delete",
                     }
-                    let key = dm_str(mut b, "${prefix_str}.${action}")
+                    let key_str = "${prefix_str}.${action}"
+                    op_keys.push(key_str.clone())
+                    let key = dm_str(mut b, key_str)
                     let route = std.meta.param(mut b, 0u32)
                     let cond = std.meta.push_expr(mut b, .Binary { op: .Eq, lhs: route, rhs: key })
                     let call = dm_call_typed(mut b, std.meta.declared_use(s, dispatch_fn_name)?,
@@ -297,13 +303,16 @@ pub fn build_api_service_plan(
         if op.sig.params.len() > 1u64 {
             fail dm_refuse(op_name, "expected zero or one JSON body parameter")
         }
+        let require_auth = api_attr_bool(op_args.clone(), "require_auth", true)?
         let batchable = api_attr_bool(op_args.clone(), "batchable", true)?
         let ws_rpc = api_attr_bool(op_args.clone(), "ws_rpc", true)?
         let hook_opt = api_find_hook(hooks, op_name)
 
-        let key = dm_str(mut b, sc_rename_all(op_name, "camelCase"))
+        let key_str = sc_rename_all(op_name, "camelCase")
+        op_keys.push(key_str.clone())
+        let key = dm_str(mut b, key_str)
         let meta_args: Vec<std.meta.CallArg> = [
-            dm_read(key), dm_read(dm_bool(mut b, false)),
+            dm_read(key), dm_read(dm_bool(mut b, require_auth)),
         ]
         let has_param = !op.sig.params.is_empty()
         let is_slice = false
@@ -430,6 +439,35 @@ pub fn build_api_service_plan(
         needs_types.push(std.meta.named_ty(mut b, nd))
     }
 
+    let api_dispatch_def = std.meta.declared_use(s, "appframe.ApiDispatch")?
+    let fallback_call = api_service_call(mut b, api_dispatch_def, "handle", [
+        dm_read(std.meta.param(mut b, 0u32)),
+        dm_read(std.meta.param(mut b, 1u32)),
+    ])
+    let fallback = std.meta.push_expr(mut b, .Propagate { value: fallback_call })
+    let mount_body = if op_keys.is_empty() {
+        fallback
+    } else {
+        let cond = dm_bool(mut b, false)
+        let first = true
+        for k in op_keys {
+            let eq = std.meta.push_expr(mut b, .Binary {
+                op: .Eq,
+                lhs: std.meta.param(mut b, 0u32),
+                rhs: dm_str(mut b, k),
+            })
+            if first {
+                cond = eq
+                first = false
+            } else {
+                cond = std.meta.push_expr(mut b, .Binary { op: .Or, lhs: cond, rhs: eq })
+            }
+        }
+        std.meta.push_expr(mut b, .If { cond, then_branch: dispatch_body, else_branch: fallback })
+    }
+    let mount_needs = needs_types.clone()
+    mount_needs.push(std.meta.named_ty(mut b, api_dispatch_def))
+
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Fn {
             name: "${info.name}.graph",
@@ -460,7 +498,14 @@ pub fn build_api_service_plan(
             params: [],
             needs: needs_types,
             ops: [std.meta.ImplFn { name: "handle", overflow: .Default, body: dispatch_body }],
-            target: .Some(std.meta.declared_use(s, "appframe.ApiDispatch")?),
+            target: .Some(api_dispatch_def),
+        },
+        std.meta.Item.Layer {
+            name: "${info.name}.Mount",
+            params: [],
+            needs: mount_needs,
+            ops: [std.meta.ImplFn { name: "handle", overflow: .Default, body: mount_body }],
+            target: .Some(api_dispatch_def),
         },
     ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }

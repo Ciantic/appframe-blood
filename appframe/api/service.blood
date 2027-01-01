@@ -100,3 +100,11 @@ pub layer NoBidiStreams: ApiStreamDispatch {
         []
     }
 }
+
+/// Empty base `ApiDispatch` layer that rejects every operation with `ApiError.NotFound`.
+/// Pair with one or more `{Api}.Mount` layers in a `provide { ... }` block to compose multiple APIs.
+pub layer EmptyDispatch: ApiDispatch {
+    fn handle(_operation_id: str, _req: ApiRequest) -> ApiResponse fails { ApiError } {
+        fail ApiError.NotFound
+    }
+}

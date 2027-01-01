@@ -1,0 +1,76 @@
+namespace user_service
+
+/// Credentials submitted to the dummy login endpoint.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct LoginRequest {
+    pub email: str,
+    pub password: str,
+}
+
+/// Response returned by the dummy login endpoint.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct LoginResponse {
+    pub token: str,
+    pub user_id: UserId,
+    pub email: str,
+}
+
+/// Summary of the currently authenticated user.
+@derive(Eq, Show, std.Json, appframe.Schema)
+pub struct LoggedInUser {
+    pub user_id: UserId,
+    pub email: str,
+    pub tenant_id: Option<TenantId> = .None,
+}
+
+priv fn dummy_user_id() -> UserId {
+    let .Ok(value) = try appframe.UuidV7.parse("01950000-0000-7000-8000-00000000a001") else {
+        assert false
+        return dummy_user_id()
+    }
+    UserId { value }
+}
+
+/// User domain API with placeholder auth routes for experimenting with multi-service composition.
+@derive(appframe.Api)
+@appframe.Api(slot: "auth")
+pub service UserApi {
+    @appframe.Api(post: "/api/auth/login", require_auth: false, batchable: false, ws_rpc: false)
+    fn login(req: LoginRequest) -> LoginResponse fails { appframe.ApiError }
+
+    @appframe.Api(get: "/api/auth/me")
+    fn get_logged_in_user() -> LoggedInUser
+
+    @appframe.Api(post: "/api/auth/logout", batchable: false)
+    fn logout() -> bool
+}
+
+/// Placeholder `UserApi` implementation returning deterministic dummy responses.
+pub layer UserApiLive: UserApi {
+    fn login(req: LoginRequest) -> LoginResponse fails { appframe.ApiError } {
+        if req.email.trim().is_empty() || req.password.is_empty() {
+            fail appframe.ApiError.bad_request("email and password are required")
+        }
+        LoginResponse {
+            token: "dummy-token:${req.email}",
+            user_id: dummy_user_id(),
+            email: req.email.clone(),
+        }
+    }
+
+    fn get_logged_in_user() -> LoggedInUser {
+        LoggedInUser {
+            user_id: dummy_user_id(),
+            email: "alice@example.com",
+            tenant_id: .None,
+        }
+    }
+
+    fn logout() -> bool {
+        true
+    }
+}
+
+pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    UserApi.router()?
+}

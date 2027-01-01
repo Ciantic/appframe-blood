@@ -273,10 +273,12 @@ priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
     }
 }
 
-test "backend protects every route except health" {
+test "backend protects every route except health and login" {
     let router = build_backend_router()?
     for entry in router.routes {
-        assert entry.meta.require_auth == (entry.meta.operation_id != health.operation_id())
+        let is_public = entry.meta.operation_id == health.operation_id()
+            || entry.meta.operation_id == "login"
+        assert entry.meta.require_auth == !is_public
     }
 }
 
@@ -373,6 +375,49 @@ test "backend_example WS session forwards X-User header for authenticated RPC al
             }
             std.sync.Channel.release(move in_ch)
             std.sync.Channel.release(move out_ch)
+        }
+    }
+}
+
+test "backend_example composes UserApi and InvoiceApi routes" {
+    let router = build_backend_router()?
+
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let db = appframe.db.AnyDb.connect("sqlite::memory:")?
+        let db_cell: std.sync.Shared<std.sync.Mutex<appframe.db.AnyDb>> = std.sync.Shared.new_mutex(move db)
+        defer {
+            std.sync.Shared.release_mutex_with(move db_cell) { move inner_db =>
+                appframe.db.AnyDb.close(move inner_db)
+            }
+        }
+        let ids = appframe.db.with_shared_db(db_cell) { db => setup_db(db)? }?
+        let auth = dev_authenticator(ids.user_tenant_id)
+
+        provide { BackendServerDispatch(db_cell, router, auth) } {
+            // Public UserApi login route works without x-user header
+            let login_req = appframe.ApiRequest.new(.Post, "/api/auth/login")
+                .with_json_body(user_service.LoginRequest { email: "alice@example.com", password: "secret" })
+            let login_res = appframe.dispatch_http(router, move login_req)
+            assert login_res.status == 200u16
+            let logged = std.json.decode<user_service.LoginResponse>(login_res.body_text()?)?
+            assert logged.email == "alice@example.com" && logged.token == "dummy-token:alice@example.com"
+
+            // Authenticated UserApi route requires x-user header
+            let anon_me = appframe.dispatch_http(router, appframe.ApiRequest.new(.Get, "/api/auth/me"))
+            assert anon_me.status == 401u16
+
+            let me_req = appframe.ApiRequest.new(.Get, "/api/auth/me")
+                .with_header("x-user", "alice")
+            let me_res = appframe.dispatch_http(router, move me_req)
+            assert me_res.status == 200u16
+            let me = std.json.decode<user_service.LoggedInUser>(me_res.body_text()?)?
+            assert me.email == "alice@example.com"
+
+            // InvoiceApi route still works in the same composed backend
+            let inv_req = appframe.ApiRequest.new(.Get, "/api/invoices")
+                .with_header("x-user", "alice")
+            let inv_res = appframe.dispatch_http(router, move inv_req)
+            assert inv_res.status == 200u16
         }
     }
 }

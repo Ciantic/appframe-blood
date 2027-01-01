@@ -287,6 +287,15 @@ pub fn ApiRouter.nest(
     acc
 }
 
+/// Combines all routes from `other` into `r` without adding a path prefix,
+/// rejecting duplicate `operation_id`s or `(method, path)` collisions.
+pub fn ApiRouter.merge(
+    move r: ApiRouter,
+    move other: ApiRouter,
+) -> ApiRouter fails { ApiError } {
+    ApiRouter.nest(move r, "/", move other)?
+}
+
 pub fn ApiRouter.with_require_auth(move r: ApiRouter) -> ApiRouter {
     let out: Vec<RouteEntry> = []
     for entry in move r.routes {
