@@ -96,7 +96,6 @@ test "generated CRUD routes preserve scoped mutation metadata and operation IDs"
 test "invoice router includes send and read-only summaries without backend endpoints" {
     let router = build_router()?
     let .Some(send) = router.match_http(.Post, "/api/invoices/send") else { assert false; return }
-    assert send.meta.operation_id == send_invoice.operation_id()
     assert send.meta.operation_id == "sendInvoice"
     assert send.meta.require_auth && send.meta.scoped_permissions.contains("invoice:send")
     let .Some(summary) = router.match_http(.Get, "/api/customer-invoice-summaries") else { assert false; return }

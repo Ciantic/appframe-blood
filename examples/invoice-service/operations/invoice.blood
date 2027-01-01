@@ -7,9 +7,6 @@ pub struct SendInvoice {
     pub tenant_id: TenantId,
 }
 
-/// @tenant_permission invoice:send
-/// @post /api/invoices/send
-@derive(appframe.Route)
 pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> {
     let .Ok(value) = try appframe.UuidV7.parse("01950000-0000-7000-8000-000000000000") else {
         assert false
