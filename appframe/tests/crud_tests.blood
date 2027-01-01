@@ -677,3 +677,53 @@ test "CrudRouter derives Dispatch layer and registers custom Route witnesses" {
         assert dispatch_http(router, move title_req).body_text()? == "\"Derived\""
     }
 }
+
+@derive(Api)
+priv service SampleServiceApi {
+    @Api(post: "/sample/echo", permission: "docs:read")
+    fn echo_title(input: CrudTestItemInput) -> str
+
+    @Api(post: "/sample/count")
+    fn count_items(values: [i64]) -> i64 {
+        values.len().to_i64()
+    }
+}
+
+priv layer SampleServiceLive(prefix: str): SampleServiceApi {
+    fn echo_title(input: CrudTestItemInput) -> str {
+        "${prefix}:${input.title}"
+    }
+}
+
+test "Api service derive generates zero-arg router and Dispatch layer with stateful service ops" {
+    let router = SampleServiceApi.router()?
+    assert router.match_http(.Post, "/sample/echo") is .Some(_)
+    assert router.match_http(.Post, "/sample/count") is .Some(_)
+
+    let values: Vec<i64> = [1i64, 2i64, 3i64, 4i64]
+    let count_req = ApiRequest.new(.Post, "/sample/count").with_json_body(values)
+    let echo_req = ApiRequest.new(.Post, "/sample/echo").with_json_body(CrudTestItemInput { title: "Hi" })
+
+    provide {
+        SingleTenantQueryAuth("t-1"),
+        SampleServiceLive("svc"),
+        SampleServiceApi.Dispatch,
+    } {
+        assert dispatch_http(router, move count_req).body_text()? == "4"
+        assert dispatch_http(router, echo_req.clone()).status == 403u16
+    }
+
+    provide {
+        AllowAllQueryAuth,
+        SampleServiceLive("svc"),
+        SampleServiceApi.Dispatch,
+    } {
+        assert dispatch_http(router, move echo_req).body_text()? == "\"svc:Hi\""
+    }
+}
+
+test "QueryGraph.add_unique is idempotent for duplicate model registrations" {
+    let graph = QueryGraph.new().add_unique<CrudTestItem.Column>().add_unique<CrudTestItem.Column>()
+    let spec = graph.route_spec("CrudTestItem")?
+    assert spec.root_entity == "CrudTestItem"
+}

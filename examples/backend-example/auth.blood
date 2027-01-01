@@ -129,7 +129,8 @@ priv fn dispatch_authenticated(
         appframe.db.AnySession(db),
         user_service.SessionQueryAuth(session),
         user_service.SessionMutationAuth(session),
-        invoice_service.InvoiceRoutes.Dispatch(invoice_service.invoice_query_graph()),
+        invoice_service.InvoiceApiLive,
+        invoice_service.InvoiceApi.Dispatch,
     } {
         appframe.dispatch_with_batch(router, operation_id, req, "business")?
     }

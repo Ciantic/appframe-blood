@@ -1,24 +1,32 @@
 namespace invoice_service
 
-pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
-    let routes = InvoiceRoutes.routes()
-    appframe.ServiceRouter.new(invoice_query_graph())
-        .add_route(routes.sellers.at("/api/sellers"))?
-        .add_route(routes.customers.at("/api/customers"))?
-        .add_route(routes.invoices.at("/api/invoices"))?
-        .add_route(routes.invoiceRows.at("/api/invoice-rows"))?
-        .add_route(routes.customerInvoiceSummaries.at("/api/customer-invoice-summaries"))?
-        .add_route(routes.sendInvoice)?
-        .build()
+/// Invoice domain API: CRUD resources and invoice sending operations.
+@derive(appframe.Api)
+@appframe.Api(slot: "business")
+pub service InvoiceApi {
+    @appframe.Api(crud: "/api/sellers")
+    fn sellers(_: Seller.Crud) {}
+
+    @appframe.Api(crud: "/api/customers")
+    fn customers(_: Customer.Crud) {}
+
+    @appframe.Api(crud: "/api/invoices")
+    fn invoices(_: Invoice.Crud) {}
+
+    @appframe.Api(crud: "/api/invoice-rows")
+    fn invoiceRows(_: InvoiceRow.Crud) {}
+
+    @appframe.Api(query: "/api/customer-invoice-summaries")
+    fn customerInvoiceSummaries(_: CustomerInvoiceSummary.Column) {}
+
+    @appframe.Api(post: "/api/invoices/send", tenant_permission: "invoice:send")
+    fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> {
+        invoice_service.send_invoice(invoices)
+    }
 }
 
-@derive(appframe.RouteSet)
-@appframe.RouteSet(slot: "business")
-pub struct InvoiceRoutes {
-    sellers: Seller.Crud,
-    customers: Customer.Crud,
-    invoices: Invoice.Crud,
-    invoiceRows: InvoiceRow.Crud,
-    customerInvoiceSummaries: CustomerInvoiceSummary.Column,
-    sendInvoice: send_invoice.Route,
+pub layer InvoiceApiLive: InvoiceApi {}
+
+pub fn build_router() -> appframe.ApiRouter fails { appframe.ApiError } {
+    InvoiceApi.router()?
 }

@@ -54,6 +54,17 @@ pub fn QueryGraph.add<C: Queryable>(move graph: QueryGraph) -> QueryGraph {
     graph
 }
 
+/// Registers `C` unless a model with the same name is already present in `graph`.
+pub fn QueryGraph.add_unique<C: Queryable>(move graph: QueryGraph) -> QueryGraph {
+    let model = Queryable.model_name<C>()
+    for src in graph.sources {
+        if src.meta.model_name == model {
+            return graph
+        }
+    }
+    QueryGraph.add<C>(move graph)
+}
+
 pub struct RelationKey<C> {
     priv name: str,
 }
