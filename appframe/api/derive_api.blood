@@ -12,6 +12,8 @@ pub struct ApiAttrs {
     pub require_auth: bool = true,
     pub batchable: bool = true,
     pub ws_rpc: bool = true,
+    pub hook: bool = false,
+    pub guard: str = "",
 }
 
 /// Derive a `QueryGraph` (`{T}.graph()`), `ApiRouter` (`{T}.router()`), and `ApiDispatch` layer
@@ -36,21 +38,32 @@ pub struct ApiAttrs {
         add_scoped_insert_route, add_scoped_patch_route, add_scoped_merge_route, add_scoped_delete_route,
         dispatch_scoped_insert, dispatch_scoped_patch, dispatch_scoped_merge, dispatch_scoped_delete,
         json_route_meta, json_output_route_meta, operation_route,
-        ApiRequest.json, ApiResponse.ok_json,
+        ApiRequest.json, ApiResponse.ok_json, ApiHook,
+        authorize_global_permission, authorize_owner_item, authorize_tenant_items,
     ],
 )
 pub trait Api {}
 
-/// Generic per-operation metadata + runtime guard hook passed by downstream API derivers
-/// (such as `user_service.Api`) to `appframe.build_api_service_plan`.
-pub struct ApiOpHook {
-    pub op_name: str,
+/// Enforces an owner-scoped permission for a single value implementing `OwnerTenantIds`.
+pub fn authorize_owner_item<T: OwnerTenantIds>(
+    item: T,
+    permission: str,
+) needs { QueryAuthorizer } fails { ApiError } {
+    authorize_owner_ids(OwnerTenantIds.owner_tenant_ids<T>(item), permission)?
+}
+
+/// Discovered operation-level hook attached via a marker trait whose `fn api_hook() -> HookStruct`
+/// points to a struct annotated with `@appframe.Api(hook: true, guard: "global" | "owner")`.
+priv struct ApiDiscoveredHook {
     pub arg: str,
-    pub meta_fn: std.meta.Def,
-    pub check_fn: std.meta.Def,
-    pub check_slice_fn: Option<std.meta.Def> = .None,
-    pub pass_input: bool = false,
-    pub needs: Vec<std.meta.Def> = [],
+    pub hook_def: std.meta.Def,
+    pub guard: str,
+    pub needs: Vec<std.meta.Def>,
+}
+
+/// Pure metadata hook protocol implemented by external attribute markers plugged into `@derive(appframe.Api)`.
+pub trait ApiHook {
+    fn apply_meta(move meta: RouteMeta, arg: str) -> RouteMeta;
 }
 
 priv enum ApiModelWitness {
@@ -163,13 +176,64 @@ priv fn api_build_graph_expr(
     expr
 }
 
-priv fn api_find_hook(hooks: [ApiOpHook], op_name: str) -> Option<ApiOpHook> {
-    for h in hooks {
-        if h.op_name == op_name {
-            return .Some(h.clone())
+priv fn api_extract_single_str(op_name: str, args: [std.meta.AttrArg]) -> str fails { std.meta.Refused } {
+    if args.len() != 1u64 {
+        fail dm_refuse(op_name, "expected a single string argument")
+    }
+    match args[0].value {
+        .Str { value } => {
+            if value.trim().is_empty() {
+                fail dm_refuse(op_name, "argument string must be non-empty")
+            }
+            value.clone()
+        },
+        _ => fail dm_refuse(op_name, "expected a string argument"),
+    }
+}
+
+priv fn api_hook_def_of_trait(s: std.meta.Schema, trait_def: std.meta.Def) -> Option<std.meta.Def> {
+    let std.meta.DefShape.Trait { fns } = std.meta.def_info(s, trait_def).shape else { return .None }
+    for f in fns {
+        if f.name == "api_hook" {
+            if std.meta.ty_node(s, f.return_type) is .Named { def, .. } {
+                return .Some(def)
+            }
         }
     }
     .None
+}
+
+priv fn api_discover_op_hook(
+    s: std.meta.Schema,
+    op_name: str,
+    attrs: [std.meta.Attr],
+) -> Option<ApiDiscoveredHook> fails { std.meta.Refused } {
+    let found: Option<ApiDiscoveredHook> = .None
+    for attr in attrs {
+        if attr.by.id == s.trait_def.id { continue }
+        let .Some(hook_def) = api_hook_def_of_trait(s, attr.by) else { continue }
+        let def_a = std.meta.def_attrs(s, hook_def)
+        if !api_attr_bool(def_a.clone(), "hook", false)? { continue }
+        if found is .Some(_) {
+            fail dm_refuse(op_name, "at most one Api hook attribute is supported per operation")
+        }
+        let guard = std.meta.attr_str(def_a.clone(), "guard", "")?
+        if !guard.is_empty() && guard != "global" && guard != "owner" {
+            fail dm_refuse(op_name, "Api hook `guard` must be \"\", \"global\", or \"owner\"")
+        }
+        let hook_needs: Vec<std.meta.Def> = []
+        if guard == "global" || guard == "owner" {
+            hook_needs.push(std.meta.declared_use(s, "appframe.QueryAuthorizer")?)
+        }
+        let arg = api_extract_single_str(op_name, attr.args.view_of())?
+        found = .Some(ApiDiscoveredHook {
+            arg,
+            hook_def,
+            guard,
+            needs: hook_needs,
+        })
+    }
+    found
 }
 
 priv fn api_push_unique_def(mut defs: Vec<std.meta.Def>, def: std.meta.Def) {
@@ -181,7 +245,6 @@ priv fn api_push_unique_def(mut defs: Vec<std.meta.Def>, def: std.meta.Def) {
 
 pub fn build_api_service_plan(
     s: std.meta.Schema,
-    hooks: [ApiOpHook],
 ) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let info = std.meta.def_info(s, s.target)
@@ -306,7 +369,7 @@ pub fn build_api_service_plan(
         let require_auth = api_attr_bool(op_args.clone(), "require_auth", true)?
         let batchable = api_attr_bool(op_args.clone(), "batchable", true)?
         let ws_rpc = api_attr_bool(op_args.clone(), "ws_rpc", true)?
-        let hook_opt = api_find_hook(hooks, op_name)
+        let hook_opt = api_discover_op_hook(s, op_name, op.attrs.view_of())?
 
         let key_str = sc_rename_all(op_name, "camelCase")
         op_keys.push(key_str.clone())
@@ -342,7 +405,14 @@ pub fn build_api_service_plan(
             for nd in h.needs {
                 api_push_unique_def(mut extra_needs, nd)
             }
-            meta = dm_call(mut b, h.meta_fn, [dm_move(meta), dm_read(dm_str(mut b, h.arg))])
+            let hook_ty = std.meta.named_ty(mut b, h.hook_def)
+            meta = std.meta.trait_call_typed(
+                mut b,
+                std.meta.declared_use(s, "appframe.ApiHook")?,
+                "apply_meta",
+                [hook_ty],
+                [dm_move(meta), dm_read(dm_str(mut b, h.arg))],
+            )
         }
         let empty_perm = dm_str(mut b, "")
         let entry = dm_call(mut b, std.meta.declared_use(s, "appframe.operation_route")?, [
@@ -364,19 +434,20 @@ pub fn build_api_service_plan(
             }
             let inner_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
             if hook_opt is .Some(h) {
-                let arg_str = dm_str(mut b, h.arg)
-                let check = if h.pass_input {
-                    if is_slice {
-                        let slice_fn = h.check_slice_fn ?? h.check_fn
-                        dm_call_typed(mut b, slice_fn, [slice_elem], [dm_read(local_in), dm_read(arg_str)])
+                if !h.guard.is_empty() {
+                    let arg_str = dm_str(mut b, h.arg)
+                    let check = if h.guard == "owner" {
+                        if is_slice {
+                            dm_call_typed(mut b, std.meta.declared_use(s, "appframe.authorize_tenant_items")?, [slice_elem], [dm_read(local_in), dm_read(arg_str)])
+                        } else {
+                            dm_call_typed(mut b, std.meta.declared_use(s, "appframe.authorize_owner_item")?, [input_ty], [dm_read(local_in), dm_read(arg_str)])
+                        }
                     } else {
-                        dm_call_typed(mut b, h.check_fn, [input_ty], [dm_read(local_in), dm_read(arg_str)])
+                        dm_call(mut b, std.meta.declared_use(s, "appframe.authorize_global_permission")?, [dm_read(arg_str)])
                     }
-                } else {
-                    dm_call(mut b, h.check_fn, [dm_read(arg_str)])
+                    let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+                    inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
                 }
-                let guard = std.meta.push_expr(mut b, .Propagate { value: check })
-                inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
             }
             std.meta.push_expr(mut b, .Let { ty: input_ty, value: decoded_expr, name: "_api_in", body: inner_body })
         } else {
@@ -388,12 +459,14 @@ pub fn build_api_service_plan(
             }
             let inner_body = dm_call_typed(mut b, std.meta.declared_use(s, "appframe.ApiResponse.ok_json")?, [op.sig.return_type], [dm_read(svc_value)])
             if hook_opt is .Some(h) {
-                if h.pass_input {
-                    fail dm_refuse(op_name, "guard requires an input parameter")
+                if h.guard == "owner" {
+                    fail dm_refuse(op_name, "owner guard requires an input parameter")
                 }
-                let check = dm_call(mut b, h.check_fn, [dm_read(dm_str(mut b, h.arg))])
-                let guard = std.meta.push_expr(mut b, .Propagate { value: check })
-                inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
+                if h.guard == "global" {
+                    let check = dm_call(mut b, std.meta.declared_use(s, "appframe.authorize_global_permission")?, [dm_read(dm_str(mut b, h.arg))])
+                    let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+                    inner_body = std.meta.push_expr(mut b, .Block { stmts: [guard], has_tail: true, tail: inner_body })
+                }
             }
             inner_body
         }
@@ -513,5 +586,5 @@ pub fn build_api_service_plan(
 
 @budget(max_steps: 40000000)
 pub fn derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { build_api_service_plan(s, [])? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+    try { build_api_service_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }

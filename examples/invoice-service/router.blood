@@ -1,57 +1,57 @@
 namespace invoice_service
 
 /// Invoice domain API: explicit HTTP routes for CRUD/query models and invoice sending.
-@derive(user_service.Api)
-@user_service.Api(slot: "business")
+@derive(appframe.Api)
+@appframe.Api(slot: "business")
 pub service InvoiceApi {
-    @user_service.Api(get: "/api/sellers")
+    @appframe.Api(get: "/api/sellers")
     fn query_sellers(_: Seller.QueryRoute) {}
-    @user_service.Api(get: "/api/customers")
+    @appframe.Api(get: "/api/customers")
     fn query_customers(_: Customer.QueryRoute) {}
-    @user_service.Api(get: "/api/invoices")
+    @appframe.Api(get: "/api/invoices")
     fn query_invoices(_: Invoice.QueryRoute) {}
-    @user_service.Api(get: "/api/invoice-rows")
+    @appframe.Api(get: "/api/invoice-rows")
     fn query_invoiceRows(_: InvoiceRow.QueryRoute) {}
-    @user_service.Api(get: "/api/customer-invoice-summaries")
+    @appframe.Api(get: "/api/customer-invoice-summaries")
     fn query_customerInvoiceSummaries(_: CustomerInvoiceSummary.QueryRoute) {}
 
-    @user_service.Api(post: "/api/sellers")
+    @appframe.Api(post: "/api/sellers")
     fn insert_sellers(_: Seller.InsertRoute) {}
-    @user_service.Api(post: "/api/customers")
+    @appframe.Api(post: "/api/customers")
     fn insert_customers(_: Customer.InsertRoute) {}
-    @user_service.Api(post: "/api/invoices")
+    @appframe.Api(post: "/api/invoices")
     fn insert_invoices(_: Invoice.InsertRoute) {}
-    @user_service.Api(post: "/api/invoice-rows")
+    @appframe.Api(post: "/api/invoice-rows")
     fn insert_invoiceRows(_: InvoiceRow.InsertRoute) {}
 
-    @user_service.Api(patch: "/api/sellers")
+    @appframe.Api(patch: "/api/sellers")
     fn patch_sellers(_: Seller.PatchRoute) {}
-    @user_service.Api(patch: "/api/customers")
+    @appframe.Api(patch: "/api/customers")
     fn patch_customers(_: Customer.PatchRoute) {}
-    @user_service.Api(patch: "/api/invoices")
+    @appframe.Api(patch: "/api/invoices")
     fn patch_invoices(_: Invoice.PatchRoute) {}
-    @user_service.Api(patch: "/api/invoice-rows")
+    @appframe.Api(patch: "/api/invoice-rows")
     fn patch_invoiceRows(_: InvoiceRow.PatchRoute) {}
 
-    @user_service.Api(put: "/api/sellers")
+    @appframe.Api(put: "/api/sellers")
     fn merge_sellers(_: Seller.MergeRoute) {}
-    @user_service.Api(put: "/api/customers")
+    @appframe.Api(put: "/api/customers")
     fn merge_customers(_: Customer.MergeRoute) {}
-    @user_service.Api(put: "/api/invoices")
+    @appframe.Api(put: "/api/invoices")
     fn merge_invoices(_: Invoice.MergeRoute) {}
-    @user_service.Api(put: "/api/invoice-rows")
+    @appframe.Api(put: "/api/invoice-rows")
     fn merge_invoiceRows(_: InvoiceRow.MergeRoute) {}
 
-    @user_service.Api(delete: "/api/sellers")
+    @appframe.Api(delete: "/api/sellers")
     fn delete_sellers(_: Seller.DeleteRoute) {}
-    @user_service.Api(delete: "/api/customers")
+    @appframe.Api(delete: "/api/customers")
     fn delete_customers(_: Customer.DeleteRoute) {}
-    @user_service.Api(delete: "/api/invoices")
+    @appframe.Api(delete: "/api/invoices")
     fn delete_invoices(_: Invoice.DeleteRoute) {}
-    @user_service.Api(delete: "/api/invoice-rows")
+    @appframe.Api(delete: "/api/invoice-rows")
     fn delete_invoiceRows(_: InvoiceRow.DeleteRoute) {}
 
-    @user_service.Api(post: "/api/invoices/send")
+    @appframe.Api(post: "/api/invoices/send")
     @user_service.tenant_permission("invoice:send")
     fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> {
         invoice_service.send_invoice(invoices)

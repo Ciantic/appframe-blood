@@ -1,122 +1,31 @@
 namespace user_service
 
-/// Operation-level marker for `@derive(user_service.Api)`:
+@appframe.Api(hook: true, guard: "owner")
+pub struct TenantPermissionHook {}
+
+impl appframe.ApiHook for TenantPermissionHook {
+    fn apply_meta(move meta: appframe.RouteMeta, permission: str) -> appframe.RouteMeta {
+        with_tenant_permission(move meta, permission)
+    }
+}
+
+/// Operation-level permission marker plugged into `@derive(appframe.Api)`:
 /// `@user_service.tenant_permission("scope:action")`.
-pub trait tenant_permission {}
+pub trait tenant_permission {
+    fn api_hook() -> TenantPermissionHook;
+}
 
-/// Operation-level marker for `@derive(user_service.Api)`:
+@appframe.Api(hook: true, guard: "global")
+pub struct GlobalPermissionHook {}
+
+impl appframe.ApiHook for GlobalPermissionHook {
+    fn apply_meta(move meta: appframe.RouteMeta, permission: str) -> appframe.RouteMeta {
+        with_global_permission(move meta, permission)
+    }
+}
+
+/// Operation-level permission marker plugged into `@derive(appframe.Api)`:
 /// `@user_service.global_permission("scope:action")`.
-pub trait global_permission {}
-
-/// Derive a `QueryGraph` (`{T}.graph()`), `ApiRouter` (`{T}.router()`), and `ApiDispatch` layer
-/// (`{T}.Dispatch`) on a Blood `service`, automatically wiring `@user_service.tenant_permission`
-/// and `@user_service.global_permission` into both `RouteMeta` and runtime dispatch.
-@deriver(
-    derive_user_api,
-    attrs: appframe.ApiAttrs,
-    outputs: ["fn {T}.graph", "fn {T}.router", "fn {T}.dispatch", "layer {T}.Dispatch", "layer {T}.Mount"],
-    uses: [
-        std.Vec,
-        appframe.ApiRouter, appframe.ApiRouter.new, appframe.ApiRouter.add_route, appframe.ApiDispatch,
-        appframe.ApiMethod, appframe.ApiRequest, appframe.ApiResponse, appframe.ApiError, appframe.RouteEntry,
-        appframe.QueryGraph, appframe.QueryGraph.new, appframe.QueryGraph.add_unique,
-        appframe.DbSession, appframe.QueryAuthorizer, appframe.MutationAuthorizer, std.sys.Clock, std.sys.Random,
-        appframe.add_query_route, appframe.dispatch_query_route,
-        appframe.add_scoped_insert_route, appframe.add_scoped_patch_route,
-        appframe.add_scoped_merge_route, appframe.add_scoped_delete_route,
-        appframe.dispatch_scoped_insert, appframe.dispatch_scoped_patch,
-        appframe.dispatch_scoped_merge, appframe.dispatch_scoped_delete,
-        appframe.json_route_meta, appframe.json_output_route_meta, appframe.operation_route,
-        appframe.ApiRequest.json, appframe.ApiResponse.ok_json,
-        tenant_permission, global_permission,
-        with_tenant_permission, with_global_permission,
-        require_tenant_permission, require_tenant_permission_item, require_global_permission,
-    ],
-)
-pub trait Api {}
-
-/// Enforces a tenant-scoped permission for a single value implementing `OwnerTenantIds`.
-pub fn require_tenant_permission_item<T: appframe.OwnerTenantIds>(
-    item: T,
-    permission: str,
-) needs { appframe.QueryAuthorizer } fails { appframe.ApiError } {
-    appframe.authorize_owner_ids(appframe.OwnerTenantIds.owner_tenant_ids<T>(item), permission)?
-}
-
-priv fn perm_refuse(field: str, reason: str) -> std.meta.Refused {
-    std.meta.Refused { field: field.clone(), reason: reason.clone() }
-}
-
-priv fn perm_extract_str(op_name: str, args: [std.meta.AttrArg]) -> str fails { std.meta.Refused } {
-    if args.len() != 1u64 {
-        fail perm_refuse(op_name, "expected a single permission string argument")
-    }
-    match args[0].value {
-        .Str { value } => {
-            if value.trim().is_empty() {
-                fail perm_refuse(op_name, "permission string must be non-empty")
-            }
-            value.clone()
-        },
-        _ => fail perm_refuse(op_name, "expected a permission string"),
-    }
-}
-
-priv fn user_api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let info = std.meta.def_info(s, s.target)
-    let std.meta.DefShape.Service { ops, .. } = info.shape else {
-        fail perm_refuse("", "user_service.Api requires a service")
-    }
-    let tenant_marker = std.meta.declared_use(s, "user_service.tenant_permission")?
-    let global_marker = std.meta.declared_use(s, "user_service.global_permission")?
-    let query_auth = std.meta.declared_use(s, "appframe.QueryAuthorizer")?
-
-    let hooks: Vec<appframe.ApiOpHook> = []
-    for op in ops {
-        let op_name = op.sig.name
-        let tenant_perm = ""
-        let global_perm = ""
-        for attr in op.attrs {
-            if attr.by.id == tenant_marker.id {
-                if !tenant_perm.is_empty() {
-                    fail perm_refuse(op_name, "duplicate @user_service.tenant_permission")
-                }
-                tenant_perm = perm_extract_str(op_name, attr.args.view_of())?
-            } else if attr.by.id == global_marker.id {
-                if !global_perm.is_empty() {
-                    fail perm_refuse(op_name, "duplicate @user_service.global_permission")
-                }
-                global_perm = perm_extract_str(op_name, attr.args.view_of())?
-            }
-        }
-        if !tenant_perm.is_empty() && !global_perm.is_empty() {
-            fail perm_refuse(op_name, "choose at most one of tenant_permission or global_permission")
-        }
-        if !tenant_perm.is_empty() {
-            hooks.push(appframe.ApiOpHook {
-                op_name: op_name.clone(),
-                arg: tenant_perm,
-                meta_fn: std.meta.declared_use(s, "user_service.with_tenant_permission")?,
-                check_fn: std.meta.declared_use(s, "user_service.require_tenant_permission_item")?,
-                check_slice_fn: .Some(std.meta.declared_use(s, "user_service.require_tenant_permission")?),
-                pass_input: true,
-                needs: [query_auth],
-            })
-        } else if !global_perm.is_empty() {
-            hooks.push(appframe.ApiOpHook {
-                op_name: op_name.clone(),
-                arg: global_perm,
-                meta_fn: std.meta.declared_use(s, "user_service.with_global_permission")?,
-                check_fn: std.meta.declared_use(s, "user_service.require_global_permission")?,
-                pass_input: false,
-                needs: [query_auth],
-            })
-        }
-    }
-    appframe.build_api_service_plan(s, hooks.view_of())?
-}
-
-@budget(max_steps: 40000000)
-pub fn derive_user_api(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { user_api_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+pub trait global_permission {
+    fn api_hook() -> GlobalPermissionHook;
 }
