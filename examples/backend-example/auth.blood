@@ -106,8 +106,10 @@ pub layer BackendServerDispatch(
     std.sys.TlsRoots,
 } {
     fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == ROUTE_HEALTH {
-            return appframe.ApiResponse.ok_json(health())
+        let .Some(route) = router.find_by_id(route_id) else { fail appframe.ApiError.NotFound }
+        if !route.meta.require_auth {
+            if route_id == ROUTE_HEALTH { return appframe.ApiResponse.ok_json(health()) }
+            fail appframe.ApiError.NotFound
         }
         let session = auth.authenticate_request(req)?
         appframe.db.with_shared_db(db_cell) { db =>
@@ -130,5 +132,20 @@ priv fn dispatch_authenticated(
         invoice_service.InvoiceDispatch,
     } {
         appframe.dispatch_with_batch(router, route_id, req, ROUTE_BATCH, "business")?
+    }
+}
+
+/// Reuse the backend authenticator for protected subscriptions without opening a DB session.
+pub layer BackendStreamAuth(auth: DevHeaderAuthenticator): appframe.ApiPushStreamDispatch
+    needs { appframe.ApiPushStreamDispatch } {
+    fn authenticate(req: appframe.ApiRequest, _meta: appframe.RouteMeta) fails { appframe.ApiError } {
+        let _ = auth.authenticate_request(req)?
+    }
+
+    fn run_stream(
+        route_id: u32, req: appframe.ApiRequest, sink: std.sync.Sink<appframe.StreamEvent>,
+        cancel: std.tasks.CancelSource,
+    ) fails { appframe.ApiError } {
+        appframe.ApiPushStreamDispatch.run_stream(route_id, req, sink, cancel)?
     }
 }

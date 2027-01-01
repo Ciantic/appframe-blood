@@ -179,9 +179,15 @@ pub fn run_push_ws_session(
                         )
                         continue
                     }
-                    // Async server-push stream: cancel any prior subscription with the same ID.
-                    let _ = cancel_push_sub_by_id(mut active_push, id)
                     let req = build_api_request(.Get, entry.path, move params, query, state.headers.view_of(), body)
+                    if entry.meta.require_auth {
+                        if (try appframe.ApiPushStreamDispatch.authenticate(req, entry.meta)) is .Err(err) {
+                            let _ = out_sink.send(api_error_to_ws_frame(.Some(id), true, err))
+                            continue
+                        }
+                    }
+                    // Only an accepted subscription can replace an existing one.
+                    let _ = cancel_push_sub_by_id(mut active_push, id)
                     let route_id = entry.id
                     let _ = out_sink.send(.Subscribed { id: id.clone() })
                     let cs = std.tasks.CancelSource.new()

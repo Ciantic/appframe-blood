@@ -26,6 +26,12 @@ pub service ApiStreamDispatch {
 /// `cancel.is_cancelled()` becomes true. Returning normally emits `StreamEnd`;
 /// failing with `ApiError` emits `StreamError`.
 pub shareable service ApiPushStreamDispatch {
+    /// Called before acknowledging a protected subscription. A host must supply
+    /// its authentication policy before it can expose protected push streams.
+    fn authenticate(req: ApiRequest, meta: RouteMeta) fails { ApiError } {
+        fail ApiError.Unauthorized
+    }
+
     fn run_stream(
         route_id: u32,
         req: ApiRequest,

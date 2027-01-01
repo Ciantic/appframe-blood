@@ -273,13 +273,23 @@ priv layer BackendHealthOnlyDispatch: appframe.ApiDispatch {
     }
 }
 
-test "backend_example streams async ClockTick events over WebSocket" {
+test "backend protects every route except health" {
+    let router = build_backend_router()?
+    for entry in router.routes {
+        assert entry.meta.require_auth == (entry.id != ROUTE_HEALTH)
+    }
+}
+
+test "anonymous clock subscriptions fail before acknowledgement" {
+    let tenant = user_service.TenantId { value: appframe.UuidV7.parse("11111111-1111-7111-8111-111111111111")? }
+    let auth = dev_authenticator(tenant)
     let router = build_backend_router()?
     provide {
         std.tasks.PoolTasks,
         BackendHealthOnlyDispatch,
         appframe.NoBidiStreams,
         BackendClockStream(2i64, 5i64),
+        BackendStreamAuth(auth),
     } {
         let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
         let out_ch: std.sync.Channel<appframe.ws.ServerFrame> = std.sync.Channel.new(16u64)
@@ -290,22 +300,7 @@ test "backend_example streams async ClockTick events over WebSocket" {
                 defer std.sync.Sink.release(move in_sink)
                 let _ = in_sink.send("{\"kind\":\"subscribe\",\"id\":\"c1\",\"operationId\":\"clock\"}")
 
-                let ticks: u64 = 0u64
-                let ended: bool = false
-                while !ended {
-                    match try out_ch.recv() {
-                        .Ok(.Event { id, data: _ }) => {
-                            if id == "c1" { ticks = ticks + 1u64 }
-                        },
-                        .Ok(.StreamEnd { id }) => {
-                            if id == "c1" { ended = true }
-                        },
-                        .Ok(_) => (),
-                        .Err(_) => break,
-                    }
-                }
-                assert ticks == 2u64
-                assert ended
+                assert (try out_ch.recv()) is .Ok(.StreamError { id: "c1", status: 401u16, .. })
             }
             appframe.ws.run_push_ws_session(router, appframe.ws.WsConfig.default(), [], in_ch, out_ch)
             let _ = std.tasks.Task.join_ok(move client_task)
@@ -334,6 +329,7 @@ test "backend_example WS session forwards X-User header for authenticated RPC al
             BackendServerDispatch(db_cell, router, auth),
             appframe.NoBidiStreams,
             BackendClockStream(2i64, 5i64),
+            BackendStreamAuth(auth),
         } {
             let in_ch: std.sync.Channel<str> = std.sync.Channel.new(8u64)
             let out_ch: std.sync.Channel<appframe.ws.ServerFrame> = std.sync.Channel.new(16u64)
