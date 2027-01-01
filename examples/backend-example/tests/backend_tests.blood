@@ -380,27 +380,3 @@ test "backend_example WS session forwards X-User header for authenticated RPC al
         }
     }
 }
-
-test "generated CRUD routes preserve scoped mutation metadata and route IDs" {
-    let router = build_backend_router()?
-    assert router.routes.len() == 25u64
-    let base = 100u32
-    for path in ["/api/sellers", "/api/customers", "/api/invoices", "/api/invoice-rows"] {
-        let id = base
-        for method in [appframe.ApiMethod.Get, appframe.ApiMethod.Post, appframe.ApiMethod.Patch, appframe.ApiMethod.Put, appframe.ApiMethod.Delete] {
-            let .Some(route) = router.match_http(method, path) else { assert false; return }
-            assert route.id == id
-            assert route.meta.require_auth && route.meta.batchable
-            assert route.meta.transactional == (method != appframe.ApiMethod.Get)
-            if route.meta.transactional {
-                assert route.meta.database_slots.contains("business")
-                assert route.meta.scoped_permissions.len() == 1u64
-                assert route.meta.permissions.is_empty()
-            }
-            id = id + 1u32
-        }
-        base = base + 100u32
-    }
-    let .Some(merge) = router.find_operation("invoiceRows.merge") else { assert false; return }
-    assert merge.meta.scoped_permissions.contains("InvoiceRow:update")
-}

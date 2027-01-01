@@ -243,6 +243,14 @@ priv fn check_unique_route(
     }
 }
 
+/// Register a complete endpoint using the same validation as the low-level builders.
+pub fn ApiRouter.add_route(move r: ApiRouter, move route: RouteEntry) -> ApiRouter fails { ApiError } {
+    match route.kind {
+        .Http { method } => ApiRouter.add_http(move r, route.id, method, route.path, move route.meta)?,
+        .Stream => ApiRouter.add_stream(move r, route.id, route.path, move route.meta)?,
+    }
+}
+
 pub fn ApiRouter.add_http(
     move r: ApiRouter,
     id: u32,

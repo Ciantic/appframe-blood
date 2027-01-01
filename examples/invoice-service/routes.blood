@@ -1,11 +1,7 @@
 namespace invoice_service
 
-/// Request item for sending an invoice.
-@derive(Eq, Show, std.Json, appframe.Schema)
-pub struct SendInvoice {
-    pub id: InvoiceId,
-    pub tenant_id: TenantId,
-}
+@derive impl std.Json for SendInvoice;
+@derive impl appframe.Schema for SendInvoice;
 
 impl appframe.OwnerTenantIds for SendInvoice {
     fn owner_tenant_ids(value: SendInvoice) -> Vec<str> {
@@ -13,23 +9,9 @@ impl appframe.OwnerTenantIds for SendInvoice {
     }
 }
 
-priv fn placeholder_sent_id() -> InvoiceSentId {
-    let parsed = try appframe.UuidV7.parse("01950000-0000-7000-8000-000000000000")
-    match parsed {
-        .Ok(value) => InvoiceSentId { value },
-        .Err(_) => {
-            assert false
-            placeholder_sent_id()
-        },
-    }
-}
-
-/// Sends a batch of invoices and returns placeholder sent IDs matching the input length.
-pub fn send_invoice(invoices: [SendInvoice]) -> Vec<InvoiceSentId> needs { appframe.DbSession } {
-    let placeholder = placeholder_sent_id()
-    let out: Vec<InvoiceSentId> = Vec.with_capacity(invoices.len())
-    for _ in invoices {
-        out.push(placeholder)
-    }
-    out
+priv const SEND_INVOICE: appframe.TenantArrayPost<SendInvoice, InvoiceSentId> = appframe.TenantArrayPost {
+    id: 4u32,
+    path: "/api/invoices/send",
+    operation: "sendInvoice",
+    permission: "invoice:send",
 }

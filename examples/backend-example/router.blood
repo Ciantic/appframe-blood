@@ -3,63 +3,16 @@ namespace backend_example
 pub const ROUTE_HEALTH: u32 = 1u32
 pub const ROUTE_BATCH: u32 = 2u32
 pub const ROUTE_CLOCK_STREAM: u32 = 3u32
-pub const ROUTE_SEND_INVOICE: u32 = 4u32
-pub const ROUTE_CUSTOMER_INVOICE_SUMMARIES: u32 = 5u32
 
 /// Pure, transport-agnostic health check payload.
 pub fn health() -> str {
     "ok"
 }
 
-@derive(appframe.CrudRouter)
-@appframe.CrudRouter(slot: "business")
-pub struct InvoiceRoutes {
-    @appframe.CrudRouter(path: "/api/sellers")
-    sellers: invoice_service.Seller.Crud,
-    @appframe.CrudRouter(path: "/api/customers")
-    customers: invoice_service.Customer.Crud,
-    @appframe.CrudRouter(path: "/api/invoices")
-    invoices: invoice_service.Invoice.Crud,
-    @appframe.CrudRouter(path: "/api/invoice-rows")
-    invoiceRows: invoice_service.InvoiceRow.Crud,
-}
-
-/// Builds the multi-service HTTP + WebSocket router matching Rust's `example-backend`.
+/// Compose the invoice service with the backend's public and infrastructure routes.
 pub fn build_backend_router() -> appframe.ApiRouter fails { appframe.ApiError } {
-    let graph = invoice_service.invoice_query_graph()
-    let send_invoice_meta = appframe.json_array_route_meta<invoice_service.SendInvoice, invoice_service.InvoiceSentId>("sendInvoice", true)
-        .add_scoped_permission("invoice:send")
-    let summary_meta = appframe.crud_query_meta(
-        graph,
-        "CustomerInvoiceSummary",
-        "customerInvoiceSummaries.query",
-        true,
-    )?
-    let r = InvoiceRoutes.router(graph)?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_CUSTOMER_INVOICE_SUMMARIES, .Get, "/api/customer-invoice-summaries", move summary_meta)?
-    r = appframe.ApiRouter.add_http(move r, ROUTE_SEND_INVOICE, .Post, "/api/invoices/send", move send_invoice_meta)?
-    r = appframe.ApiRouter.add_health(move r, ROUTE_HEALTH)?
-    r = appframe.ApiRouter.add_batch(move r, ROUTE_BATCH)?
-    appframe.ApiRouter.add_push_stream<ClockTick>(move r, ROUTE_CLOCK_STREAM, "/ws/clock", "clock")?
-}
-
-/// Authenticated operations shared by single requests and batch items.
-pub layer BackendDispatch(graph: appframe.QueryGraph): appframe.ApiDispatch needs {
-    appframe.DbSession,
-    appframe.QueryAuthorizer,
-    appframe.MutationAuthorizer,
-    std.sys.Clock,
-    std.sys.Random,
-} {
-    fn handle(route_id: u32, req: appframe.ApiRequest) -> appframe.ApiResponse fails { appframe.ApiError } {
-        if route_id == ROUTE_CUSTOMER_INVOICE_SUMMARIES {
-            return appframe.crud_query<invoice_service.CustomerInvoiceSummary.Column>(req, graph)?
-        }
-        if route_id == ROUTE_SEND_INVOICE {
-            let invoices = req.json<Vec<invoice_service.SendInvoice>>()?
-            appframe.authorize_tenant_items(invoices.view_of(), "invoice:send")?
-            return appframe.ApiResponse.ok_json(invoice_service.send_invoice(invoices.view_of()))
-        }
-        InvoiceRoutes.dispatch(route_id, req, graph)?
-    }
+    invoice_service.build_router()?
+        .add_route(appframe.health_route(ROUTE_HEALTH))?
+        .add_route(appframe.batch_route(ROUTE_BATCH))?
+        .add_route(appframe.push_stream_route<ClockTick>(ROUTE_CLOCK_STREAM, "/ws/clock", "clock"))?
 }

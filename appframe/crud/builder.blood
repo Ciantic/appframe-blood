@@ -1,0 +1,70 @@
+namespace appframe
+
+/// A model binding generated together with its dispatcher by RouteSet.
+pub struct ModelRoute {
+    priv id: u32,
+    priv model: str,
+    priv prefix: str,
+    priv slot: Option<str>,
+}
+
+pub fn scoped_model_route(id: u32, model: str, prefix: str, slot: str) -> ModelRoute {
+    ModelRoute { id, model: model.clone(), prefix: prefix.clone(), slot: .Some(slot.clone()) }
+}
+
+pub fn read_model_route<C: Queryable>(id: u32, prefix: str) -> ModelRoute {
+    ModelRoute { id, model: Queryable.model_name<C>(), prefix: prefix.clone(), slot: .None }
+}
+
+pub enum ServiceRoute {
+    Model { binding: ModelRoute, path: str },
+    Endpoint(RouteEntry),
+}
+
+pub trait IntoServiceRoute {
+    fn into_service_route(move route: Self) -> ServiceRoute
+}
+
+impl IntoServiceRoute for ServiceRoute {
+    fn into_service_route(move route: ServiceRoute) -> ServiceRoute { route }
+}
+
+impl IntoServiceRoute for RouteEntry {
+    fn into_service_route(move route: RouteEntry) -> ServiceRoute { .Endpoint(move route) }
+}
+
+pub fn ModelRoute.at(binding: ModelRoute, path: str) -> ServiceRoute {
+    .Model { binding: binding.clone(), path: path.clone() }
+}
+
+/// Build a service against one query graph, validating each registration immediately.
+pub struct ServiceRouter {
+    priv graph: QueryGraph,
+    priv router: ApiRouter,
+}
+
+pub fn ServiceRouter.new(move graph: QueryGraph) -> ServiceRouter {
+    ServiceRouter { graph, router: ApiRouter.new() }
+}
+
+pub fn ServiceRouter.add_route<T: IntoServiceRoute>(move builder: ServiceRouter, move route: T) -> ServiceRouter fails { ApiError } {
+    let graph = move builder.graph
+    let r = move builder.router
+    let router = match IntoServiceRoute.into_service_route<T>(move route) {
+        .Model { binding, path } => {
+            if !path.starts_with("/") { fail ApiError.bad_request("expected an absolute model route path") }
+            if binding.slot is .Some(slot) {
+                add_scoped_crud_routes(move r, path, binding.id, graph, binding.model, binding.prefix, slot)?
+            } else {
+                let meta = crud_query_meta(graph, binding.model, "${binding.prefix}.query")?
+                ApiRouter.add_http(move r, binding.id, .Get, path, move meta)?
+            }
+        },
+        .Endpoint(entry) => ApiRouter.add_route(move r, move entry)?,
+    }
+    ServiceRouter { graph, router }
+}
+
+pub fn ServiceRouter.build(move builder: ServiceRouter) -> ApiRouter {
+    move builder.router
+}

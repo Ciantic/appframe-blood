@@ -217,3 +217,49 @@ pub fn dispatch_scoped_crud<C: Queryable, M, I: std.Json + MutationInput, P: std
     }
     fail ApiError.NotFound
 }
+
+/// Register only the authenticated GET operation for a queryable model.
+pub fn add_query_route<C: Queryable>(
+    move router: ApiRouter, path: str, id: u32, graph: QueryGraph, prefix: str,
+) -> ApiRouter fails { ApiError } {
+    let meta = crud_query_meta(graph, Queryable.model_name<C>(), "${prefix}.query", true)?
+    ApiRouter.add_http(move router, id, .Get, path, move meta)?
+}
+
+pub fn dispatch_query_route<C: Queryable>(
+    req: ApiRequest, graph: QueryGraph,
+) -> ApiResponse needs { DbSession, QueryAuthorizer } fails { ApiError } {
+    crud_query<C>(req, graph)?
+}
+
+/// An authenticated POST of a JSON array with per-tenant authorization.
+/// Registration and dispatch share both the item types and the permission.
+pub struct TenantArrayPost<In, Out> {
+    pub id: u32,
+    pub path: str,
+    pub operation: str,
+    pub permission: str,
+}
+
+pub fn TenantArrayPost.route<In: Schema + std.Json + OwnerTenantIds, Out: Schema + std.Json>(
+    endpoint: TenantArrayPost<In, Out>,
+) -> RouteEntry {
+    let meta = json_array_route_meta<In, Out>(endpoint.operation, true)
+        .add_scoped_permission(endpoint.permission)
+    RouteEntry { id: endpoint.id, kind: .Http { method: .Post }, path: endpoint.path.clone(), meta }
+}
+
+pub fn TenantArrayPost.register<In: Schema + std.Json + OwnerTenantIds, Out: Schema + std.Json>(
+    endpoint: TenantArrayPost<In, Out>, move router: ApiRouter,
+) -> ApiRouter fails { ApiError } {
+    ApiRouter.add_route(move router, endpoint.route())?
+}
+
+pub fn TenantArrayPost.handle<In: std.Json + OwnerTenantIds, Out: std.Json>(
+    endpoint: TenantArrayPost<In, Out>, req: ApiRequest,
+    operation: |[In]| -> Vec<Out> from { operation },
+) -> ApiResponse needs { QueryAuthorizer } fails { ApiError } {
+    let items = req.json<Vec<In>>()?
+    authorize_tenant_items(items.view_of(), endpoint.permission)?
+    ApiResponse.ok_json(operation(items.view_of()))
+}
