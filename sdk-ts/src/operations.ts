@@ -275,3 +275,81 @@ export function buildProjectionSchema(
 
   return z.object(shape);
 }
+
+type Route<R, E extends ErrorPayload, B extends boolean, T extends boolean> =
+  Omit<HttpOperation<R, E, B, T>, "kind" | "responseSchema" | "query" | "body" | "bodySchema">;
+
+export function defineQueryOperation<R, E extends ErrorPayload, B extends boolean, T extends boolean>(
+  route: Route<R, E, B, T> & {
+    fieldSchemas: Parameters<typeof buildProjectionSchema>[0];
+    includeSchemas?: Parameters<typeof buildProjectionSchema>[2];
+  },
+  query?: Parameters<typeof buildProjectionSchema>[1],
+  options?: OperationOptions,
+): HttpOperation<R[], E, B, T> {
+  const { fieldSchemas, includeSchemas, ...metadata } = route;
+  return {
+    ...metadata,
+    ...options,
+    kind: "request",
+    query: encodeQueryJson(query),
+    responseSchema: z.array(buildProjectionSchema<R>(fieldSchemas, query, includeSchemas)),
+  };
+}
+
+export function defineOperation<
+  R, B extends boolean, T extends boolean, E extends ErrorPayload = never,
+  Body = never, Query extends Record<string, unknown> = never,
+>(
+  route: Route<R, E, B, T> & {
+    response: z.ZodType<R>;
+    body?: z.ZodType<Body>;
+    query?: z.ZodType<Query>;
+  },
+) {
+  const { response, body, query, ...metadata } = route;
+  type Args = [
+    ...([Body] extends [never] ? [] : [body: Body]),
+    ...([Query] extends [never] ? [] : [query: Query]),
+    options?: OperationOptions,
+  ];
+  return (...args: Args): HttpOperation<R, E, B, T> => {
+    const values: unknown[] = args;
+    let index = 0;
+    const payload = body ? { bodySchema: body, body: values[index++] } : {};
+    const params = query ? { query: encodeQueryParams(values[index++] as Query, query) } : {};
+    return {
+      ...metadata,
+      ...payload,
+      ...params,
+      ...(values[index] as OperationOptions | undefined),
+      kind: "request",
+      responseSchema: response,
+    };
+  };
+}
+
+export function defineStreamOperation<
+  Event, Kind extends StreamKind, Message = never, E extends ErrorPayload = never,
+>(route: {
+  operationId: string;
+  path: string;
+  kind: Kind;
+  event: z.ZodType<Event>;
+  clientMessage?: z.ZodType<Message>;
+  errors?: readonly z.ZodType<E>[];
+  requireAuth?: boolean;
+  permissions?: readonly string[];
+  scopedPermissions?: readonly string[];
+}) {
+  const { kind, event, clientMessage, errors = [], ...metadata } = route;
+  return (options?: OperationOptions): StreamOperation<Event, Message, E, Kind> => ({
+    ...metadata,
+    ...options,
+    kind: "stream",
+    streamKind: kind,
+    eventSchema: event,
+    ...(clientMessage ? { clientMessageSchema: clientMessage } : {}),
+    errors,
+  });
+}

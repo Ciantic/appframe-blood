@@ -104,17 +104,16 @@ pub fn main() needs {
         if has_flag(args.view_of(), "--sdk-ts") {
             let router = build_backend_router()?
             let files = appframe.emit_ts_from_router(router)?
-            match flag_value(args.view_of(), "--sdk-out") {
-                .Some(out_dir) => {
-                    appframe.write_ts(files, out_dir)?
-                    std.sys.Stdio.write_out("Wrote TypeScript SDK files to ${out_dir}\n")?
-                },
-                .None => {
-                    std.sys.Stdio.write_out(
-                        "Generated TypeScript SDK: types.ts (${files.types_ts.len()} B), schemas.ts (${files.schemas_ts.len()} B), operations.ts (${files.operations_ts.len()} B), index.ts (${files.index_ts.len()} B)\n",
-                    )?
+            let out_dir = match flag_value(args.view_of(), "--sdk-out") {
+                .Some(dir) => dir,
+                .None => if std.sys.Fs.exists("../../workspace.blood")? && std.sys.Fs.exists("../../sdk-ts/package.json")? {
+                    "../../sdk-ts/src/generated"
+                } else {
+                    "sdk-ts/src/generated"
                 },
             }
+            appframe.write_ts(files, out_dir)?
+            std.sys.Stdio.write_out("Wrote TypeScript SDK files to ${out_dir}\n")?
             return
         }
 

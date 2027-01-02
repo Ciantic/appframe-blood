@@ -690,10 +690,11 @@ priv fn emit_default_operation_op(
     r: RouteSpec,
     target: TimestampTarget,
 ) -> RouteEmit {
+    let name = op_id.replace(".", "_")
     let local_decls: Vec<str> = []
     let query_ref: Option<ResolvedSchemaRef> = match r.metadata.query_schema {
         .Some(q) => {
-            let res = resolve_schema_ref(target, "${op_id}QuerySchema", q)
+            let res = resolve_schema_ref(target, "${name}QuerySchema", q)
             if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
             .Some(res)
         },
@@ -701,7 +702,7 @@ priv fn emit_default_operation_op(
     }
     let body_ref: Option<ResolvedSchemaRef> = match r.metadata.body_schema {
         .Some(b) => {
-            let res = resolve_schema_ref(target, "${op_id}BodySchema", b)
+            let res = resolve_schema_ref(target, "${name}BodySchema", b)
             if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
             .Some(res)
         },
@@ -709,7 +710,7 @@ priv fn emit_default_operation_op(
     }
     let out_ref: Option<ResolvedSchemaRef> = match r.metadata.output_schema {
         .Some(o) => {
-            let res = resolve_schema_ref(target, "${op_id}ResponseSchema", o)
+            let res = resolve_schema_ref(target, "${name}ResponseSchema", o)
             if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
             .Some(res)
         },
@@ -721,7 +722,7 @@ priv fn emit_default_operation_op(
     let i: u64 = 0u64
     while i < r.metadata.errors.len() {
         let err = r.metadata.errors[i]
-        let res = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        let res = resolve_schema_ref(target, "${name}Error${i}Schema", err.schema)
         if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
         err_schema_refs.push(res.schema_ref)
         err_types.push(res.ts_type)
@@ -758,7 +759,7 @@ priv fn emit_default_operation_op(
     body_lines.push("  response: ${res_schema},")
     body_lines.push("  errors: [${err_schemas}],")
 
-    let decl = "export const ${op_id} = defineOperation({\n${std.text.join(body_lines, "\n")}\n});"
+    let decl = "export const ${name} = defineOperation({\n${std.text.join(body_lines, "\n")}\n});"
     let code = if local_decls.is_empty() {
         decl
     } else {
@@ -777,14 +778,15 @@ priv fn emit_default_operation_op(
 
 priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) -> RouteEmit {
     let op_id = s.metadata.operation_id
+    let name = op_id.replace(".", "_")
     let local_decls: Vec<str> = []
 
-    let event_ref = resolve_schema_ref(target, "${op_id}EventSchema", s.stream.event_schema)
+    let event_ref = resolve_schema_ref(target, "${name}EventSchema", s.stream.event_schema)
     if event_ref.local_decl is .Some(d) { local_decls.push(d.clone()) }
 
     let client_msg_ref: Option<ResolvedSchemaRef> = match s.stream.client_message_schema {
         .Some(c) => {
-            let res = resolve_schema_ref(target, "${op_id}ClientMessageSchema", c)
+            let res = resolve_schema_ref(target, "${name}ClientMessageSchema", c)
             if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
             .Some(res)
         },
@@ -795,7 +797,7 @@ priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) ->
     let i: u64 = 0u64
     while i < s.metadata.errors.len() {
         let err = s.metadata.errors[i]
-        let res = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        let res = resolve_schema_ref(target, "${name}Error${i}Schema", err.schema)
         if res.local_decl is .Some(d) { local_decls.push(d.clone()) }
         err_schema_refs.push(res.schema_ref)
         i = i + 1u64
@@ -822,7 +824,7 @@ priv fn emit_stream_operation_op(s: StreamRouteSpec, target: TimestampTarget) ->
         body_lines.push("  errors: [${std.text.join(err_schema_refs, ", ")}],")
     }
 
-    let decl = "export const ${op_id} = defineStreamOperation({\n${std.text.join(body_lines, "\n")}\n});"
+    let decl = "export const ${name} = defineStreamOperation({\n${std.text.join(body_lines, "\n")}\n});"
     let code = if local_decls.is_empty() {
         decl
     } else {

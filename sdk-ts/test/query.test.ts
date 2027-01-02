@@ -1,10 +1,10 @@
 /**
- * Query typing tests for the Rust `example-backend` generated SDK.
+ * Query typing tests for the Blood `backend_example` generated SDK.
  *
  * Regenerate the TypeScript SDK with:
  *
  * ```
- * cargo run -p example-backend -- --sdk-ts
+ * blood run backend_example.main -- --sdk-ts
  * ```
  */
 
@@ -16,25 +16,13 @@ import {
   queryCustomer,
   queryInvoice,
   queryInvoiceRow,
-  InvoiceFieldSchema,
-  InvoiceFilterSchema,
+  InvoiceFieldSchemas,
   InvoiceIdSchema,
-  InvoiceIncludeSchema,
-  InvoiceInsertSchema,
-  InvoicePKSchema,
-  InvoiceProjectionSchema,
-  InvoiceQuerySchema,
-  MoneySchema,
-  type Date as InvoiceDate,
-  type InvoiceField,
-  type InvoiceFilter,
+  invoices_insert,
+  login,
+  clock,
+  type InvoiceFields,
   type InvoiceId,
-  type InvoiceInclude,
-  type InvoiceInsert,
-  type InvoicePK,
-  type InvoiceProjection,
-  type InvoiceQuery,
-  type Money,
   type TenantId,
 } from "../src/generated/index.ts";
 
@@ -46,31 +34,27 @@ type AssertExact<TActual, TExpected> =
 // Compile-time check that types.ts and schemas.ts agree bidirectionally.
 const _schemaTypeChecks: [
   AssertExact<z.output<typeof InvoiceIdSchema>, InvoiceId>,
-  AssertExact<z.output<typeof MoneySchema>, Money>,
-  AssertExact<z.input<typeof MoneySchema>, string>,
-  AssertExact<z.output<typeof InvoiceFieldSchema>, InvoiceField>,
-  AssertExact<z.output<typeof InvoiceIncludeSchema>, InvoiceInclude>,
-  AssertExact<z.output<typeof InvoiceInsertSchema>, InvoiceInsert>,
-  AssertExact<z.output<typeof InvoicePKSchema>, InvoicePK>,
-  AssertExact<z.output<typeof InvoiceProjectionSchema>, InvoiceProjection>,
-  AssertExact<z.output<typeof InvoiceQuerySchema>, InvoiceQuery>,
-  AssertExact<z.output<typeof InvoiceFilterSchema>, InvoiceFilter>,
-] = [true, true, true, true, true, true, true, true, true, true];
+  AssertExact<z.output<typeof InvoiceFieldSchemas.total_amount>, InvoiceFields["total_amount"]>,
+  AssertExact<z.input<typeof InvoiceFieldSchemas.total_amount>, string>,
+  AssertExact<z.output<typeof InvoiceFieldSchemas.created_at>, Date>,
+  AssertExact<z.input<typeof InvoiceFieldSchemas.created_at>, string>,
+  AssertExact<keyof typeof InvoiceFieldSchemas, keyof InvoiceFields>,
+] = [true, true, true, true, true, true];
 void _schemaTypeChecks;
 
 // Compile-time type checks for query narrowing and excess property rejection.
 export async function verifyQueryTypes(
   client: ApiClient,
   tenantId: TenantId,
-  minIssueDate: InvoiceDate,
+  minIssueDate: string,
 ): Promise<void> {
   // 1. No query => all InvoiceFields, no includes.
   const allInvoices = await client.exec(queryInvoice());
   const first = allInvoices[0];
   if (first) {
-    const _id: InvoiceId = first.id;
+    const _id: InvoiceFields["id"] = first.id;
     const _num: string | null = first.number;
-    const _total: Money = first.total_amount;
+    const _total: InvoiceFields["total_amount"] = first.total_amount;
     const _created: globalThis.Date = first.created_at;
     // @ts-expect-error customer is not included when include is omitted
     void first.customer;
@@ -91,7 +75,7 @@ export async function verifyQueryTypes(
   );
   const p = projected[0];
   if (p) {
-    const _id: InvoiceId = p.id;
+    const _id: InvoiceFields["id"] = p.id;
     const _num: string | null = p.number;
     // @ts-expect-error total_amount was not selected
     void p.total_amount;
@@ -110,9 +94,9 @@ export async function verifyQueryTypes(
   );
   const inc = withIncludes[0];
   if (inc) {
-    const _id: InvoiceId = inc.id;
+    const _id: InvoiceFields["id"] = inc.id;
     const _custName: string | undefined = inc.customer?.name;
-    const _rowAmt: Money | undefined = inc.rows[0]?.total_amount;
+    const _rowAmt: InvoiceFields["total_amount"] | undefined = inc.rows[0]?.total_amount;
     // @ts-expect-error email was not selected on customer
     void inc.customer?.email;
     // @ts-expect-error quantity was not selected on rows
@@ -134,15 +118,17 @@ export async function verifyQueryTypes(
     void _invNum;
   }
 
-  // 5. Leaf query (no relations) in batch and transaction.
+  // 5. Batch a query with a transactional mutation.
   const [rows, tx] = await client.exec(
     batch([
       queryInvoiceRow({ select: ["id", "total_amount"] }),
-      transaction([queryInvoice({ select: ["id"] })]),
+      transaction([invoices_insert([])]),
     ]),
   );
   void rows[0]?.total_amount;
-  void tx.results[0][0]?.id;
+  void tx.results[0][0]?.action;
+  // @ts-expect-error the Blood backend marks queries as non-transactional
+  transaction([queryInvoice()]);
 
   // 6. Negative compile-time checks: mistyped keys, unknown fields, disallowed filter ops.
   // @ts-expect-error mistyped 'filter' instead of 'filters'
@@ -158,7 +144,7 @@ export async function verifyQueryTypes(
 test("queryInvoice encodes Zod v4 codecs into q=<JSON> and decodes projected response", async () => {
   const tenantId = "11111111-1111-7111-8111-111111111111" as TenantId;
   const invoiceId = "22222222-2222-7222-8222-222222222222" as InvoiceId;
-  const minIssueDate = "2026-01-15" as InvoiceDate;
+  const minIssueDate = "2026-01-15" as string;
   const since = new Date("2026-01-15T10:30:00.000Z");
 
   const op = queryInvoice({
@@ -176,6 +162,7 @@ test("queryInvoice encodes Zod v4 codecs into q=<JSON> and decodes projected res
     limit: 5,
   });
 
+  assert.equal(op.operationId, "invoices.query");
   assert.ok(op.query && op.query.startsWith("q="), `expected q= query string, got: ${op.query}`);
   const decodedWire = JSON.parse(decodeURIComponent(op.query.slice(2))) as Record<string, unknown>;
   assert.deepEqual(decodedWire, {
@@ -213,4 +200,15 @@ test("queryInvoice encodes Zod v4 codecs into q=<JSON> and decodes projected res
   assert.equal(parsed[0]!.created_at.toISOString(), "2026-01-16T12:00:00.000Z");
   assert.deepEqual(parsed[0]!.customer, { name: "Acme Oy" });
   assert.deepEqual(parsed[0]!.rows, [{ description: "Consulting", total_amount: "2500" }]);
+});
+
+test("generated HTTP and stream descriptors preserve backend metadata", () => {
+  const body = { email: "alice@example.com", password: "example" };
+  const request = login(body, { id: "request-1" });
+  assert.equal(request.id, "request-1");
+  assert.deepEqual(z.encode(request.bodySchema!, request.body), body);
+  assert.equal(invoices_insert([]).operationId, "invoices.insert");
+  const stream = clock();
+  assert.equal(stream.operationId, "clock");
+  assert.equal(stream.streamKind, "server_push");
 });

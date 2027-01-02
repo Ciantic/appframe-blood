@@ -164,6 +164,7 @@ priv fn emit_query_entity_types(target: TimestampTarget, entity: QueryEntitySpec
             "export type ${e}Query = {\n  readonly select?: readonly ${e}Field[] | null;\n  readonly include?: ${e}Include | null;\n  readonly filters?: ${e}Filter | null;\n  readonly order_by?: readonly ${e}OrderBy[] | null;\n  readonly limit?: number | null;\n  readonly offset?: number | null;\n};",
         )
     } else {
+        blocks.push("export type ${e}ReferenceInclude = { readonly select?: readonly ${e}Field[] | null };")
         blocks.push(
             "export type ${e}Query = {\n  readonly select?: readonly ${e}Field[] | null;\n  readonly filters?: ${e}Filter | null;\n  readonly order_by?: readonly ${e}OrderBy[] | null;\n  readonly limit?: number | null;\n  readonly offset?: number | null;\n};",
         )
@@ -364,6 +365,7 @@ pub fn emit_query_route_op(
     target: TimestampTarget = .Date,
 ) -> RouteEmit {
     let root_name = query_route.root_entity
+    let name = if op_id.ends_with(".query") { "query${root_name}" } else { op_id.replace(".", "_") }
     let has_relations = match find_entity_in_query_route(query_route, root_name) {
         .Some(root) => !root.relations.is_empty(),
         .None => false,
@@ -389,7 +391,7 @@ pub fn emit_query_route_op(
         if zod_ref_uses_zod(err.schema) {
             uses_zod = true
         }
-        let resolved = resolve_schema_ref(target, "${op_id}Error${i}Schema", err.schema)
+        let resolved = resolve_schema_ref(target, "${name}Error${i}Schema", err.schema)
         if resolved.local_decl is .Some(d) {
             local_decls.push(d.clone())
         }
@@ -425,7 +427,14 @@ pub fn emit_query_route_op(
     }
     body_lines.push("  errors: [${err_schemas}],")
 
-    let decl = "export const ${op_id} = defineQueryOperation<${root_name}Query, ${root_name}Selected, ${err_type}>({\n${std.text.join(body_lines, "\n")}\n});"
+    let include_param = if has_relations {
+        "\n  const TInclude extends ${root_name}Query[\"include\"] = undefined,"
+    } else { "" }
+    let include_field = if has_relations { " include?: TInclude;" } else { "" }
+    let shape = if has_relations { "QueryShape<TSelect, TInclude>" } else { "QueryShape<TSelect>" }
+    let result = "${root_name}Selected<${shape}>"
+    let flags = "${err_type}, ${batchable_str}, ${transactional_str}"
+    let decl = "export function ${name}<\n  const TSelect extends ${root_name}Query[\"select\"] = undefined,${include_param}\n>(\n  query?: ${root_name}Query & { select?: TSelect;${include_field} },\n  options?: OperationOptions,\n): HttpOperation<${result}[], ${flags}> {\n  return defineQueryOperation<${result}, ${flags}>({\n  ${std.text.join(body_lines, "\n  ")}\n  }, query, options);\n}"
     let code = if local_decls.is_empty() {
         decl
     } else {
@@ -435,7 +444,7 @@ pub fn emit_query_route_op(
     RouteEmit {
         uses_zod,
         sdk_value_imports: ["defineQueryOperation"],
-        sdk_type_imports: [],
+        sdk_type_imports: ["HttpOperation", "OperationOptions", "QueryShape"],
         schema_imports,
         type_imports,
         code,

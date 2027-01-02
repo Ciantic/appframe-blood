@@ -5,6 +5,9 @@
   "main": "src/index.ts",
   "type": "module",
   "scripts": {
+    "generate": "cd .. && blood run backend_example.main -- --sdk-ts",
+    "pretypecheck": "pnpm run generate",
+    "pretest": "pnpm run generate",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "example": "node examples/main.ts"
